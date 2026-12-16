@@ -1,12 +1,15 @@
 import { readFile, stat } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
-import type { ErrorCode, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import type { ErrorCode, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
 import { readCommit, readDiff, readLog, readRefs, readStatus } from '../git/read';
+import { enqueue } from '../git/queue';
 import { GitError } from '../git/run';
+import { execute, insideRepo, parseOperation } from '../git/write';
 import { watchRepos } from '../watch';
 import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
-import { discover, propose } from '../workspace/discover';
+import { discover, propose, repoPaths } from '../workspace/discover';
 import { buildTickets } from '../workspace/tickets';
 import type { Auth } from './auth';
 
@@ -59,11 +62,6 @@ function required(query: URLSearchParams, name: string): string {
   return value;
 }
 
-/** Percorso relativo alla radice del repository: niente byte nulli, percorsi assoluti o componenti "..". */
-function insideRepo(path: string): boolean {
-  return !path.includes('\0') && !isAbsolute(path) && !path.startsWith('/') && !path.split(/[\\/]/).includes('..');
-}
-
 function emptyStatus(id: RepoId, error: string): RepoStatus {
   return {
     id, error, head: null, branch: null, upstream: null, ahead: 0, behind: 0, otherAhead: 0, files: [], stash: 0,
@@ -78,7 +76,7 @@ async function parallel<T>(items: T[], limit: number, work: (item: T) => Promise
   }));
 }
 
-export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
+export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; close(): Promise<void> } {
   const discovered = new Map<string, RepoInfo[]>();
   // Una scoperta iniziata prima di un salvataggio non deve rimettere in cache l'elenco vecchio.
   let generation = 0;
@@ -144,6 +142,54 @@ export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
     } catch {
       return emptyStatus(repo.id, 'Impossibile leggere lo stato del repository');
     }
+  }
+
+  // Tutto ciò che condivide la cartella comune di git cambia insieme: il repository principale e i suoi worktree.
+  async function announce(ws: Workspace, repo: RepoInfo): Promise<void> {
+    const root = repo.main ?? repo.id;
+    const affected = (await reposOf(ws)).filter((r) => r.id === root || r.main === root).map((r) => r.id);
+    for (const id of new Set([repo.id, ...affected])) deps.emit({ type: 'changed', repo: id });
+  }
+
+  interface Job { controller: AbortController }
+  const jobs = new Map<string, Job>();
+  const settling = new Set<Promise<unknown>>();
+  let closing = false;
+  const interrupted = () => new GitError('cancelled', 'Operazione annullata');
+
+  async function runJob(id: string, ws: Workspace, repo: RepoInfo, operation: Operation, job: Job, out: Stream): Promise<void> {
+    const { signal } = job.controller;
+    let started = false;
+    let line: JobLine;
+    try {
+      let key: string;
+      try { key = (await repoPaths(repo.path)).commonDir; } catch {
+        throw new GitError('failed', 'Il repository non è raggiungibile: controlla che la cartella esista ancora');
+      }
+      const queued = enqueue(key, async () => {
+        if (signal.aborted) throw interrupted(); // annullata in coda: non parte mai
+        started = true;
+        return execute({ repo, ws, signal, onOutput: (text) => out.write({ type: 'output', text } satisfies JobLine) }, operation);
+      });
+      settling.add(queued);
+      void queued.then(() => {}, () => {}).then(() => settling.delete(queued));
+      const cancelledInQueue = new Promise<never>((_, reject) => {
+        const give = () => { if (!started) reject(interrupted()); };
+        if (signal.aborted) give(); else signal.addEventListener('abort', give, { once: true });
+      });
+      line = { type: 'end', ok: true, message: await Promise.race([queued, cancelledInQueue]) };
+    } catch (error) {
+      if (error instanceof GitError) line = { type: 'end', ok: false, code: error.code, message: error.message };
+      else {
+        process.stderr.write(`Errore di un'operazione: ${error instanceof Error ? error.message : String(error)}\n`);
+        line = { type: 'end', ok: false, code: 'failed', message: 'Operazione non riuscita per un errore interno' };
+      }
+    }
+    // Subito, senza aspettare l'osservatore: chi ascolta rilegge lo stato.
+    if (started) await announce(ws, repo).catch(() => {});
+    jobs.delete(id);
+    out.write(line);
+    out.end();
   }
 
   const uiFile = () => join(configDir(), 'ui.json');
@@ -273,6 +319,34 @@ export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
       },
     },
     {
+      method: 'POST', path: '/api/run',
+      async handler({ body, stream }) {
+        if (closing) throw new HttpError(503, 'Il server si sta chiudendo');
+        if (!isRecord(body) || typeof body.ws !== 'string' || typeof body.repo !== 'string') throw new HttpError(400, 'Indica workspace, repository e operazione', 'invalid');
+        const operation = parseOperation(body.operation);
+        const ws = await workspaceOf(body.ws);
+        const repo = await repoOf(ws, body.repo);
+        const id = randomUUID();
+        const job: Job = { controller: new AbortController() };
+        jobs.set(id, job);
+        const out = stream();
+        out.write({ type: 'start', job: id } satisfies JobLine);
+        const finished = runJob(id, ws, repo, operation, job, out);
+        settling.add(finished);
+        void finished.then(() => settling.delete(finished));
+        await finished;
+        return undefined;
+      },
+    },
+    {
+      method: 'POST', path: '/api/cancel',
+      async handler({ body }) {
+        const job = isRecord(body) && typeof body.job === 'string' ? jobs.get(body.job) : undefined;
+        job?.controller.abort();
+        return { cancelled: job !== undefined };
+      },
+    },
+    {
       method: 'GET', path: '/api/ui',
       async handler() {
         try {
@@ -298,5 +372,15 @@ export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
     },
   ];
 
-  return { routes, close: () => { watcher?.close(); watcher = null; } };
+  return {
+    routes,
+    jobs: () => jobs.size,
+    async close() {
+      closing = true;
+      for (const job of jobs.values()) job.controller.abort();
+      await Promise.allSettled([...settling]);
+      watcher?.close();
+      watcher = null;
+    },
+  };
 }

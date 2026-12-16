@@ -108,7 +108,7 @@ export async function startServer(o: { port: number; webDir: string }): Promise<
   const files = await listFiles(o.webDir);
   const clients = new Set<Stream>();
   const emit = (event: ServerEvent) => { for (const c of clients) c.write(event); };
-  const { routes, close: closeRoutes } = createRoutes({
+  const { routes, jobs, close: closeRoutes } = createRoutes({
     auth, emit,
     addEventClient(stream) {
       clients.add(stream);
@@ -198,9 +198,9 @@ export async function startServer(o: { port: number; webDir: string }): Promise<
     port,
     newCode: () => auth.newCode(),
     windows: () => clients.size,
-    jobs: () => 0,
+    jobs,
     async close() {
-      closeRoutes();
+      await closeRoutes();
       for (const c of clients) c.end();
       clients.clear();
       await new Promise<void>((ok) => {
