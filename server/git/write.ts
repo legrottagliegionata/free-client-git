@@ -9,6 +9,8 @@ export interface Context {
   ws: Workspace;
   signal: AbortSignal;
   onOutput(text: string): void;
+  /** Da chiamare se l'output serve anche quando l'esito è positivo. */
+  keepOutput?(): void;
   /** Nessuno ha chiesto l'operazione: git non deve aprire richieste di credenziali. */
   unattended?: boolean;
 }

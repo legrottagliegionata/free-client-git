@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { GroupResult, GroupRow, GroupTarget, RepoStatus, Workspace } from '../shared/api';
+import type { GroupResult, GroupRow, GroupTarget, JobInfo, RepoStatus, Workspace } from '../shared/api';
+import { limits } from '../server/git/sync';
 import { startServer } from '../server/http/server';
 import { repoId } from '../server/workspace/discover';
-import { saveWorkspaces } from '../server/workspace/config';
+import { configDir, saveWorkspaces } from '../server/workspace/config';
 import { api, type Api } from './api';
 import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
 
@@ -31,7 +32,8 @@ beforeAll(async () => {
   client = await api(server);
 });
 
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+const { silentMs } = limits;
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); limits.silentMs = silentMs; });
 
 afterAll(async () => {
   await Promise.all(open.map((s) => s.close()));
@@ -108,8 +110,10 @@ function colleague(repo: TestRepo, name: string): string {
 }
 
 const heads = (name: string) => `refs/heads/${name}`;
-async function target(repo: TestRepo | string, ref: string | null = null, at: string | null = null): Promise<GroupTarget> {
-  return { repo: await repoId(typeof repo === 'string' ? repo : repo.path), ref, sha: at };
+/** Con ref e commit è ciò che manda chi ha visto una riga senza avvisi, diretta al branch remoto con lo stesso nome. */
+async function target(repo: TestRepo | string, ref: string | null = null, at: string | null = null, warning: string | null = null): Promise<GroupTarget> {
+  const plain = { repo: await repoId(typeof repo === 'string' ? repo : repo.path), ref, sha: at };
+  return ref !== null && at !== null ? { ...plain, destination: ref.replace('refs/heads/', 'origin/'), warning } : plain;
 }
 async function preview(action: string, targets: GroupTarget[] = [], ws = 'w1'): Promise<GroupRow[]> {
   const reply = await client.post('/api/group/preview', { ws, action, targets });
@@ -150,7 +154,11 @@ describe('anteprima di push', () => {
     const rows = byRef(await preview('push'));
     expect(Object.keys(rows).sort()).toEqual(['avanti', 'develop', 'divergente', 'eliminato', 'mai-inviato']);
     const id = await repoId(repo.path);
-    expect(rows.avanti).toEqual({ target: { repo: id, ref: heads('avanti'), sha: sha(repo, 'avanti') }, commits: 2, selected: true, skip: null, warning: null });
+    expect(rows.avanti).toEqual({
+      target: { repo: id, ref: heads('avanti'), sha: sha(repo, 'avanti'), destination: 'origin/avanti', warning: null },
+      commits: 2, selected: true, skip: null, warning: null, destination: 'origin/avanti',
+    });
+    for (const [name, row] of Object.entries(rows)) expect([row.destination, row.target.destination, row.target.warning], name).toEqual([`origin/${name}`, `origin/${name}`, row.warning]);
     expect(rows['mai-inviato']).toMatchObject({ commits: 2, selected: false, skip: null, warning: 'Mai inviato: il push crea origin/mai-inviato' });
     expect(rows.eliminato).toMatchObject({ commits: 1, selected: false, skip: null, warning: 'origin/eliminato è stato eliminato dal remoto: il push lo ricrea' });
     expect(rows.develop).toMatchObject({ commits: 1, selected: false, skip: null, warning: 'Push diretto su develop' });
@@ -188,7 +196,7 @@ describe('anteprima di push', () => {
     repo.commit('altro ancora');
     await use([repo]);
     const rows = byRef(await preview('push'));
-    expect(rows.lavoro).toMatchObject({ commits: 1, selected: false, skip: null, warning: 'Il push va su origin/feature/S3-9-x, che ha un nome diverso' });
+    expect(rows.lavoro).toMatchObject({ destination: 'origin/feature/S3-9-x', commits: 1, selected: false, skip: null, warning: 'Il push va su origin/feature/S3-9-x, che ha un nome diverso' });
     expect(rows['da-ricreare']).toMatchObject({ selected: false, skip: null });
     expect(rows['da-ricreare']!.warning).toMatch(/origin\/vecchio-nome è stato eliminato.*ricrea/);
     expect(rows['da-ricreare']!.warning).toMatch(/nome diverso/);
@@ -219,7 +227,7 @@ describe('anteprima di push', () => {
       const rows = await preview(action);
       const of = async (repo: TestRepo) => { const { repo: id } = await target(repo); return rows.filter((r) => r.target.repo === id); };
       expect(await of(local), action).toEqual([expect.objectContaining({ selected: false, skip: 'Il repository non ha un remoto' })]);
-      expect(await of(gone), action).toEqual([expect.objectContaining({ target: await target(gone), selected: false, skip: expect.stringMatching(/Impossibile leggere/) })]);
+      expect(await of(gone), action).toEqual([expect.objectContaining({ target: expect.objectContaining(await target(gone)), destination: null, selected: false, skip: expect.stringMatching(/Impossibile leggere/) })]);
       expect(await of(good), action).not.toEqual([]);
       if (action === 'push') expect(await of(several)).toEqual([expect.objectContaining({ selected: false, skip: expect.stringMatching(/più remoti/) })]);
     }
@@ -268,11 +276,11 @@ describe('anteprima di pull', () => {
     await use([behind, diverged, detached, pending, even]);
     const rows = await preview('pull');
     expect(rows).toHaveLength(5);
-    expect(rows[0]).toEqual({ target: await target(behind, heads('develop'), sha(behind)), commits: 1, selected: true, skip: null, warning: null });
+    expect(rows[0]).toEqual({ target: await target(behind, heads('develop'), sha(behind)), commits: 1, selected: true, skip: null, warning: null, destination: 'origin/develop' });
     expect(rows[1]).toMatchObject({ commits: 1, selected: false, skip: expect.stringMatching(/divergenti/) });
     expect(rows[2]).toMatchObject({ target: await target(detached), selected: false, skip: expect.stringMatching(/HEAD è staccato/) });
     expect(rows[3]).toMatchObject({ selected: false, skip: expect.stringMatching(/merge in sospeso/) });
-    expect(rows[4]).toMatchObject({ commits: 0, selected: false, skip: null, warning: expect.stringMatching(/ultimo fetch/) });
+    expect(rows[4]).toMatchObject({ destination: 'origin/develop', commits: 0, selected: false, skip: null, warning: null });
   });
 
   it('il branch di un ticket che non è quello corrente si salta', async () => {
@@ -284,7 +292,7 @@ describe('anteprima di pull', () => {
       .toEqual([expect.objectContaining({ selected: false, skip: 'Non è il branch corrente' })]);
   });
 
-  it('ogni worktree è una riga; chi segue develop con un altro nome, o un branch eliminato, non è selezionato', async () => {
+  it('ogni worktree è una riga; chi segue un branch con un altro nome, o eliminato, non è selezionato', async () => {
     const repo = await develop();
     const dir = dirname(repo.path);
     branch(repo, 'via', { push: true });
@@ -298,7 +306,9 @@ describe('anteprima di pull', () => {
     const rows = byRef(await preview('pull'));
     expect(Object.keys(rows).sort()).toEqual(['develop', 'lavoro', 'via']);
     expect(rows.develop).toMatchObject({ commits: 1, selected: true });
-    expect(rows.lavoro).toMatchObject({ target: await target(join(dir, 'lavoro'), heads('lavoro'), sha(repo, 'lavoro')), commits: 1, selected: false, skip: null, warning: expect.stringContaining('origin/develop') });
+    const other = 'Il branch segue origin/develop, che ha un nome diverso: il pull ne riceve i commit';
+    const { repo: id } = await target(join(dir, 'lavoro'));
+    expect(rows.lavoro).toMatchObject({ target: { repo: id, sha: sha(repo, 'lavoro') }, destination: 'origin/develop', commits: 1, selected: false, skip: null, warning: other });
     expect(rows.via).toMatchObject({ selected: false, skip: 'origin/via non esiste più sul remoto' });
   });
 });
@@ -309,7 +319,7 @@ describe('anteprima di fetch', () => {
     const wt = join(dirname(repo.path), 'collegato');
     repo.git('worktree', 'add', '-q', wt, '-b', 'altro');
     await use([repo]);
-    const row = { target: await target(repo), commits: 0, selected: true, skip: null, warning: null };
+    const row = { target: { ...await target(repo), destination: null, warning: null }, commits: 0, selected: true, skip: null, warning: null, destination: null };
     expect(await preview('fetch')).toEqual([row]);
     expect(await preview('fetch', [await target(repo), await target(wt, heads('altro'), sha(repo))])).toEqual([row]);
   });
@@ -359,7 +369,7 @@ describe('esecuzione', () => {
     await use([repo, local]);
     const skip = byRef(await preview('push')).divergente!.skip;
     const before = refsOf(repo.remote!);
-    const targets = await Promise.all(['divergente', 'nuovo', 'concluso', 'mai-inviato'].map((n) => target(repo, heads(n), sha(repo, n))));
+    const targets = await Promise.all(['divergente', 'nuovo', 'concluso', 'mai-inviato'].map((n) => target(repo, heads(n), sha(repo, n), n === 'mai-inviato' ? 'Mai inviato: il push crea origin/mai-inviato' : null)));
     targets.push(await target(local, heads('main'), sha(local)));
     const [diverged, fresh, done, chosen, alone] = await run('push', targets);
     expect(diverged).toEqual({ target: targets[0], ok: false, code: 'diverged', message: skip });
@@ -385,6 +395,119 @@ describe('esecuzione', () => {
     expect(sha(fine)).toBe(tip);
     expect(sha(switched, 'develop')).toBe(rows[1]!.target.sha);
     expect(sha(moved)).toBe(mine);
+  });
+
+  it('il pull rifiutato usa lo stesso controllo e lo stesso testo dell\'anteprima', async () => {
+    const [other, diverged, detached, gone, removed] = [await develop(), await develop(), await develop(), await develop(), await develop()];
+    other.git('branch', '-q', 'lato');
+    for (const repo of [diverged, detached]) colleague(repo, 'develop');
+    diverged.commit('mio');
+    diverged.git('fetch', '-q');
+    const repos = [other, diverged, detached, gone, removed];
+    await use(repos);
+    expect((await client.get('/api/repos?ws=w1')).body).toHaveLength(5);
+    const targets = await Promise.all(repos.map((repo) => target(repo, heads(repo === other ? 'lato' : 'develop'), sha(repo))));
+    detached.git('checkout', '-q', '--detach');
+    gone.git('update-ref', '-d', 'refs/remotes/origin/develop');
+    renameSync(removed.path, `${removed.path}-via`);
+    const before = [other, diverged, detached, gone].map((repo) => repo.git('for-each-ref'));
+    const shown = await preview('pull', targets);
+    const results = await run('pull', targets);
+    expect(results.map((r) => r!.message)).toEqual(shown.map((r) => r.skip));
+    expect(results[0]!.message).toBe('Non è il branch corrente');
+    expect(results.map((r) => r!.code)).toEqual(['stale', 'diverged', 'stale', 'invalid', 'failed']);
+    expect([other, diverged, detached, gone].map((repo) => repo.git('for-each-ref'))).toEqual(before);
+  });
+
+  it('due worktree già aggiornati si possono aggiornare insieme: il fetch del primo non rende superato il secondo', async () => {
+    const repo = await develop();
+    branch(repo, 'lato', { push: true });
+    repo.git('switch', '-q', 'develop');
+    repo.git('worktree', 'add', '-q', join(dirname(repo.path), 'lato'), 'lato');
+    await use([repo]);
+    const rows = await preview('pull');
+    const tips = [colleague(repo, 'develop'), colleague(repo, 'lato')];
+    expect((await run('pull', rows.map((r) => r.target))).map((r) => r!.ok)).toEqual([true, true]);
+    expect([sha(repo, 'develop'), sha(repo, 'lato')]).toEqual(tips);
+  });
+
+  it('se la destinazione è cambiata dopo l\'anteprima dà "stale" e non invia nulla', async () => {
+    const [repo, puller] = [await develop(), await develop()];
+    branch(repo, 'f', { push: true, more: 1 });
+    const fork = join(dirname(repo.path), 'fork.git');
+    for (const r of [repo, puller]) {
+      execFileSync('git', ['clone', '-q', '--bare', r.remote!, join(dirname(r.path), 'fork.git')]);
+      r.git('remote', 'add', 'fork', join(dirname(r.path), 'fork.git'));
+      r.git('fetch', '-q', 'fork');
+    }
+    await use([repo, puller]);
+    const [push] = await preview('push', [await target(repo)]);
+    const [pull] = await preview('pull', [await target(puller)]);
+    expect([push!.destination, pull!.destination]).toEqual(['origin/f', 'origin/develop']);
+    repo.git('branch', '-q', '--set-upstream-to=fork/f');
+    puller.git('branch', '-q', '--set-upstream-to=fork/develop');
+    const before = [refsOf(repo.remote!), refsOf(fork)];
+    const [sent] = await run('push', [push!.target]);
+    expect(sent).toMatchObject({ ok: false, code: 'stale', message: expect.stringContaining('fork/f') });
+    expect((await run('pull', [pull!.target]))[0]).toMatchObject({ ok: false, code: 'stale', message: expect.stringContaining('fork/develop') });
+    expect([refsOf(repo.remote!), refsOf(fork)]).toEqual(before);
+    // Rivista l'anteprima, parte.
+    expect((await run('push', (await preview('push', [await target(repo)])).map((r) => r.target)))[0]!.ok).toBe(true);
+    expect(refsOf(fork)[heads('f')]).toBe(sha(repo));
+  });
+
+  it('se l\'avviso è cambiato dopo l\'anteprima dà "stale": un branch eliminato dal remoto non si ricrea di nascosto', async () => {
+    const repo = await develop();
+    branch(repo, 'f', { push: true, more: 1 });
+    await use([repo]);
+    const [row] = await preview('push');
+    expect(row).toMatchObject({ selected: true, warning: null });
+    repo.git('push', '-q', repo.remote!, ':f');
+    repo.git('fetch', '-q', '--prune');
+    const [result] = await run('push', [row!.target]);
+    expect(result).toMatchObject({ ok: false, code: 'stale', message: expect.stringContaining('ricrea') });
+    expect(refsOf(repo.remote!)[heads('f')]).toBeUndefined();
+  });
+
+  it('un push che ricrea un branch mostrato come esistente lo dice', async () => {
+    const repo = await develop();
+    branch(repo, 'f', { push: true, more: 1 });
+    branch(repo, 'nuovo');
+    await use([repo]);
+    const rows = byRef(await preview('push'));
+    repo.git('push', '-q', repo.remote!, ':f'); // qui non si sa ancora
+    const [again, created] = await run('push', [rows.f!.target, rows.nuovo!.target]);
+    expect(again).toMatchObject({ ok: true, message: expect.stringContaining('origin/f non esisteva più sul remoto ed è stato ricreato') });
+    expect(created).toMatchObject({ ok: true, message: expect.not.stringContaining('ricreato') });
+    expect(refsOf(repo.remote!)[heads('f')]).toBe(sha(repo, 'f'));
+  });
+
+  it.skipIf(IS_WINDOWS)('un esito negativo porta la fine dell\'output di git, su righe intere e al massimo 8 KB', async () => {
+    const [brief, long, fine] = [await develop(), await develop(), await develop()];
+    for (const repo of [brief, long, fine]) branch(repo, 'f', { push: true, more: 1 });
+    script(join(brief.remote!, 'hooks', 'update'), 'echo "serve un ticket" >&2; exit 1');
+    script(join(long.remote!, 'hooks', 'update'), 'i=0; while [ $i -lt 2000 ]; do echo "riga è $i fine" >&2; i=$((i+1)); done; exit 1');
+    await use([brief, long, fine]);
+    const results = await run('push', (await preview('push')).map((r) => r.target));
+    expect(results[0]!.output).toContain('serve un ticket');
+    const output = results[1]!.output!;
+    expect(Buffer.byteLength(output)).toBeLessThanOrEqual(8192);
+    expect(Buffer.byteLength(output)).toBeGreaterThan(7000);
+    expect(output.split('\n')[0]).toMatch(/^remote: riga è \d+ fine\s*$/);
+    expect(output).toContain('riga è 1999 fine');
+    expect(results[2]).toMatchObject({ ok: true });
+    expect(results[2]).not.toHaveProperty('output');
+  });
+
+  it.skipIf(IS_WINDOWS)('anche un esito positivo porta l\'output, se il messaggio vi rimanda o se una regola di fetch è stata ignorata', async () => {
+    const [hooked, ruled] = [await develop(), await develop()];
+    for (const repo of [hooked, ruled]) { colleague(repo, 'develop'); repo.git('fetch', '-q'); }
+    hook(hooked, 'post-merge', 'echo "dipendenze da aggiornare" >&2; kill -9 $PPID');
+    ruled.git('config', '--add', 'remote.origin.fetch', '+refs/heads/*:refs/heads/*');
+    await use([hooked, ruled]);
+    const results = await run('pull', (await preview('pull')).map((r) => r.target));
+    expect(results[0]).toMatchObject({ ok: true, message: expect.stringContaining('controlla l\'output'), output: expect.stringContaining('dipendenze da aggiornare') });
+    expect(results[1]).toMatchObject({ ok: true, output: expect.stringContaining('non applica queste regole') });
   });
 
   it.skipIf(IS_WINDOWS)('fetch avviene una volta per repository anche con 2 worktree', async () => {
@@ -456,6 +579,7 @@ describe('esecuzione', () => {
       ['push', [{ ...good, ref: 'HEAD' }]], ['push', [{ ...good, ref: '--all' }]], ['push', [{ ...good, ref: 'refs/heads/*' }]],
       ['push', [{ ...good, ref: 'refs/heads/a:refs/heads/develop' }]], ['push', [{ ...good, ref: 'refs/remotes/origin/avanti' }]], ['push', [{ ...good, ref: 'refs/heads/a..b' }]],
       ['push', [{ ...good, sha: 'HEAD' }]], ['push', [{ ...good, sha: tip.slice(0, 10) }]], ['push', [{ ...good, force: true }]],
+      ['push', [{ ...good, destination: 1 }]], ['push', [{ ...good, warning: {} }]],
     ];
     for (const path of ['/api/group/preview', '/api/group/run']) {
       for (const [action, targets] of bad) {
@@ -465,7 +589,9 @@ describe('esecuzione', () => {
       expect((await client.post(path, { ws: 'nessuno', action: 'push', targets: [good] })).status).toBe(404);
       expect((await client.post(path, {})).status).toBe(400);
     }
-    for (const targets of [[], [{ ...good, ref: null }], [{ ...good, sha: null }]]) {
+    const { destination: _d, ...noDestination } = good;
+    const { warning: _w, ...noWarning } = good;
+    for (const targets of [[], [{ ...good, ref: null }], [{ ...good, sha: null }], [noDestination], [noWarning]]) {
       for (const action of targets.length ? ['push', 'pull'] : ['push', 'pull', 'fetch']) {
         expect((await client.post('/api/group/run', { ws: 'w1', action, targets })).status, action).toBe(400);
       }
@@ -517,6 +643,49 @@ describe.skipIf(IS_WINDOWS)('un\'azione di gruppo è un lavoro come gli altri', 
     expect(server.jobs()).toBe(0);
   });
 
+  it('si ritrova e si annulla anche dopo aver ricaricato la finestra', async () => {
+    const before = Date.now();
+    const { repos, targets, started } = await held(5);
+    await client.lines('/api/group/run', { ws: 'w1', action: 'push', targets }, (line) => line.type === 'start');
+    await until(() => count(started) === 4);
+    const lone = (await target(repos[0]!)).repo; // in coda dietro al push
+    const single = client.lines('/api/run', { ws: 'w1', repo: lone, operation: { op: 'stage', paths: ['.'] } });
+    await until(() => server.jobs() === 2);
+    const list = (await client.get('/api/jobs?ws=w1')).body as JobInfo[];
+    expect(list.map((j) => [j.kind, j.repos])).toEqual([['group-push', targets.map((t) => t.repo)], ['stage', [lone]]]);
+    for (const job of list) {
+      expect(job.started).toBeGreaterThanOrEqual(before);
+      expect((await client.post('/api/cancel', { job: job.id })).body).toEqual({ cancelled: true });
+    }
+    expect((await single).at(-1)).toMatchObject({ ok: false, code: 'cancelled' });
+    await until(() => server.jobs() === 0);
+    expect((await client.get('/api/jobs?ws=w1')).body).toEqual([]);
+  });
+
+  it('l\'elenco dei lavori riguarda il workspace chiesto, e vuole il token', async () => {
+    const { repos, targets, started, release } = await held(1);
+    await publish(workspace(repos), workspace([], { id: 'w2' }));
+    await client.lines('/api/group/run', { ws: 'w1', action: 'push', targets }, (line) => line.type === 'start');
+    await until(() => count(started) === 1);
+    expect((await client.get('/api/jobs?ws=w1')).body).toHaveLength(1);
+    expect((await client.get('/api/jobs?ws=w2')).body).toEqual([]);
+    expect((await client.get('/api/jobs')).status).toBe(400);
+    expect((await client.get('/api/jobs?ws=nessuno')).status).toBe(404);
+    expect((await client.raw({ path: '/api/jobs?ws=w1', token: false })).status).toBe(401);
+    release();
+    await until(() => server.jobs() === 0);
+  });
+
+  it('se il workspace cambia mentre un lavoro è in corso, l\'anteprima seguente usa la configurazione nuova', async () => {
+    const { repos, targets, started, release } = await held(2);
+    const running = run('push', targets);
+    await until(() => count(started) === 2);
+    await use([repos[0]!]);
+    release();
+    await running;
+    expect(await preview('fetch')).toEqual([expect.objectContaining({ target: expect.objectContaining(await target(repos[0]!)) })]);
+  });
+
   it('la chiusura del server lo interrompe', async () => {
     const { targets, started, arrived } = await held(5);
     const own = await start();
@@ -528,6 +697,135 @@ describe.skipIf(IS_WINDOWS)('un\'azione di gruppo è un lavoro come gli altri', 
     expect(own.jobs()).toBe(0);
     expect(count(started)).toBe(4);
     expect(arrived()).toEqual(Array(5).fill(false));
+  });
+});
+
+describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
+  const forever = (go: string) => `while [ ! -e '${go}' ]; do sleep 0.05; done`;
+  const logOf = async (repo: TestRepo) => client.get(`/api/log?ws=w1&repo=${(await target(repo)).repo}`);
+
+  it('non blocca gli altri, né un\'altra azione, né le letture', async () => {
+    limits.silentMs = 1500;
+    const repos = await Promise.all(Array.from({ length: 12 }, develop));
+    const go = join(base, 'via-muti');
+    const mute = repos.slice(0, 8);
+    const notes = mute.map((repo) => spyFetch(repo, forever(go)));
+    await use(repos);
+    try {
+      const all = await Promise.all(repos.map((repo) => target(repo)));
+      const first = run('fetch', [...all.slice(0, 4), ...all.slice(8, 10)]);
+      const second = run('fetch', [...all.slice(4, 8), ...all.slice(10)]);
+      await until(() => notes.reduce((n, note) => n + count(note), 0) === 4, 5000);
+      const asked = performance.now();
+      expect((await logOf(repos[0]!)).status).toBe(200);
+      expect(performance.now() - asked).toBeLessThan(1000);
+      const timeout = new Promise<never>((_, ko) => setTimeout(() => ko(new Error('i repository sani non sono partiti')), 12_000));
+      for (const results of await Promise.race([Promise.all([first, second]), timeout])) {
+        expect(results.map((r) => r!.ok)).toEqual([false, false, false, false, true, true]);
+        expect(results[0]).toMatchObject({ code: 'failed', message: 'Fetch da origin non riuscito: il remoto non ha risposto' });
+      }
+    } finally { writeFileSync(go, ''); }
+  });
+
+  it('ferma anche il fetch di un pull singolo', async () => {
+    limits.silentMs = 500;
+    const repo = await develop();
+    const go = join(base, 'via-pull');
+    spyFetch(repo, forever(go));
+    await use([repo]);
+    const stop = setTimeout(() => writeFileSync(go, ''), 6000);
+    const lines = await client.lines('/api/run', { ws: 'w1', repo: (await target(repo)).repo, operation: { op: 'pull' } });
+    clearTimeout(stop);
+    writeFileSync(go, '');
+    expect(lines.at(-1)).toMatchObject({ ok: false, code: 'failed', message: 'Fetch da origin non riuscito: il remoto non ha risposto' });
+  });
+
+  it('un fetch lento che continua a dire qualcosa, o un hook pre-push silenzioso, non si fermano', async () => {
+    limits.silentMs = 600;
+    const repo = await develop();
+    branch(repo, 'f', { push: true, more: 1 });
+    const theirs = colleague(repo, 'develop');
+    spyFetch(repo, 'for i in 1 2 3 4 5 6; do echo "ci sono" >&2; sleep 0.3; done');
+    hook(repo, 'pre-push', 'sleep 1.5');
+    await use([repo]);
+    expect((await run('fetch', [await target(repo)]))[0]).toMatchObject({ ok: true });
+    expect(sha(repo, 'origin/develop')).toBe(theirs);
+    expect((await run('push', (await preview('push')).map((r) => r.target)))[0]).toMatchObject({ ok: true });
+  });
+
+  it('i posti di rete sono 4 per tutto il server, azioni singole comprese; i comandi locali partono comunque', async () => {
+    const repos = await Promise.all(Array.from({ length: 6 }, develop));
+    const go = join(base, 'via-posti');
+    const started = join(base, 'posti-presi');
+    const targets: GroupTarget[] = [];
+    for (const repo of repos.slice(0, 4)) {
+      targets.push(await target(repo, heads('f'), branch(repo, 'f', { push: true, more: 1 })));
+      hook(repo, 'pre-push', `echo x >> '${started}'\n${forever(go)}`);
+    }
+    const note = spyFetch(repos[4]!);
+    await use(repos);
+    const group = run('push', targets);
+    await until(() => count(started) === 4);
+    const single = client.lines('/api/run', { ws: 'w1', repo: (await target(repos[4]!)).repo, operation: { op: 'fetch' } });
+    repos[5]!.write('x.txt', 'x');
+    expect((await client.lines('/api/run', { ws: 'w1', repo: (await target(repos[5]!)).repo, operation: { op: 'stage', paths: ['x.txt'] } })).at(-1)).toMatchObject({ ok: true });
+    await new Promise((r) => setTimeout(r, 500));
+    const early = count(note);
+    writeFileSync(go, '');
+    expect((await group).every((r) => r!.ok)).toBe(true);
+    expect((await single).at(-1)).toMatchObject({ ok: true });
+    expect(early).toBe(0);
+    expect(count(note)).toBe(1);
+  });
+
+  it('la destinazione si ricontrolla dopo l\'attesa di un posto di rete, non prima', async () => {
+    const repos = await Promise.all(Array.from({ length: 5 }, develop));
+    const go = join(base, 'via-attesa');
+    const started = join(base, 'attesa-presi');
+    for (const repo of repos) {
+      branch(repo, 'f', { push: true, more: 1 });
+      hook(repo, 'pre-push', `echo x >> '${started}'\n${forever(go)}`);
+    }
+    const last = repos[4]!;
+    const fork = join(dirname(last.path), 'fork.git');
+    execFileSync('git', ['clone', '-q', '--bare', last.remote!, fork]);
+    last.git('remote', 'add', 'fork', fork);
+    last.git('fetch', '-q', 'fork');
+    await use(repos);
+    const targets = (await preview('push')).map((r) => r.target);
+    const group = run('push', targets.slice(0, 4));
+    await until(() => count(started) === 4);
+    const waiting = run('push', targets.slice(4));
+    await new Promise((r) => setTimeout(r, 1000)); // è il suo turno, ma i posti sono tutti presi
+    last.git('branch', '-q', '--set-upstream-to=fork/f');
+    const before = refsOf(fork);
+    writeFileSync(go, '');
+    expect((await group).every((r) => r!.ok)).toBe(true);
+    expect((await waiting)[0]).toMatchObject({ ok: false, code: 'stale' });
+    expect(refsOf(fork)).toEqual(before);
+  });
+
+  it('chi aspetta il turno del proprio repository non occupa un posto di rete', async () => {
+    const repos = await Promise.all(Array.from({ length: 5 }, develop));
+    const go = join(base, 'via-turno');
+    await use(repos);
+    const commits = [];
+    for (const repo of repos.slice(0, 4)) {
+      hook(repo, 'pre-commit', forever(go));
+      repo.write('x.txt', 'x');
+      repo.git('add', '-A');
+      commits.push(client.lines('/api/run', { ws: 'w1', repo: (await target(repo)).repo, operation: { op: 'commit', message: 'x', amend: false } }));
+    }
+    await until(() => server.jobs() === 4);
+    await new Promise((r) => setTimeout(r, 300));
+    const free = await target(repos[4]!);
+    let early = false;
+    const group = run('fetch', await Promise.all(repos.map((repo) => target(repo))), (line) => { if (line.target?.repo === free.repo && !existsSync(go)) early = true; });
+    await Promise.race([until(() => early, 4000).catch(() => {}), group]);
+    writeFileSync(go, '');
+    expect((await group).every((r) => r!.ok)).toBe(true);
+    await Promise.all(commits);
+    expect(early).toBe(true);
   });
 });
 
@@ -553,6 +851,32 @@ describe('data dell\'ultimo fetch', () => {
     await use([repo]);
     await run('fetch', [await target(repo)]);
     expect((await statusOf(repo)).lastFetch).toBeNull();
+  });
+
+  it('sopravvive al riavvio, e un file perso o rovinato non fa danni', async () => {
+    const repo = await develop();
+    await use([repo]);
+    await run('fetch', [await target(repo)]);
+    const { lastFetch } = await statusOf(repo);
+    expect(lastFetch).not.toBeNull();
+    breakRemote(repo);
+    expect((await run('fetch', [await target(repo)]))[0]!.ok).toBe(false);
+    /** Come dopo un riavvio: moduli nuovi, memoria vuota. */
+    const reread = async () => {
+      vi.resetModules();
+      const { readStatus } = await import('../server/git/read');
+      const { repo: id } = await target(repo);
+      return (await readStatus({ id, name: 'x', folder: '.', path: repo.path, main: null, favorite: false })).lastFetch;
+    };
+    expect(await reread()).toBe(lastFetch);
+    const file = join(configDir(), 'fetches.json');
+    for (const text of ['{ rotto', '[]', 'null', '{"fetches":3}', JSON.stringify({ fetches: { [join(repo.path, '.git')]: 'ieri' } }), JSON.stringify({ fetches: { [join(repo.path, '.git')]: 9e15 } })]) {
+      writeFileSync(file, text);
+      expect(await reread(), text).toBeNull();
+    }
+    rmSync(file);
+    expect(await reread()).toBeNull();
+    expect(readFileSync(join(configDir(), 'workspaces.json'), 'utf8')).not.toContain('fetches');
   });
 
   it('vale per tutti i worktree, e conta anche un fetch riuscito che non ha portato riferimenti', async () => {
@@ -627,6 +951,47 @@ describe('fetch automatico', () => {
       await settle();
       expect(count(note)).toBe(round);
     }
+  });
+
+  it.skipIf(IS_WINDOWS)('salta chi è stato scaricato da meno dell\'intervallo, ma un giro lungo non fa perdere il successivo', async () => {
+    fake();
+    const [manual, slow] = [await develop(), await develop()];
+    const go = join(base, 'via-giro');
+    const [noteManual, noteSlow] = [spyFetch(manual), spyFetch(slow, `while [ ! -e '${go}' ]; do sleep 0.05; done`)];
+    await use([manual, slow], { autoFetchMinutes: 10 });
+    vi.advanceTimersByTime(7 * MINUTE);
+    expect((await run('fetch', [await target(manual)]))[0]!.ok).toBe(true);
+    vi.advanceTimersByTime(3 * MINUTE);
+    await until(() => count(noteSlow) === 1);
+    await settle();
+    expect(count(noteManual)).toBe(1);
+    vi.advanceTimersByTime(MINUTE / 2); // finisce mezzo minuto dopo essere partito
+    writeFileSync(go, '');
+    await settle();
+    vi.advanceTimersByTime(9.5 * MINUTE);
+    await until(() => count(noteSlow) === 2 && count(noteManual) === 2);
+    await settle();
+  });
+
+  it.skipIf(IS_WINDOWS)('comincia da chi non si scarica da più tempo', async () => {
+    const repos = await Promise.all(Array.from({ length: 4 }, develop));
+    const order = join(base, 'ordine');
+    const hours = [2, 5, 1, null]; // da quante ore; null: mai
+    for (const [i, repo] of repos.entries()) {
+      if (hours[i] !== null) {
+        repo.git('fetch', '-q');
+        const at = new Date(Date.now() - hours[i]! * 60 * MINUTE);
+        utimesSync(join(repo.path, '.git', 'FETCH_HEAD'), at, at);
+      }
+      spyFetch(repo, `echo ${hours[i]} >> '${order}'; sleep 0.${i + 3}`);
+    }
+    fake();
+    await use(repos, { autoFetchMinutes: 10 });
+    vi.advanceTimersByTime(10 * MINUTE);
+    await until(() => count(order) === 4);
+    const seen = readFileSync(order, 'utf8').trim().split('\n');
+    expect([seen.slice(0, 2).sort(), seen.slice(2)]).toEqual([['5', 'null'], ['2', '1']]);
+    await settle();
   });
 
   it.skipIf(IS_WINDOWS)('non si sovrappone a sé stesso e salta un repository con un\'operazione in corso', async () => {

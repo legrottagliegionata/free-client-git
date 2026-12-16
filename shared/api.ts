@@ -51,8 +51,19 @@ export type JobLine =
   | { type: 'end'; ok: boolean; code?: ErrorCode; message: string };
 
 export type GroupAction = 'fetch' | 'pull' | 'push';
-export interface GroupTarget { repo: RepoId; ref: string | null; sha: string | null }
-export interface GroupRow { target: GroupTarget; commits: number; selected: boolean; skip: string | null; warning: string | null }
-export interface GroupResult { target: GroupTarget; ok: boolean; code?: ErrorCode; message: string }
+export interface GroupTarget {
+  repo: RepoId; ref: string | null; sha: string | null;
+  destination?: string | null; warning?: string | null; // ciò che l'utente ha visto: obbligatori per eseguire push e pull. Le righe li hanno già
+}
+export interface GroupRow {
+  target: GroupTarget; commits: number; selected: boolean; skip: string | null; warning: string | null;
+  destination: string | null;                    // push: dove va (origin/x); pull: da dove arriva; fetch: null
+}
+export interface GroupResult {
+  target: GroupTarget; ok: boolean; code?: ErrorCode; message: string;
+  output?: string;                               // fine dell'output di git, quando serve a capire l'esito
+}
 export type GroupLine = { type: 'start'; job: string } | GroupResult; // la prima riga porta l'id per /api/cancel
+/** Lavoro in corso o in coda. started: millisecondi. */
+export interface JobInfo { id: string; kind: Operation['op'] | `group-${GroupAction}`; repos: RepoId[]; started: number }
 export type ServerEvent = { type: 'changed'; repo: RepoId } | { type: 'workspaces' } | { type: 'alive' };

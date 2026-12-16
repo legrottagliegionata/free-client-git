@@ -1,23 +1,23 @@
 import type { ErrorCode, GroupAction, GroupResult, GroupRow, GroupTarget, Operation, RepoInfo, Workspace } from '../../shared/api';
 import { currentRef, remoteNames, SHA, shaOf } from '../git/branch-ops';
-import { HEADS, integrationRef, isProtected, MissingCache, REMOTES, scanRepo, sentUpstream, shortName, type RepoScan } from '../git/branches';
+import { HEADS, isProtected, MissingCache, REMOTES, scanRepo, shortName, type RepoScan } from '../git/branches';
 import { invalid } from '../git/commit';
-import { parallel, type Outcome } from '../git/queue';
+import { UNREADABLE } from '../git/queue';
 import { git, GitError } from '../git/run';
 import { pullSource, pushDestination } from '../git/sync';
 import { repoPaths } from './discover';
 
-const NETWORK_PARALLEL = 4;
-const UNREADABLE = 'Impossibile leggere il repository: controlla che la cartella esista ancora';
 const NO_REMOTE = 'Il repository non ha un remoto';
 
 /** Una riga dell'anteprima, con il codice d'errore che avrebbe all'esecuzione se è saltata. */
 interface Assessed { row: GroupRow; code?: ErrorCode }
 
-const skipped = (target: GroupTarget, code: ErrorCode, skip: string, commits = 0): Assessed =>
-  ({ row: { target, commits, selected: false, skip, warning: null }, code });
-const shown = (target: GroupTarget, commits: number, warning: string | null): Assessed =>
-  ({ row: { target, commits, selected: warning === null, skip: null, warning } });
+function assess(target: GroupTarget, row: Pick<GroupRow, 'commits' | 'selected' | 'skip' | 'warning' | 'destination'>, code?: ErrorCode): Assessed {
+  const { destination, warning } = row;
+  return { row: { target: { ...target, destination, warning }, ...row }, code };
+}
+const skipped = (target: GroupTarget, code: ErrorCode, skip: string, destination: string | null = null, commits = 0) =>
+  assess(target, { commits, selected: false, skip, warning: null, destination }, code);
 
 /** Il motivo scritto per l'utente; un errore di git non previsto vuol dire che il repository non si legge. */
 function skippedFor(target: GroupTarget, error: unknown): Assessed {
@@ -40,12 +40,16 @@ export function parseGroup(body: Record<string, unknown>, running: boolean): { a
   if (running && body.targets.length === 0) return invalid('Seleziona almeno una riga');
   const targets = body.targets.map((value: unknown): GroupTarget => {
     if (typeof value !== 'object' || value === null) return invalid('Un repository dell\'elenco non è valido');
-    const { repo, ref, sha, ...extra } = value as Record<string, unknown>;
+    const { repo, ref, sha, destination, warning, ...extra } = value as Record<string, unknown>;
     if (typeof repo !== 'string' || Object.keys(extra).length) return invalid('Un repository dell\'elenco non è valido');
     if (ref !== null && (typeof ref !== 'string' || !isBranchRef(ref))) return invalid('Un branch dell\'elenco non è valido');
     if (sha !== null && (typeof sha !== 'string' || !SHA.test(sha))) return invalid('Un commit dell\'elenco non è valido');
     if (running && action !== 'fetch' && (ref === null || sha === null)) return invalid('Indica il branch e il commit mostrati nell\'anteprima');
-    return { repo, ref, sha };
+    for (const seen of [destination, warning]) {
+      if (seen !== undefined && seen !== null && typeof seen !== 'string') return invalid('La destinazione o l\'avviso di una riga non sono validi');
+      if (running && action !== 'fetch' && seen === undefined) return invalid('Indica la destinazione e l\'avviso mostrati nell\'anteprima');
+    }
+    return { repo, ref, sha, destination, warning } as GroupTarget;
   });
   return { action, targets };
 }
@@ -71,27 +75,31 @@ async function fetchRow({ repo, common }: Place): Promise<Assessed> {
   const target: GroupTarget = { repo: repo.id, ref: null, sha: null };
   if (common === null) return skipped(target, 'failed', UNREADABLE);
   try {
-    return (await remoteNames(repo.path)).length ? shown(target, 0, null) : skipped(target, 'noRemote', NO_REMOTE);
+    if ((await remoteNames(repo.path)).length === 0) return skipped(target, 'noRemote', NO_REMOTE);
+    return assess(target, { commits: 0, selected: true, skip: null, warning: null, destination: null });
   } catch (error) { return skippedFor(target, error); }
 }
 
-async function pullRow(ws: Workspace, { repo, common }: Place, wanted: string | null): Promise<Assessed> {
+async function pullRow({ repo, common }: Place, wanted: string | null): Promise<Assessed> {
   const { path } = repo;
   const target: GroupTarget = { repo: repo.id, ref: wanted, sha: null };
   if (common === null) return skipped(target, 'failed', UNREADABLE);
+  const current = await currentRef(path);
   try {
-    const current = await currentRef(path);
     target.ref ??= current;
     if (target.ref !== null) target.sha = await shaOf(path, target.ref);
-    if (current !== null && target.ref !== current) return skipped(target, 'invalid', 'Non è il branch corrente');
-    const { row, name } = await pullSource(path);
-    if (row.gone) return skipped(target, 'invalid', `${name} non esiste più sul remoto`);
-    if (row.ahead && row.behind) return skipped(target, 'diverged', divergence(name, row), row.behind);
-    if (row.behind === 0) return shown(target, 0, 'Nessun commit da ricevere secondo l\'ultimo fetch');
-    // Un branch di lavoro che segue develop: il pull ci porterebbe i commit degli altri.
-    const own = sentUpstream(row, await integrationRef(path, ws)).sent;
-    return shown(target, row.behind, own ? null : `Il branch segue ${name}: il pull ne riceve i commit`);
-  } catch (error) { return skippedFor(target, error); }
+    if (current !== null && target.ref !== current) return skipped(target, 'stale', 'Non è il branch corrente');
+    const { row, branch, name } = await pullSource(path);
+    if (row.gone) return skipped(target, 'invalid', `${name} non esiste più sul remoto`, name);
+    if (row.ahead && row.behind) return skipped(target, 'diverged', divergence(name, row), name, row.behind);
+    // Per esempio un branch di lavoro che segue develop: il pull ci porterebbe i commit degli altri.
+    const warning = branch === shortName(row.ref) ? null : `Il branch segue ${name}, che ha un nome diverso: il pull ne riceve i commit`;
+    return assess(target, { commits: row.behind, selected: row.behind > 0 && warning === null, skip: null, warning, destination: name });
+  } catch (error) {
+    const found = skippedFor(target, error);
+    // Con HEAD staccato il branch chiesto non è più quello corrente.
+    return wanted !== null && current === null && found.code === 'invalid' ? { ...found, code: 'stale' } : found;
+  }
 }
 
 const divergence = (name: string, { ahead, behind }: { ahead: number; behind: number }) =>
@@ -108,7 +116,7 @@ async function pushRow(repo: RepoInfo, scan: RepoScan, ref: string): Promise<Ass
   try {
     const { remote, branch: there, follow } = await pushDestination(repo.path, row, scan.integration);
     const name = `${remote}/${there}`;
-    if (branch.state === 'diverged') return skipped(target, 'diverged', divergence(name, branch), branch.ahead);
+    if (branch.state === 'diverged') return skipped(target, 'diverged', divergence(name, branch), name, branch.ahead);
     const exists = scan.refs.some((r) => r.ref === `${REMOTES}${name}`);
     const shielded = isProtected(`${HEADS}${there}`, scan.integration);
     const warnings: string[] = [];
@@ -120,7 +128,8 @@ async function pushRow(repo: RepoInfo, scan: RepoScan, ref: string): Promise<Ass
     // ↑ vale solo rispetto a un branch seguito che esiste: altrimenti si contano i commit che il remoto non ha affatto.
     const commits = !follow && !branch.gone ? branch.ahead
       : Number(await git(repo.path, ['rev-list', '--count', branch.sha, '--not', `--remotes=${remote}`]));
-    return shown(target, commits, warnings.join('. ') || null);
+    const warning = warnings.join('. ') || null;
+    return assess(target, { commits, selected: warning === null, skip: null, warning, destination: name });
   } catch (error) { return skippedFor(target, error); }
 }
 
@@ -134,7 +143,7 @@ async function pushRows({ repo, common }: Place, scanOf: (place: Place) => Promi
     if (ref === null) return [skipped(target, 'invalid', 'HEAD è staccato: non c\'è un branch da inviare')];
     const scan = await scanOf({ repo, common });
     if (ref !== undefined && !scan.branches.some((b) => b.ref === ref)) {
-      return [skipped({ ...target, ref }, 'invalid', wanted === null ? 'Il branch corrente non ha ancora commit' : 'Il branch non esiste più')];
+      return [skipped({ ...target, ref }, 'stale', wanted === null ? 'Il branch corrente non ha ancora commit' : 'Il branch non esiste più')];
     }
     const refs = ref === undefined ? scan.branches.map((b) => b.ref) : [ref];
     return (await Promise.all(refs.map((r) => pushRow(repo, scan, r)))).filter((a) => a !== null);
@@ -156,7 +165,7 @@ export async function preview(ws: Workspace, action: GroupAction, targets: Group
     return (await Promise.all(own.map(fetchRow))).map((a) => a.row);
   }
   if (action === 'pull') {
-    const rows = await Promise.all((asked ?? all.map((place) => ({ place, ref: null }))).map((a) => pullRow(ws, a.place, a.ref)));
+    const rows = await Promise.all((asked ?? all.map((place) => ({ place, ref: null }))).map((a) => pullRow(a.place, a.ref)));
     return uniqueBy(rows, ({ row }) => `${row.target.repo}\0${row.target.ref}`).map((a) => a.row);
   }
   const cache = await MissingCache.load();
@@ -172,24 +181,39 @@ export async function preview(ws: Workspace, action: GroupAction, targets: Group
 }
 
 /** Esegue un'operazione nella coda del suo repository; check si ripete subito prima, e se lancia l'operazione non parte. */
-export type RunOperation = (repo: RepoInfo, operation: Operation, check?: () => Promise<void>) => Promise<Outcome>;
+export type RunOperation = (repo: RepoInfo, operation: Operation, check?: () => Promise<void>) => Promise<Omit<GroupResult, 'target'>>;
 
-/** Parte solo ciò che l'anteprima mostrerebbe adesso, sullo stesso commit. */
-async function checkPush(ws: Workspace, place: Place, cache: MissingCache, ref: string, sha: string): Promise<void> {
-  let scan: RepoScan | undefined;
-  const scanOf = async () => (scan ??= await scanRepo(place.repo.path, ws, cache));
-  const [found] = await pushRows(place, scanOf, ref);
-  if (scan && scan.branches.find((b) => b.ref === ref)?.sha !== sha) {
-    throw new GitError('stale', 'Il branch è cambiato dopo l\'anteprima: nulla è stato inviato. Ricontrolla e riprova');
-  }
-  if (!found) throw new GitError('stale', 'Il branch non ha più nulla da inviare: ricontrolla l\'anteprima');
-  if (found.code) throw new GitError(found.code, found.row.skip!);
+/** Parte solo ciò che l'anteprima mostrerebbe adesso, e solo se è ciò che l'utente ha visto: stesso commit, destinazione e avviso. */
+function confirm(found: Assessed | undefined, seen: GroupTarget): void {
+  const stale = (what: string) => new GitError('stale', `${what}. Non è stato fatto nulla: ricontrolla l'anteprima e riprova`);
+  if (!found) throw stale('Il branch non ha più nulla da inviare');
+  const { row, code } = found;
+  if (row.target.sha !== null && row.target.sha !== seen.sha) throw stale('Il branch è cambiato dopo l\'anteprima');
+  if (code) throw new GitError(code, row.skip!);
+  if (row.destination !== seen.destination) throw stale(`Dopo l'anteprima è cambiato il branch remoto, che adesso è ${row.destination}`);
+  if (row.warning !== seen.warning) throw stale(`La situazione è cambiata dopo l'anteprima${row.warning === null ? '' : `: ${row.warning}`}`);
 }
 
-async function checkPull(path: string, ref: string, sha: string): Promise<void> {
-  if (await currentRef(path) !== ref || await shaOf(path, ref) !== sha) {
-    throw new GitError('stale', 'Il branch corrente è cambiato dopo l\'anteprima: nulla è stato aggiornato. Ricontrolla e riprova');
-  }
+const MAX_OUTPUT_BYTES = 8 * 1024;
+
+/** Conserva la fine dell'output di git: righe intere, senza i passaggi intermedi delle percentuali. */
+export function outputTail(): { add(text: string): void; read(): string } {
+  let kept = '';
+  // Una riga di avanzamento si riscrive da capo dopo ogni \r: conta solo l'ultima versione.
+  const settled = (text: string) => text.replace(/\r\n/g, '\n').replace(/[^\n]*\r(?=[^\r\n])/g, '');
+  return {
+    add(text) {
+      kept += text;
+      if (kept.length > 8 * MAX_OUTPUT_BYTES) kept = settled(kept).slice(-4 * MAX_OUTPUT_BYTES);
+    },
+    read() {
+      const lines = settled(kept).trimEnd().split('\n');
+      let size = 0;
+      let from = lines.length;
+      while (from > 0 && size + Buffer.byteLength(lines[from - 1]!) + 1 <= MAX_OUTPUT_BYTES) size += Buffer.byteLength(lines[--from]!) + 1;
+      return lines.slice(from).join('\n');
+    },
+  };
 }
 
 /**
@@ -205,27 +229,30 @@ export async function runGroup(
 
   interface Work { place: Place; targets: GroupTarget[] }
   const chains = new Map<string, Map<string, Work>>(); // repository -> lavori diversi
-  for (const target of uniqueBy(targets, (t) => `${t.repo}\0${t.ref}\0${t.sha}`)) {
+  for (const target of uniqueBy(targets, (t) => JSON.stringify(t))) {
     const place = places.get(target.repo)!;
     const chain = chains.get(keyOf(place)) ?? new Map<string, Work>();
     chains.set(keyOf(place), chain);
-    const key = action === 'fetch' ? '' : `${action === 'pull' ? target.repo : ''}\0${target.ref}\0${target.sha}`;
+    const { repo, ...rest } = target;
+    const key = action === 'fetch' ? '' : JSON.stringify(action === 'pull' ? target : rest);
     const work = chain.get(key) ?? { place, targets: [] };
     chain.set(key, work);
     work.targets.push(target);
   }
 
-  const perform = ({ place, targets: [first] }: Work): Promise<Outcome> => {
+  const perform = ({ place, targets: [first] }: Work): ReturnType<RunOperation> => {
     if (action === 'fetch') return run(place.repo, { op: 'fetch' });
     const [ref, sha] = [first!.ref!, first!.sha!];
-    if (action === 'pull') return run(place.repo, { op: 'pull' }, () => checkPull(place.repo.path, ref, sha));
-    return run(place.repo, { op: 'push', ref, sha }, () => checkPush(ws, place, cache, ref, sha));
+    if (action === 'pull') return run(place.repo, { op: 'pull' }, async () => confirm(await pullRow(place, ref), first!));
+    const scan = (p: Place) => scanRepo(p.repo.path, ws, cache);
+    return run(place.repo, { op: 'push', ref, sha }, async () => confirm((await pushRows(place, scan, ref))[0], first!));
   };
-  await parallel([...chains.values()], NETWORK_PARALLEL, async (chain) => {
+  // Tutti in coda subito: quanti lavorano insieme lo decidono i posti di rete, che si prendono solo al proprio turno.
+  await Promise.all([...chains.values()].map(async (chain) => {
     for (const work of chain.values()) {
       const outcome = await perform(work);
       for (const target of work.targets) onResult({ target, ...outcome });
     }
-  });
+  }));
   await cache.save();
 }

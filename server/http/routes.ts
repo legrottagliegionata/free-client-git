@@ -1,7 +1,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { ErrorCode, GroupLine, GroupTarget, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
+import type { ErrorCode, GroupLine, GroupTarget, JobInfo, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
 import { readCommit, readDiff, readLog, readRefs, readReplaced, readStatus } from '../git/read';
 import { parallel, perform, type Outcome } from '../git/queue';
@@ -11,7 +11,7 @@ import { watchRepos } from '../watch';
 import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../workspace/autofetch';
 import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
 import { discover, propose } from '../workspace/discover';
-import { parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
+import { outputTail, parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
 import { buildTickets } from '../workspace/tickets';
 import type { Auth } from './auth';
 
@@ -72,9 +72,8 @@ function emptyStatus(id: RepoId, error: string): RepoStatus {
 }
 
 export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; close(): Promise<void> } {
-  const discovered = new Map<string, RepoInfo[]>();
-  // Una scoperta iniziata prima di un salvataggio non deve rimettere in cache l'elenco vecchio.
-  let generation = 0;
+  // Ogni elenco vale solo per la configurazione da cui è nato: un lavoro partito prima di un salvataggio può rimettere qui quello vecchio.
+  const discovered = new Map<string, { config: string; list: RepoInfo[] }>();
   let watcher: { close(): void; failed(): boolean } | null = null;
   let watched = '';
   let watching: Promise<void> = Promise.resolve();
@@ -83,7 +82,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   function refreshWatch(): Promise<void> {
     watching = watching.then(async () => {
       const all = new Map<RepoId, RepoInfo>();
-      for (const list of discovered.values()) for (const repo of list) all.set(repo.id, repo);
+      for (const { list } of discovered.values()) for (const repo of list) all.set(repo.id, repo);
       const key = [...all.values()].map((r) => `${r.id}=${r.path}`).sort().join('\n');
       if (key === watched && !watcher?.failed()) return;
       watched = key;
@@ -102,14 +101,16 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   }
 
   async function rediscover(ws: Workspace): Promise<RepoInfo[]> {
-    const started = generation;
     const list = await discover(ws);
-    if (started === generation) discovered.set(ws.id, list);
+    discovered.set(ws.id, { config: JSON.stringify(ws), list });
     await refreshWatch();
     return list;
   }
 
-  const reposOf = async (ws: Workspace) => discovered.get(ws.id) ?? rediscover(ws);
+  async function reposOf(ws: Workspace): Promise<RepoInfo[]> {
+    const known = discovered.get(ws.id);
+    return known?.config === JSON.stringify(ws) ? known.list : rediscover(ws);
+  }
 
   // Gli id si risolvono dall'ultima scoperta: il browser non indica mai un percorso.
   async function repoOf(ws: Workspace, id: string): Promise<RepoInfo> {
@@ -146,7 +147,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     for (const id of new Set([repo.id, ...affected])) deps.emit({ type: 'changed', repo: id });
   }
 
-  const jobs = new Map<string, AbortController>();
+  const jobs = new Map<string, { info: JobInfo; ws: string; controller: AbortController }>();
   const settling = new Set<Promise<unknown>>();
   let closing = false;
 
@@ -158,12 +159,12 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   }
 
   /** Avvia un lavoro che continua anche se il browser se ne va: la prima riga porta l'id con cui annullarlo. */
-  async function startJob(stream: () => Stream, work: (out: Stream, signal: AbortSignal) => Promise<JobLine | void>): Promise<void> {
+  async function startJob(stream: () => Stream, about: { ws: string; kind: JobInfo['kind']; repos: RepoId[] }, work: (out: Stream, signal: AbortSignal) => Promise<JobLine | void>): Promise<void> {
     // Nessun await tra questo controllo e la registrazione: una richiesta in volo durante close() non deve partire.
     if (closing) throw new HttpError(503, 'Il server si sta chiudendo');
     const id = randomUUID();
     const controller = new AbortController();
-    jobs.set(id, controller);
+    jobs.set(id, { info: { id, kind: about.kind, repos: about.repos, started: Date.now() }, ws: about.ws, controller });
     const out = stream();
     out.write({ type: 'start', job: id } satisfies JobLine);
     const finished = (async () => {
@@ -231,7 +232,6 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
           if (error instanceof ConfigError) throw error;
           throw new HttpError(500, 'Impossibile salvare la configurazione: controlla il file dei workspace');
         }
-        generation++;
         discovered.clear();
         void refreshWatch();
         await autoFetch.refresh();
@@ -346,7 +346,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
         const operation = parseOperation(body.operation);
         const ws = await workspaceOf(body.ws);
         const repo = await repoOf(ws, body.repo);
-        await startJob(stream, async (out, signal) => {
+        await startJob(stream, { ws: ws.id, kind: operation.op, repos: [repo.id] }, async (out, signal) => {
           const ctx: Context = { repo, ws, signal, onOutput: (text) => out.write({ type: 'output', text } satisfies JobLine) };
           return { type: 'end', ...await runOperation(ctx, operation) };
         });
@@ -354,10 +354,18 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       },
     },
     {
+      // Serve a ritrovare, dopo aver ricaricato la finestra, i lavori in corso e in coda.
+      method: 'GET', path: '/api/jobs',
+      async handler({ query }) {
+        const ws = await workspaceOf(required(query, 'ws'));
+        return [...jobs.values()].filter((job) => job.ws === ws.id).map((job) => job.info);
+      },
+    },
+    {
       method: 'POST', path: '/api/cancel',
       async handler({ body }) {
         const job = isRecord(body) && typeof body.job === 'string' ? jobs.get(body.job) : undefined;
-        job?.abort();
+        job?.controller.abort();
         return { cancelled: job !== undefined };
       },
     },
@@ -372,8 +380,15 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       method: 'POST', path: '/api/group/run',
       async handler({ body, stream }) {
         const { ws, action, targets, repos } = await groupRequest(body, true);
-        await startJob(stream, async (out, signal) => {
-          const run: RunOperation = (repo, operation, check) => runOperation({ repo, ws, signal, onOutput: () => {} }, operation, check);
+        const about = { ws: ws.id, kind: `group-${action}` as const, repos: [...new Set(targets.map((t) => t.repo))] };
+        await startJob(stream, about, async (out, signal) => {
+          const run: RunOperation = async (repo, operation, check) => {
+            const tail = outputTail();
+            let keep = false;
+            const outcome = await runOperation({ repo, ws, signal, onOutput: tail.add, keepOutput: () => { keep = true; } }, operation, check);
+            const output = outcome.ok && !keep ? '' : tail.read();
+            return output ? { ...outcome, output } : outcome;
+          };
           await runGroup(ws, action, targets, (result) => out.write(result satisfies GroupLine), { repos, run });
         });
         return undefined;
@@ -410,7 +425,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     jobs: () => jobs.size,
     async close() {
       closing = true;
-      for (const job of jobs.values()) job.abort();
+      for (const job of jobs.values()) job.controller.abort();
       await autoFetch.close();
       await Promise.allSettled([...settling]);
       watcher?.close();

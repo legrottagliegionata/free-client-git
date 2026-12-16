@@ -6,8 +6,9 @@ import { repoPaths } from '../workspace/discover';
 import { configValues, currentRef, moveHead, remoteNames, requireIdle, SHA, shaOf } from './branch-ops';
 import { HEADS, integrationRef, isProtected, REMOTES, sentUpstream, shortName, type RefRow } from './branches';
 import { headOf, invalid, lines, lockFailure, shortHash, words } from './commit';
-import { lastFetch, noteFetch, readRefs, wasTipOf } from './read';
-import { git, GitError } from './run';
+import { lastFetch, noteFetch } from './last-fetch';
+import { readRefs, wasTipOf } from './read';
+import { git, GitError, SilentError } from './run';
 import type { Context } from './write';
 
 /** Remoto e nome sul remoto del branch seguito, secondo git: il riferimento locale può avere un altro nome, e il remoto può contenere "/". */
@@ -28,6 +29,9 @@ function accessDenied(stderr: string): boolean {
   if (/^fatal: unable to access .*The requested URL returned error: 40[13]/.test(own)) return true;
   return own === 'fatal: Could not read from remote repository.' && /Permission denied \(/.test(all[end - 1] ?? '');
 }
+
+/** Dopo quanto silenzio si ferma un fetch. Modificabile nei test, che non possono aspettare un minuto. */
+export const limits = { silentMs: 60_000 };
 
 const TAGS = 'refs/tags/';
 const DENIED = 'il remoto ha rifiutato l\'accesso, controlla le credenziali o la chiave SSH';
@@ -75,16 +79,27 @@ async function fetchRemote(ctx: Context, remote: string): Promise<void> {
       if (rules) runs.push({ flags: ['--no-prune', '--no-write-fetch-head'], rules: [...rules, ...excluded] });
     }
   }
-  if (ignored.length) ctx.onOutput(`GitWorkspaces non applica queste regole di fetch di ${remote}: ${configured.filter((_, i) => ignored.includes(specs[i]!)).join(', ')}\n`);
+  if (ignored.length) {
+    ctx.keepOutput?.();
+    ctx.onOutput(`GitWorkspaces non applica queste regole di fetch di ${remote}: ${configured.filter((_, i) => ignored.includes(specs[i]!)).join(', ')}\n`);
+  }
   try {
     for (const { flags, rules } of runs) {
       // --refmap vuoto: altrimenti git applica comunque le regole configurate, oltre a quelle indicate qui.
-      const args = ['fetch', '--no-prune-tags', ...flags, ...(rules ? ['--refmap=', '--stdin'] : []), remote];
-      await git(path, args, { mode: 'write', signal: ctx.signal, onOutput: ctx.onOutput, input: rules?.map((r) => `${r}\n`).join(''), unattended: ctx.unattended });
+      // --progress: senza un terminale un trasferimento lungo tacerebbe, e sembrerebbe un remoto che non risponde.
+      const args = ['fetch', '--progress', '--no-prune-tags', ...flags, ...(rules ? ['--refmap=', '--stdin'] : []), remote];
+      await git(path, args, {
+        mode: 'write', network: true, silentMs: limits.silentMs, unattended: ctx.unattended,
+        signal: ctx.signal, onOutput: ctx.onOutput, input: rules?.map((r) => `${r}\n`).join(''),
+      });
     }
-    noteFetch(paths.commonDir);
+    await noteFetch(paths.commonDir);
   } catch (error) {
     if (!(error instanceof GitError) || error.code === 'cancelled') throw error;
+    if (error instanceof SilentError) {
+      ctx.onOutput(`Fermato: nessuna risposta da ${remote} per ${limits.silentMs / 1000} secondi\n`);
+      throw new GitError('failed', `Fetch da ${remote} non riuscito: il remoto non ha risposto`, error.stderr);
+    }
     const locked = await lockFailure(error.stderr);
     if (locked) throw locked;
     throw accessDenied(error.stderr)
@@ -111,7 +126,7 @@ export async function fetchOperation(ctx: Context): Promise<string> {
   throw new GitError(code, `Fetch non riuscito da ${[...failed.keys()].join(', ')}${done.length ? `; riuscito da ${done.join(', ')}` : ''}. Leggi l'output di git`);
 }
 
-export interface PullSource { row: RefRow; upstream: string; remote: string; /** Nome leggibile: "origin/develop". */ name: string }
+export interface PullSource { row: RefRow; upstream: string; remote: string; /** Nome del branch sul remoto. */ branch: string; /** Nome leggibile: "origin/develop". */ name: string }
 
 /** Da dove il branch corrente riceverebbe i commit, con i controlli che non richiedono la rete. */
 export async function pullSource(path: string): Promise<PullSource> {
@@ -122,7 +137,7 @@ export async function pullSource(path: string): Promise<PullSource> {
   const row = (await readRefs(path)).find((r) => r.ref === branch);
   const tracked = row ? await trackingOf(path, row) : null;
   if (!row?.upstream || !tracked) return invalid('Il branch corrente non segue un branch remoto: non c\'è nulla da cui fare pull');
-  return { row, upstream: row.upstream, remote: tracked.remote, name: `${tracked.remote}/${tracked.branch}` };
+  return { row, upstream: row.upstream, ...tracked, name: `${tracked.remote}/${tracked.branch}` };
 }
 
 export async function pullOperation(ctx: Context): Promise<string> {
@@ -164,8 +179,10 @@ export async function pushDestination(path: string, row: RefRow, integration: st
   return pushTarget(path, row, await trackingOf(path, row), integration);
 }
 
+interface PushLine { flag: string; summary: string }
+
 /** Righe di --porcelain del nostro refspec. Un hook può imitarle: con un solo indirizzo vale l'ultima, scritta da git dopo l'hook; con più indirizzi solo se sono quante ci si aspetta. */
-function pushResults(stdout: string, refspec: string, urls: number): { flag: string; summary: string }[] {
+function pushResults(stdout: string, refspec: string, urls: number): PushLine[] {
   const own = stdout.split('\n').filter((l) => l.slice(1).startsWith(`\t${refspec}\t`)).map((l) => ({ flag: l[0]!, summary: l.slice(refspec.length + 3) }));
   return urls === 1 ? own.slice(-1) : own.length === urls ? own : [];
 }
@@ -193,7 +210,7 @@ async function remoteTip(ctx: Context, target: PushTarget, pushUrl: string): Pro
   const ref = `${HEADS}${target.branch}`;
   try {
     const same = (await git(path, ['remote', 'get-url', target.remote])).trim() === pushUrl;
-    const out = await git(path, ['ls-remote', same ? target.remote : pushUrl, ref], { signal: ctx.signal, timeoutMs: REMOTE_CHECK_MS });
+    const out = await git(path, ['ls-remote', same ? target.remote : pushUrl, ref], { signal: ctx.signal, network: true, timeoutMs: REMOTE_CHECK_MS });
     return lines(out).map((l) => l.split('\t')).find(([, name]) => name === ref)?.[0] ?? null;
   } catch { return undefined; }
 }
@@ -206,7 +223,7 @@ interface Push { op: Extract<Operation, { op: 'push' | 'forcePush' }>; target: P
 
 /**
  * L'esito di un push che git non ha concluso con successo. Dipende solo dalla riga di git per il nostro refspec e da dove punta il
- * remoto adesso. Restituisce normalmente se entrambi confermano l'invio, altrimenti lancia l'errore:
+ * remoto adesso. Restituisce le righe di git se entrambi confermano l'invio, altrimenti lancia l'errore:
  *
  *   riga di git    | remoto al nostro commit | altro commit o assente | non leggibile
  *   riuscito       | inviato                 | failed, "segnalato"    | failed, "segnalato"
@@ -216,7 +233,7 @@ interface Push { op: Extract<Operation, { op: 'push' | 'forcePush' }>; target: P
  *
  * Con più indirizzi vale lo stesso, contando righe e indirizzi.
  */
-async function settlePush(ctx: Context, { op, target, refspec, urls, trace, forceable }: Push, error: GitError): Promise<void> {
+async function settlePush(ctx: Context, { op, target, refspec, urls, trace, forceable }: Push, error: GitError): Promise<PushLine[]> {
   const { path } = ctx.repo;
   const name = `${target.remote}/${target.branch}`;
   const fail = (code: ErrorCode, message: string) => new GitError(code, message, error.stderr);
@@ -239,7 +256,7 @@ async function settlePush(ctx: Context, { op, target, refspec, urls, trace, forc
     : unread ? `Non è stato possibile controllare ${name}`
     : `${name} non è a questo commit`;
 
-  if (accepted === urls.length && arrived === urls.length) return;
+  if (accepted === urls.length && arrived === urls.length) return own;
   if (accepted > arrived) throw fail('failed', `Git ha segnalato che ${name} ha ricevuto il commit, ma non è stato possibile confermarlo: fai fetch per controllare${several ? `. ${state}` : ''}`);
   if (end === 'hook') throw fail('failed', `L'hook pre-push ha fermato il push: leggi l'output. ${state}`);
   if (several) throw fail('failed', `Il push su ${name} non risulta confermato da tutti gli indirizzi: leggi l'output di git. ${state}${pending}`);
@@ -298,21 +315,21 @@ export async function pushOperation(ctx: Context, op: Extract<Operation, { op: '
   if (ctx.signal.aborted) throw new GitError('cancelled', 'Operazione annullata');
 
   let note = '';
-  let upToDate = false;
+  let results: PushLine[];
   const dir = await mkdtemp(join(tmpdir(), 'gitworkspaces-push-'));
   const trace = join(dir, 'trace');
   try {
     await writeFile(trace, '', { mode: 0o600 });
     const out = await git(path, args, {
-      mode: 'write', signal: ctx.signal, onOutput: ctx.onOutput, trace,
+      mode: 'write', network: true, signal: ctx.signal, onOutput: ctx.onOutput, trace,
       // Con mirror git rifiuta qualunque refspec.
       config: [[`remote.${target.remote}.mirror`, 'false']],
     });
-    const results = pushResults(out, refspec, urls.length);
-    upToDate = results.length === urls.length && results.every((r) => r.flag === '=');
+    results = pushResults(out, refspec, urls.length);
   } catch (error) {
     if (!(error instanceof GitError)) throw error;
-    await settlePush(ctx, { op, target, refspec, urls, trace, forceable: !shielded && followed }, error);
+    results = await settlePush(ctx, { op, target, refspec, urls, trace, forceable: !shielded && followed }, error);
+    ctx.keepOutput?.();
     note = ' (il remoto lo ha ricevuto, poi la connessione si è interrotta: controlla l\'output)';
   } finally {
     // L'esito del push è già deciso: una cartella temporanea rimasta non deve cambiarlo.
@@ -320,6 +337,12 @@ export async function pushOperation(ctx: Context, op: Extract<Operation, { op: '
   }
   if (target.follow && !await setUpstream(path, shortName(op.ref), target)) note += `, ma non è stato possibile impostare ${name} come branch seguito`;
   const short = await shortHash(path, op.sha);
-  if (upToDate) return `${name} è già aggiornato: ${short}${note}`;
+  // "*": git ha creato il branch, che secondo l'ultimo fetch (e quindi secondo chi ha chiesto il push) esisteva già.
+  const existed = target.follow ? refs.some((r) => r.ref === `${REMOTES}${name}`) : !row.gone;
+  const created = results.filter((r) => r.flag === '*').length;
+  if (existed && created) {
+    note += urls.length === 1 ? `. ${name} non esisteva più sul remoto ed è stato ricreato` : `. ${name} non esisteva su ${created} indirizzi di ${urls.length} ed è stato creato`;
+  }
+  if (results.length === urls.length && results.every((r) => r.flag === '=')) return `${name} è già aggiornato: ${short}${note}`;
   return `${op.op === 'forcePush' ? 'Push forzato' : 'Push'} su ${name}: ${short}${note}`;
 }

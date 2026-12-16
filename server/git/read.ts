@@ -3,6 +3,7 @@ import { lstat, open, readFile, readlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Commit, DiffView, FileChange, Pending, Replaced, RepoInfo, RepoStatus } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
+import { lastFetch } from './last-fetch';
 import { git, GitError } from './run';
 
 const MAX_DIFF_CHARS = 300_000;
@@ -21,22 +22,6 @@ const PENDING: [string, Exclude<Pending, null>][] = [
 export async function pendingOperation(gitDir: string): Promise<Pending> {
   for (const [file, name] of PENDING) if (await exists(join(gitDir, file))) return name;
   return null;
-}
-
-// Ultimo fetch riuscito per cartella comune di git: un fetch non riuscito svuota FETCH_HEAD, e la data andrebbe persa.
-const fetched = new Map<string, number>();
-
-/** Data dell'ultimo fetch riuscito, in uno qualunque dei worktree noti. Un FETCH_HEAD vuoto è di un fetch non riuscito. */
-export async function lastFetch({ gitDir, commonDir }: { gitDir: string; commonDir: string }): Promise<number | null> {
-  const dates = await Promise.all([gitDir, commonDir].map((dir) => stat(join(dir, 'FETCH_HEAD')).then((s) => (s.size > 0 ? s.mtimeMs : 0), () => 0)));
-  const last = Math.max(fetched.get(commonDir) ?? 0, ...dates);
-  if (last > 0) fetched.set(commonDir, last);
-  return last || null;
-}
-
-/** Un fetch riuscito può lasciare FETCH_HEAD vuoto, se il remoto non aveva nulla da dare. */
-export function noteFetch(commonDir: string): void {
-  fetched.set(commonDir, Date.now());
 }
 
 interface Parsed { head: string | null; branch: string | null; upstream: string | null; ahead: number; behind: number; stash: number; files: FileChange[] }

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { git, GitError } from '../server/git/run';
+import { git, GitError, SilentError } from '../server/git/run';
 import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
 
 const touched = ['GIT_DIR', 'GIT_SSH_COMMAND', 'GIT_TRACE2_REDACT', 'SSH_AUTH_SOCK'];
@@ -54,6 +54,25 @@ describe('esecutore git', () => {
       massimo = Math.max(massimo, attivi);
     }
     expect(massimo).toBe(8);
+  });
+
+  it('con molti comandi di rete fermi un comando locale trova sempre posto', async () => {
+    const stop = new AbortController();
+    const stuck = Array.from({ length: 10 }, () => git(repo.path, ['-c', 'alias.s=!sleep 5', 's'], { network: true, signal: stop.signal }).catch((e) => e));
+    await sleep(200);
+    const start = Date.now();
+    await git(repo.path, ['rev-parse', 'HEAD']);
+    expect(Date.now() - start).toBeLessThan(1500);
+    stop.abort();
+    for (const error of await Promise.all(stuck)) expect(error).toMatchObject({ code: 'cancelled' });
+  });
+
+  it('con un limite di silenzio ferma chi non scrive più, non chi continua a scrivere', async () => {
+    const start = Date.now();
+    await expect(git(repo.path, ['-c', 'alias.s=!echo inizio; sleep 5', 's'], { silentMs: 400 })).rejects.toBeInstanceOf(SilentError);
+    expect(Date.now() - start).toBeLessThan(2500);
+    const talking = 'alias.s=!for i in 1 2 3 4 5; do echo $i >&2; sleep 0.2; done';
+    await expect(git(repo.path, ['-c', talking, 's'], { silentMs: 700 })).resolves.toBe('');
   });
 
   it('riconosce index.lock e non lo elimina', async () => {

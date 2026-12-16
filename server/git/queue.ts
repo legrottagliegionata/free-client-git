@@ -1,6 +1,6 @@
 import type { ErrorCode, Operation } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
-import { GitError } from './run';
+import { createLimit, GitError, MAX_NETWORK } from './run';
 import { execute, type Context } from './write';
 
 // Un'operazione alla volta per ogni repository (e i suoi worktree): la chiave è la cartella comune di git.
@@ -8,6 +8,15 @@ const tails = new Map<string, Promise<void>>();
 // Operazioni in corso che non passano dalla coda.
 const outside = new Map<string, number>();
 const background = new Map<string, AbortController>();
+
+const NETWORK_OPERATIONS: ReadonlySet<Operation['op']> = new Set(['fetch', 'pull', 'push', 'forcePush']);
+const acquireNetwork = createLimit(MAX_NETWORK);
+
+/** Uno dei posti di rete di tutto il server. Va chiesto quando è il turno del repository: chi aspetta in coda non ne occupa. */
+export async function withNetwork<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  const release = await acquireNetwork(signal);
+  try { return await work(); } finally { release(); }
+}
 
 export function enqueue<T>(commonDir: string, work: () => Promise<T>): Promise<T> {
   const previous = tails.get(commonDir) ?? Promise.resolve();
@@ -46,6 +55,8 @@ export async function parallel<T>(items: T[], limit: number, work: (item: T) => 
   }));
 }
 
+export const UNREADABLE = 'Impossibile leggere il repository: controlla che la cartella esista ancora';
+
 export interface Outcome { ok: boolean; code?: ErrorCode; message: string }
 
 /**
@@ -61,15 +72,18 @@ export async function perform(ctx: Context, operation: Operation, check?: () => 
     if (signal.aborted) throw cancelled();
     let key: string;
     try { key = (await repoPaths(ctx.repo.path)).commonDir; } catch {
-      throw new GitError('failed', 'Il repository non è raggiungibile: controlla che la cartella esista ancora');
+      throw new GitError('failed', UNREADABLE);
     }
-    const work = async () => {
-      if (signal.aborted) throw cancelled(); // annullata in coda: non parte mai
-      turn = true;
+    const run = async () => {
       await check?.();
       if (signal.aborted) throw cancelled();
       started = true;
       return execute(ctx, operation);
+    };
+    const work = async () => {
+      if (signal.aborted) throw cancelled(); // annullata in coda: non parte mai
+      turn = true;
+      return NETWORK_OPERATIONS.has(operation.op) ? withNetwork(signal, run) : run();
     };
     background.get(key)?.abort();
     // Lo strumento di merge resta aperto finché l'utente lo usa: in coda bloccherebbe tutto il resto.

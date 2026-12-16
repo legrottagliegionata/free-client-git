@@ -79,7 +79,11 @@ export async function moveHead(ctx: Context, move: Move): Promise<string> {
   }
   // L'elenco, non la ricerca per nome: dove il disco non distingue le maiuscole troverebbe anche un altro branch.
   const created = move.creates !== undefined && (await readRefs(path)).some((r) => r.ref === `${HEADS}${move.creates}`);
-  if (await move.arrived() && (created || move.creates === undefined)) return failure ? ' (un hook finale è stato interrotto o è fallito: controlla l\'output)' : '';
+  if (await move.arrived() && (created || move.creates === undefined)) {
+    if (!failure) return '';
+    ctx.keepOutput?.();
+    return ' (un hook finale è stato interrotto o è fallito: controlla l\'output)';
+  }
   if (!failure) throw new GitError('failed', 'Git non ha segnalato errori ma il branch non è quello atteso: controlla lo stato del repository');
   const reason = await moveFailure(failure, before, await treeState(path), created);
   if (created) reason.message += `. Il branch "${move.creates}" è stato creato`;

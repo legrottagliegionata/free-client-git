@@ -14,6 +14,10 @@ export interface GitOptions {
   config?: [key: string, value: string][];
   /** File in cui git registra ciò che fa (GIT_TRACE2_EVENT), separato da ciò che scrivono gli hook. */
   trace?: string;
+  /** Parla con un remoto, quindi può restare fermo: occupa solo i posti riservati alla rete. */
+  network?: boolean;
+  /** Tempo massimo senza alcun output. */
+  silentMs?: number;
   /** Nessuna richiesta di credenziali o passphrase, nemmeno in una finestra: se mancano, il comando fallisce. */
   unattended?: boolean;
 }
@@ -25,7 +29,12 @@ export class GitError extends Error {
   }
 }
 
+/** Il comando non ha scritto nulla per il tempo concesso (silentMs). */
+export class SilentError extends GitError {}
+
 const MAX_PROCESSES = 8;
+/** Operazioni di rete insieme, in tutto il server. */
+export const MAX_NETWORK = 4;
 const READ_TIMEOUT_MS = 30_000;
 // Dopo l'uscita di git, tempo concesso all'output rimasto nei tubi prima di chiuderli: gli hook possono lasciare processi in background.
 const OUTPUT_GRACE_MS = 500;
@@ -37,34 +46,41 @@ export const STRIPPED_ENV = [
   'GIT_NAMESPACE', 'GIT_PREFIX', 'GPG_TTY', 'LC_ALL',
 ];
 
-let running = 0;
-const waiting: (() => void)[] = [];
-
 function cancelled(): GitError {
   return new GitError('cancelled', 'Operazione annullata');
 }
 
-// Restituisce la funzione che libera il posto. Una chiamata in coda annullata esce subito, senza aspettare.
-function acquire(signal?: AbortSignal): Promise<() => void> {
+/** Limite di lavori contemporanei. La funzione restituita dà un posto, nell'ordine d'arrivo: si libera chiamando il risultato. */
+export function createLimit(max: number): (signal?: AbortSignal) => Promise<() => void> {
+  let running = 0;
+  const waiting: (() => void)[] = [];
   const release = () => {
     const next = waiting.shift();
     if (next) next(); // il posto passa direttamente al successivo
     else running--;
   };
-  if (running < MAX_PROCESSES) { running++; return Promise.resolve(release); }
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      waiting.splice(waiting.indexOf(grant), 1);
-      reject(cancelled());
-    };
-    const grant = () => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve(release);
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    waiting.push(grant);
-  });
+  return async (signal) => {
+    if (signal?.aborted) throw cancelled();
+    if (running < max) { running++; return release; }
+    // Una chiamata in coda annullata esce subito, senza aspettare.
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        waiting.splice(waiting.indexOf(grant), 1);
+        reject(cancelled());
+      };
+      const grant = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve(release);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      waiting.push(grant);
+    });
+  };
 }
+
+const acquire = createLimit(MAX_PROCESSES);
+// Preso prima del posto generale: i comandi di rete, che possono restare fermi, non occupano mai più di metà dei posti.
+const acquireNetwork = createLimit(MAX_NETWORK);
 
 function buildEnv(mode: 'read' | 'write', opts: GitOptions): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -127,9 +143,10 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
   const timeoutMs = opts.timeoutMs ?? (mode === 'read' ? READ_TIMEOUT_MS : undefined);
   const fullArgs = mode === 'read' ? ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', ...args] : args;
 
-  if (opts.signal?.aborted) throw cancelled();
-  const release = await acquire(opts.signal);
+  const releaseNetwork = opts.network ? await acquireNetwork(opts.signal) : null;
+  let release: (() => void) | null = null;
   try {
+    release = await acquire(opts.signal);
     if (opts.signal?.aborted) throw cancelled();
     return await new Promise<string | Buffer>((resolve, reject) => {
       // Su macOS e Linux il gruppo di processi dedicato toglie il terminale a SSH e permette di chiudere anche gli hook.
@@ -150,6 +167,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       let exited: { code: number | null } | null = null;
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
+      let silence: NodeJS.Timeout | undefined;
       let escalation: NodeJS.Timeout | undefined;
       let grace: NodeJS.Timeout | undefined;
 
@@ -162,6 +180,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearTimeout(silence);
         clearTimeout(escalation);
         clearTimeout(grace);
         opts.signal?.removeEventListener('abort', onAbort);
@@ -190,8 +209,15 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         timer = setTimeout(() => interrupt(new GitError('failed', 'git ha superato il tempo massimo')), timeoutMs);
       }
 
-      child.stdout!.on('data', (chunk: Buffer) => { if (opts.raw) chunks.push(chunk); const text = out.write(chunk); stdout += text; emit(text); });
-      child.stderr!.on('data', (chunk: Buffer) => { const text = err.write(chunk); stderr += text; emit(text); });
+      const listen = () => {
+        clearTimeout(silence);
+        if (opts.silentMs === undefined || settled) return;
+        silence = setTimeout(() => interrupt(new SilentError('failed', 'git non ha scritto nulla per troppo tempo')), opts.silentMs);
+      };
+      listen();
+
+      child.stdout!.on('data', (chunk: Buffer) => { listen(); if (opts.raw) chunks.push(chunk); const text = out.write(chunk); stdout += text; emit(text); });
+      child.stderr!.on('data', (chunk: Buffer) => { listen(); const text = err.write(chunk); stderr += text; emit(text); });
       child.on('error', (error) => {
         if (exited) return;
         exited = { code: null };
@@ -212,6 +238,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       }
     });
   } finally {
-    release();
+    release?.();
+    releaseNetwork?.();
   }
 }
