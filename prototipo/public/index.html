@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ramo</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<nav id="side" aria-label="Repository">
+  <header>
+    <h1>Ramo</h1>
+    <button id="reload" type="button" title="Rileggi lo stato di tutti i repository">Aggiorna</button>
+  </header>
+  <input id="search" type="search" placeholder="Cerca un repository" aria-label="Cerca un repository" autocomplete="off" spellcheck="false">
+  <div id="filters" role="group" aria-label="Filtri"></div>
+  <div id="repos"></div>
+  <p id="summary" role="status"></p>
+</nav>
+<main>
+  <header id="head" hidden>
+    <div id="title"><h2></h2><p></p></div>
+    <label>Mostra <select id="scope"></select></label>
+  </header>
+  <p id="notice" role="status">Caricamento…</p>
+  <div id="graph" role="listbox" aria-label="Commit" tabindex="0" hidden><div id="rows"></div></div>
+</main>
+<aside id="details" aria-label="Dettagli" hidden></aside>
+</body>
+</html>
