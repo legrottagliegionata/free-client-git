@@ -258,7 +258,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
 | `GET`, `PUT /api/ui` | stato dell'interfaccia, JSON fino a 256 KB |
 | `GET /api/events` | righe NDJSON `ServerEvent`, `alive` ogni 20 s |
 
-- [ ] **Step 1: test di protezione**, uno per riga: senza token → 401; `Origin: https://evil.example` → 403; `Host: evil.example` → 403; POST senza `Content-Type: application/json` → 415; corpo oltre 1 MB → 413; repository sconosciuto → 404; `sha=--output=x` → 400; `ref=--all` → 400; codice di sessione riusato → 401; nessuna intestazione `Access-Control-Allow-Origin`; file del token con permessi `600` (non su Windows); ascolto solo su `127.0.0.1`.
+- [ ] **Step 1: test di protezione**, uno per riga: senza token → 401; `Origin: https://evil.example` → 403; `Host: evil.example` → 403; POST senza `Content-Type: application/json` → 415; corpo oltre 1 MB → 413; repository sconosciuto → 404; `sha=--output=x` → 400; `ref=--all` → 400; codice di sessione riusato → 401; nessuna intestazione `Access-Control-Allow-Origin`; file del token con permessi `600` (non su Windows); ascolto solo su `127.0.0.1`; `Host: localhost:<porta>` → 403, perché un altro utente del computer potrebbe occupare `[::1]` sulla stessa porta e ricevere il codice di apertura. L'indirizzo è sempre `http://127.0.0.1:<porta>`.
 - [ ] **Step 2: test di comportamento**
   - `un repository eliminato dal disco dà una riga con error, gli altri sono completi`
   - `lo stato arriva a righe`: con un repository lento, la prima riga arriva prima della fine
@@ -435,6 +435,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
 - `shellEnvironment(): Promise<NodeJS.ProcessEnv>`, `openWindow(url: string): Promise<'edge' | 'chrome' | 'browser'>`
 
 - [ ] **Step 1: test**
+  - `la finestra si apre su http://127.0.0.1, mai su localhost`
   - `un secondo avvio riusa il server attivo`: stessa porta, un solo processo
   - `se la 4810 è occupata da un altro programma usa la successiva`
   - `avviato dall'icona si spegne 5 minuti dopo l'ultima finestra, non durante un'operazione` (tempi simulati)
