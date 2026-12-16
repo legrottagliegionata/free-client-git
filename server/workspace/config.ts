@@ -38,6 +38,14 @@ export function parseWorkspace(value: unknown): Workspace | null {
 
 const SUPPORTED_VERSION = 1;
 
+/** Configurazione non utilizzabile: il messaggio è pensato per l'utente (cosa non va, quale file, che non è stato toccato). */
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigError';
+  }
+}
+
 /** Un file illeggibile non si tratta come vuoto: il salvataggio successivo lo cancellerebbe. */
 async function readConfig(): Promise<Workspace[]> {
   const file = configFile();
@@ -46,20 +54,20 @@ async function readConfig(): Promise<Workspace[]> {
     text = await readFile(file, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw new Error(`Impossibile leggere la configurazione ${file}: ${(error as Error).message}`);
+    throw new ConfigError(`Impossibile leggere la configurazione ${file} (${(error as NodeJS.ErrnoException).code ?? 'errore sconosciuto'}). Il file non è stato modificato.`);
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch (error) {
-    throw new Error(`La configurazione ${file} non è un JSON valido (${(error as Error).message}). Correggi o sposta il file: non viene sovrascritto.`);
+  } catch {
+    throw new ConfigError(`La configurazione ${file} non è un JSON valido. Correggi o sposta il file: non è stato modificato.`);
   }
   if (isRecord(parsed) && typeof parsed.version === 'number' && parsed.version > SUPPORTED_VERSION) {
-    throw new Error(`La configurazione ${file} ha la versione ${parsed.version}, più recente di quella supportata (${SUPPORTED_VERSION}). Aggiorna GitWorkspaces: il file non viene modificato.`);
+    throw new ConfigError(`La configurazione ${file} ha la versione ${parsed.version}, più recente di quella supportata (${SUPPORTED_VERSION}). Aggiorna GitWorkspaces: il file non è stato modificato.`);
   }
   const list = isRecord(parsed) && Array.isArray(parsed.workspaces) ? parsed.workspaces.map(parseWorkspace) : null;
   if (!list || list.includes(null)) {
-    throw new Error(`La configurazione ${file} non ha la forma attesa. Correggi o sposta il file: non viene sovrascritto.`);
+    throw new ConfigError(`La configurazione ${file} non ha la forma attesa. Correggi o sposta il file: non è stato modificato.`);
   }
   return list as Workspace[];
 }

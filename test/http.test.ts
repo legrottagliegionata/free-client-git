@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { request } from 'node:http';
 import { connect } from 'node:net';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
@@ -82,14 +83,18 @@ describe('protezione', () => {
     expect(evil.status).toBe(403);
     expect((await client.raw({ path: '/api/ping', headers: { origin: `http://evil.example:${server.port}` } })).status).toBe(403);
     expect((await client.raw({ path: '/api/ping', headers: { origin: 'null' } })).status).toBe(403);
-    expect((await client.raw({ path: '/api/ping', headers: { origin: `http://localhost:${server.port}` } })).status).toBe(200);
+    expect((await client.raw({ path: '/api/ping', headers: { origin: `http://127.0.0.1:${server.port}` } })).status).toBe(200);
+    // localhost può risolvere anche su ::1, dove un altro utente potrebbe avere un proprio server sulla stessa porta.
+    expect((await client.raw({ path: '/api/ping', headers: { origin: `http://localhost:${server.port}` } })).status).toBe(403);
   });
 
   it('un Host estraneo dà 403, anche sui file statici', async () => {
     expect((await client.raw({ path: '/api/ping', headers: { host: 'evil.example' } })).status).toBe(403);
     expect((await client.raw({ path: '/api/ping', headers: { host: `evil.example:${server.port}` } })).status).toBe(403);
     expect((await client.raw({ path: '/', headers: { host: 'evil.example' }, token: false })).status).toBe(403);
-    expect((await client.raw({ path: '/api/ping', headers: { host: `localhost:${server.port}` } })).status).toBe(200);
+    expect((await client.raw({ path: '/api/ping', headers: { host: `127.0.0.1:${server.port}` } })).status).toBe(200);
+    expect((await client.raw({ path: '/api/ping', headers: { host: `localhost:${server.port}` } })).status).toBe(403);
+    expect((await client.raw({ path: '/', headers: { host: `localhost:${server.port}` }, token: false })).status).toBe(403);
   });
 
   it('un POST senza Content-Type application/json dà 415', async () => {
@@ -129,6 +134,10 @@ describe('protezione', () => {
     expect((await client.get(`/api/log?${q}&skip=1.5`)).status).toBe(400);
     expect((await client.get(`/api/diff?${q}&path=a`)).status).toBe(400);
     expect((await client.get(`/api/diff?${q}&staged=forse&path=a`)).status).toBe(400);
+    for (const path of ['../fuori.txt', '/etc/passwd', 'a/../../fuori.txt']) {
+      expect((await client.get(`/api/diff?${q}&staged=false&path=${encodeURIComponent(path)}`)).status, path).toBe(400);
+      expect((await client.get(`/api/diff?${q}&staged=false&path=a&old=${encodeURIComponent(path)}`)).status, path).toBe(400);
+    }
   });
 
   it('il codice di sessione vale una volta sola', async () => {
@@ -164,6 +173,8 @@ describe('protezione', () => {
     }
     expect(replies[0]!.headers['content-security-policy']).toContain("default-src 'none'");
     expect(replies[0]!.headers['x-content-type-options']).toBe('nosniff');
+    expect(replies[0]!.headers['content-security-policy']).toContain("font-src 'self'");
+    expect(replies[0]!.headers['content-security-policy']).toContain("manifest-src 'self'");
   });
 
   it.skipIf(IS_WINDOWS)('il file del token ha permessi 600 nella cartella 700', () => {
@@ -219,6 +230,28 @@ describe('protezione', () => {
     const reply = await (await api(bare)).raw({ path: '/', token: false });
     expect(reply.status).toBe(200);
     expect(reply.body).toContain('non è stata compilata');
+  });
+
+  it('una configurazione illeggibile o più recente arriva al browser con un messaggio chiaro', async () => {
+    const file = join(configDir(), 'workspaces.json');
+    const saved = readFileSync(file, 'utf8');
+    try {
+      for (const text of ['{ non è json', JSON.stringify({ version: 2, workspaces: [] })]) {
+        writeFileSync(file, text);
+        for (const path of ['/api/workspaces', '/api/repos?ws=w1']) {
+          const reply = await client.get(path);
+          expect(reply.status).toBe(500);
+          expect(reply.body.code).toBe('failed');
+          expect(reply.body.error).toContain(file);
+          expect(reply.body.error).toContain('non è stato modificato');
+          expect(reply.body.error).not.toMatch(/Unexpected|Expected|position|JSON\.parse/);
+        }
+        expect((await client.put('/api/workspaces', [ws])).body.error).toContain(file);
+        expect(readFileSync(file, 'utf8')).toBe(text);
+      }
+    } finally {
+      writeFileSync(file, saved);
+    }
   });
 
   it('le richieste di scrittura non ancora previste non esistono', async () => {
@@ -335,6 +368,59 @@ describe('stato', () => {
     await saveWorkspaces([ws]);
   });
 
+  it('lo stato non lancia git cherry', async () => {
+    const repo = await makeRepo({ remote: true });
+    repo.git('checkout', '-b', 'feature/y');
+    repo.commit('lavoro');
+    await saveWorkspaces([workspace([repo], { id: 'w2b' })]);
+    const trace = join(base, 'trace.log');
+    process.env.GIT_TRACE = trace;
+    try {
+      expect(await client.lines('/api/status?ws=w2b')).toHaveLength(1);
+    } finally {
+      delete process.env.GIT_TRACE;
+    }
+    const log = readFileSync(trace, 'utf8');
+    expect(log).toContain('status'); // la traccia funziona
+    expect(log).not.toMatch(/\bcherry\b/);
+    await saveWorkspaces([ws]);
+  });
+
+  it('il branch di integrazione locale senza upstream valido conta i commit non inviati', async () => {
+    const repo = await makeRepo({ remote: true, branch: 'develop' });
+    repo.git('branch', '--unset-upstream', 'develop');
+    repo.commit('non inviato');
+    repo.git('checkout', '-b', 'altro');
+    await saveWorkspaces([workspace([repo], { id: 'w2c' })]);
+    const lines = await client.lines('/api/status?ws=w2c');
+    expect(lines[0]).toMatchObject({ branch: 'altro', integration: 'refs/remotes/origin/develop', otherAhead: 1 });
+    await saveWorkspaces([ws]);
+  });
+
+  it('una richiesta abbandonata durante la scoperta non lancia git status', async () => {
+    const log = join(base, 'conteggio.log');
+    writeFileSync(log, '');
+    process.env.COUNT_LOG = log;
+    const many = await Promise.all(Array.from({ length: 6 }, () => makeRepo()));
+    for (const repo of many) {
+      repo.commit('filtro', { '.gitattributes': '*.cnt filter=cnt\n', 'a.cnt': 'x\n' });
+      repo.git('config', 'filter.cnt.clean', 'node -e "require(\'fs\').appendFileSync(process.env.COUNT_LOG, \'x\'); process.stdin.pipe(process.stdout)"');
+      const later = new Date(Date.now() + 60_000);
+      utimesSync(join(repo.path, 'a.cnt'), later, later);
+    }
+    await saveWorkspaces([workspace(many, { id: 'w6' })]);
+    await new Promise<void>((ok) => {
+      const req = request({ host: '127.0.0.1', port: server.port, path: '/api/status?ws=w6', headers: { 'x-gitworkspaces-token': client.token } });
+      req.on('error', () => {});
+      req.end();
+      setTimeout(() => { req.destroy(); ok(); }, 5);
+    });
+    await new Promise((r) => setTimeout(r, 2500));
+    expect(readFileSync(log, 'utf8')).toBe('');
+    delete process.env.COUNT_LOG;
+    await saveWorkspaces([ws]);
+  }, 30_000);
+
   it('un repository eliminato dal disco dà una riga con error, gli altri sono completi', async () => {
     const gone = await makeRepo();
     const kept = await makeRepo();
@@ -409,7 +495,84 @@ describe('eventi', () => {
     for (let i = 0; i < 3; i++) repoA.commit(`rapido ${i}`);
     await until(() => events.some((e) => e.type === 'changed' && e.repo === id), 2000);
     await new Promise((r) => setTimeout(r, 600));
-    expect(events.filter((e) => e.type === 'changed' && e.repo === id).length).toBeLessThanOrEqual(2);
+    expect(events.filter((e) => e.type === 'changed' && e.repo === id)).toHaveLength(1);
+  });
+
+  async function listen(wsId: string) {
+    const events: any[] = [];
+    void client.lines('/api/events', undefined, (e) => { events.push(e); }).catch(() => {});
+    await until(() => events.length > 0);
+    const changed = (id: string) => events.filter((e) => e.type === 'changed' && e.repo === id).length;
+    const quiet = async () => { await new Promise((r) => setTimeout(r, 700)); events.length = 1; };
+    return { events, changed, quiet, wsId };
+  }
+
+  it('segue refs/remotes anche se non esisteva all\'avvio, e di nuovo dopo un push dal terminale', async () => {
+    const repo = await makeRepo();
+    expect(() => statSync(join(repo.path, '.git', 'refs', 'remotes'))).toThrow();
+    await saveWorkspaces([workspace([repo], { id: 'w8' })]);
+    const id = ((await client.get('/api/repos?ws=w8')).body as RepoInfo[])[0]!.id;
+    const remote = join(base, 'remoto.git');
+    execFileSync('git', ['init', '-q', '--bare', '--initial-branch', 'main', remote]);
+    const { changed, quiet } = await listen('w8');
+    repo.git('remote', 'add', 'origin', remote);
+    repo.git('push', '-u', 'origin', 'main');
+    await until(() => changed(id) > 0, 2000);
+    await quiet();
+    repo.commit('secondo');
+    await quiet();
+    repo.git('push');
+    await until(() => changed(id) > 0, 2000);
+    await client.get('/api/repos?ws=w8');
+    await quiet();
+    repo.commit('terzo');
+    repo.git('push');
+    await until(() => changed(id) > 0, 2000);
+    await saveWorkspaces([ws]);
+  });
+
+  it('i branch chiamati come cartelle ignorate (logs/, objects/) producono eventi', async () => {
+    const repo = await makeRepo();
+    await saveWorkspaces([workspace([repo], { id: 'w9' })]);
+    const id = ((await client.get('/api/repos?ws=w9')).body as RepoInfo[])[0]!.id;
+    const { changed, quiet } = await listen('w9');
+    for (const name of ['logs/y', 'objects/y']) {
+      repo.git('branch', name);
+      await until(() => changed(id) > 0, 2000);
+      await quiet();
+    }
+    await saveWorkspaces([ws]);
+  });
+
+  it('i file temporanei e le cartelle logs e objects non producono eventi', async () => {
+    const repo = await makeRepo();
+    await saveWorkspaces([workspace([repo], { id: 'w10' })]);
+    const id = ((await client.get('/api/repos?ws=w10')).body as RepoInfo[])[0]!.id;
+    const { changed, quiet } = await listen('w10');
+    const gitDir = join(repo.path, '.git');
+    writeFileSync(join(gitDir, 'prova.lock'), 'x');
+    writeFileSync(join(gitDir, 'refs', 'heads', 'prova.lock'), 'x');
+    writeFileSync(join(gitDir, 'logs', 'prova'), 'x');
+    writeFileSync(join(gitDir, 'objects', 'prova'), 'x');
+    await quiet();
+    expect(changed(id)).toBe(0);
+    await saveWorkspaces([ws]);
+  });
+
+  it('un commit in un worktree collegato avvisa il worktree', async () => {
+    const repo = await makeRepo();
+    const wt = join(base, 'collegato');
+    repo.git('worktree', 'add', '-q', wt, '-b', 'nel-worktree');
+    await saveWorkspaces([workspace([repo], { id: 'w11' })]);
+    const repos = (await client.get('/api/repos?ws=w11')).body as RepoInfo[];
+    const linked = repos.find((r) => r.main !== null)!;
+    expect(linked).toBeDefined();
+    const { changed } = await listen('w11');
+    writeFileSync(join(wt, 'nuovo.txt'), 'x');
+    execFileSync('git', ['add', '-A'], { cwd: wt });
+    execFileSync('git', ['commit', '-q', '-m', 'dal worktree'], { cwd: wt });
+    await until(() => changed(linked.id) > 0, 2000);
+    await saveWorkspaces([ws]);
   });
 
   it('windows() scende quando la finestra si chiude', async () => {

@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { posix, relative, resolve, sep } from 'node:path';
 import type { ServerEvent } from '../../shared/api';
 import { GitError } from '../git/run';
+import { ConfigError } from '../workspace/config';
 import { allowedHosts, createAuth, loadToken, originAllowed } from './auth';
 import { createRoutes, HttpError, type Call, type Route, type Stream } from './routes';
 
@@ -13,7 +14,7 @@ const ALIVE_MS = 20_000;
 const MAX_DISCARD = 64 * 1024 * 1024;
 
 const HEADERS = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; font-src 'self'; manifest-src 'self'; form-action 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Resource-Policy': 'same-origin',
@@ -43,14 +44,15 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
 function startStream(res: ServerResponse): Stream {
   res.writeHead(200, { ...HEADERS, 'Content-Type': 'application/x-ndjson; charset=utf-8' });
   res.flushHeaders();
-  let closed = false;
+  // Il browser può essere già andato via (durante la scoperta dei repository): il flusso nasce chiuso.
+  let closed = res.destroyed || (res.socket?.destroyed ?? true);
   const listeners: (() => void)[] = [];
   const close = () => { if (!closed) { closed = true; for (const l of listeners) l(); } };
   res.on('close', close);
   res.on('error', close);
   return {
     get closed() { return closed; },
-    onClose(listener) { listeners.push(listener); },
+    onClose(listener) { if (closed) listener(); else listeners.push(listener); },
     write(value) { if (!closed) res.write(`${JSON.stringify(value)}\n`); },
     end() { if (!closed) res.end(); },
   };
@@ -171,6 +173,8 @@ export async function startServer(o: { port: number; webDir: string }): Promise<
       if (res.headersSent) { res.destroy(); return; }
       if (error instanceof HttpError) {
         sendJson(res, error.status, error.code ? { error: error.message, code: error.code } : { error: error.message });
+      } else if (error instanceof ConfigError) {
+        sendJson(res, 500, { error: error.message, code: 'failed' });
       } else if (error instanceof GitError && error.code === 'invalid') {
         sendJson(res, 400, { error: error.message, code: 'invalid' });
       } else {
@@ -185,6 +189,8 @@ export async function startServer(o: { port: number; webDir: string }): Promise<
     server.once('error', ko);
     server.listen(o.port, '127.0.0.1', () => { server.off('error', ko); ok(); });
   });
+  // Un errore dopo l'avvio non deve far cadere il processo.
+  server.on('error', (error) => process.stderr.write(`Errore del server: ${error.message}\n`));
   const port = (server.address() as { port: number }).port;
   hosts = allowedHosts(port);
 

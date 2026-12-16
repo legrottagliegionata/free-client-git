@@ -84,17 +84,25 @@ function sentUpstream(l: RefRow, integration: string | null) {
   return { sent, upstream: sent ? l.upstream : null, gone: sent && l.gone, ahead: sent ? l.ahead : 0, behind: sent ? l.behind : 0 };
 }
 
+/** Un upstream remoto che esiste ancora: solo allora i numeri di git sono quelli rispetto al remoto. */
+const hasValidUpstream = (l: RefRow) => l.upstream !== null && l.upstream.startsWith(REMOTES) && !l.gone;
+
 /**
- * Stato dei branch locali ricavato dai soli riferimenti, senza git cherry: basta per sapere quali hanno commit da inviare.
- * Il branch di integrazione senza un upstream remoto valido non si confronta qui: risulta non in anticipo.
+ * Stato dei branch locali ricavato dai riferimenti, senza git cherry: basta per sapere quali hanno commit da inviare.
+ * Il branch di integrazione locale senza upstream valido si confronta con l'integrazione, con un solo rev-list.
  */
-export function pushStates(refs: RefRow[], integration: string | null): Pick<BranchInfo, 'ref' | 'state'>[] {
+export async function pushStates(path: string, refs: RefRow[], integration: string | null): Promise<Pick<BranchInfo, 'ref' | 'state'>[]> {
   const counterpart = integration === null ? null : `${HEADS}${shortName(integration)}`;
-  return refs.filter((r) => r.ref.startsWith(HEADS)).map((l) => {
-    const valid = l.ref === counterpart && l.upstream !== null && l.upstream.startsWith(REMOTES) && !l.gone;
-    const { ahead, behind } = l.ref === counterpart ? (valid ? l : { ahead: 0, behind: 0 }) : sentUpstream(l, integration);
-    return { ref: l.ref, state: ahead && behind ? 'diverged' : ahead ? 'ahead' : 'pushed' };
-  });
+  return Promise.all(refs.filter((r) => r.ref.startsWith(HEADS)).map(async (l) => {
+    let counts: { ahead: number; behind: number };
+    if (l.ref !== counterpart) counts = sentUpstream(l, integration);
+    else if (hasValidUpstream(l)) counts = l;
+    else {
+      const [behind, ahead] = (await git(path, ['rev-list', '--left-right', '--count', `${integration}...${l.sha}`])).trim().split(/\s+/).map(Number);
+      counts = { ahead: ahead ?? 0, behind: behind ?? 0 };
+    }
+    return { ref: l.ref, state: counts.ahead && counts.behind ? 'diverged' as const : counts.ahead ? 'ahead' as const : 'pushed' as const };
+  }));
 }
 
 interface CacheEntry { m: number; l: string | null; h?: string | null; hn?: string; u: number }
@@ -260,8 +268,7 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache)
     const base = { ref: l.ref, sha: l.sha, worktree: worktrees.get(l.ref) ?? null, hint: null };
     if (l.ref === counterpart) {
       // Senza un upstream remoto valido si confronta con l'integrazione: un commit non inviato non è "inviato".
-      const valid = l.upstream !== null && l.upstream.startsWith(REMOTES) && !l.gone;
-      const c = valid ? { ahead: l.ahead, behind: l.behind } : countsOf(l.ref);
+      const c = hasValidUpstream(l) ? { ahead: l.ahead, behind: l.behind } : countsOf(l.ref);
       const state: BranchState = c.ahead && c.behind ? 'diverged' : c.ahead ? 'ahead' : c.behind ? 'behind' : 'pushed';
       return { ...base, gone: l.gone && l.upstream !== null && l.upstream.startsWith(REMOTES), upstream: l.upstream?.startsWith(REMOTES) ? l.upstream : null, ahead: c.ahead, behind: c.behind, missing: 0, late: 0, state };
     }

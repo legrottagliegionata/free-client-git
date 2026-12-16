@@ -77,9 +77,12 @@ export function createAuth(token: string): Auth {
   };
 }
 
-/** Host e Origin ammessi: il controllo su Host blocca il DNS rebinding, quello su Origin le richieste di altri siti. */
+/**
+ * Host e Origin ammessi: il controllo su Host blocca il DNS rebinding, quello su Origin le richieste di altri siti.
+ * Solo 127.0.0.1: "localhost" può risolvere su ::1, dove un altro utente potrebbe avere un server proprio sulla stessa porta.
+ */
 export function allowedHosts(port: number): Set<string> {
-  return new Set([`localhost:${port}`, `127.0.0.1:${port}`]);
+  return new Set([`127.0.0.1:${port}`]);
 }
 
 export function originAllowed(hosts: Set<string>, host: string | undefined, origin: string | undefined): boolean {

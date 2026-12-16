@@ -1,11 +1,11 @@
 import { readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { ErrorCode, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
 import { readCommit, readDiff, readLog, readRefs, readStatus } from '../git/read';
 import { GitError } from '../git/run';
 import { watchRepos } from '../watch';
-import { configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
+import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
 import { discover, propose } from '../workspace/discover';
 import { buildTickets } from '../workspace/tickets';
 import type { Auth } from './auth';
@@ -59,6 +59,11 @@ function required(query: URLSearchParams, name: string): string {
   return value;
 }
 
+/** Percorso relativo alla radice del repository: niente byte nulli, percorsi assoluti o componenti "..". */
+function insideRepo(path: string): boolean {
+  return !path.includes('\0') && !isAbsolute(path) && !path.startsWith('/') && !path.split(/[\\/]/).includes('..');
+}
+
 function emptyStatus(id: RepoId, error: string): RepoStatus {
   return {
     id, error, head: null, branch: null, upstream: null, ahead: 0, behind: 0, otherAhead: 0, files: [], stash: 0,
@@ -75,7 +80,9 @@ async function parallel<T>(items: T[], limit: number, work: (item: T) => Promise
 
 export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
   const discovered = new Map<string, RepoInfo[]>();
-  let watcher: { close(): void } | null = null;
+  // Una scoperta iniziata prima di un salvataggio non deve rimettere in cache l'elenco vecchio.
+  let generation = 0;
+  let watcher: { close(): void; failed(): boolean } | null = null;
   let watched = '';
   let watching: Promise<void> = Promise.resolve();
 
@@ -85,7 +92,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
       const all = new Map<RepoId, RepoInfo>();
       for (const list of discovered.values()) for (const repo of list) all.set(repo.id, repo);
       const key = [...all.values()].map((r) => `${r.id}=${r.path}`).sort().join('\n');
-      if (key === watched) return;
+      if (key === watched && !watcher?.failed()) return;
       watched = key;
       watcher?.close();
       const next = watchRepos([...all.values()], (repo) => deps.emit({ type: 'changed', repo }));
@@ -102,8 +109,9 @@ export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
   }
 
   async function rediscover(ws: Workspace): Promise<RepoInfo[]> {
+    const started = generation;
     const list = await discover(ws);
-    discovered.set(ws.id, list);
+    if (started === generation) discovered.set(ws.id, list);
     await refreshWatch();
     return list;
   }
@@ -132,7 +140,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
     }
     try {
       const [status, integration, refs] = await Promise.all([readStatus(repo), integrationRef(repo.path, ws), readRefs(repo.path)]);
-      return completeStatus(status, pushStates(refs, integration), integration);
+      return completeStatus(status, await pushStates(repo.path, refs, integration), integration);
     } catch {
       return emptyStatus(repo.id, 'Impossibile leggere lo stato del repository');
     }
@@ -164,9 +172,11 @@ export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
             throw new HttpError(400, `L'espressione dei ticket di "${ws.name}" non è valida`, 'invalid');
           }
         }
-        try { await saveWorkspaces(valid); } catch {
+        try { await saveWorkspaces(valid); } catch (error) {
+          if (error instanceof ConfigError) throw error;
           throw new HttpError(500, 'Impossibile salvare la configurazione: controlla il file dei workspace');
         }
+        generation++;
         discovered.clear();
         void refreshWatch();
         deps.emit({ type: 'workspaces' });
@@ -247,7 +257,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
         const { repo } = await context(query);
         const path = required(query, 'path');
         const old = query.get('old') ?? undefined;
-        if (path.includes('\0') || old?.includes('\0')) throw new HttpError(400, 'Percorso non valido', 'invalid');
+        if (!insideRepo(path) || (old !== undefined && !insideRepo(old))) throw new HttpError(400, 'Percorso non valido', 'invalid');
         const file = old === undefined ? { path } : { path, old };
         if (query.has('sha')) {
           const sha = query.get('sha')!;

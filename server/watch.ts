@@ -6,21 +6,29 @@ import { repoPaths } from './workspace/discover';
 const GROUP_MS = 300;
 const IGNORED_DIRS = new Set(['objects', 'logs']);
 
-const ignored = (name: string | Buffer | null) => {
+const REF_FOLDERS = new Set(['heads', 'remotes']);
+
+type Kind = 'gitdir' | 'refs';
+
+// Un nome di branch può essere "logs/y": le cartelle da ignorare valgono solo nella cartella git, non dentro refs.
+function ignored(kind: Kind, name: string | Buffer | null): boolean {
   if (name === null) return false;
-  const first = name.toString().split(/[\\/]/)[0]!;
-  return IGNORED_DIRS.has(first) || name.toString().endsWith('.lock');
-};
+  const text = name.toString();
+  if (text.endsWith('.lock')) return true;
+  const first = text.split(/[\\/]/)[0]!;
+  return kind === 'gitdir' ? IGNORED_DIRS.has(first) : !REF_FOLDERS.has(first);
+}
 
 /**
  * Segue la cartella git di ogni repository e di ogni worktree (senza scendere), e i riferimenti in refs/heads e refs/remotes.
  * Le modifiche ravvicinate dello stesso repository diventano una notifica sola.
  * `ready` si risolve quando gli osservatori sono attivi.
  */
-export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId) => void): { close(): void; ready: Promise<void> } {
+export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId) => void): { close(): void; ready: Promise<void>; failed(): boolean } {
   const watchers: FSWatcher[] = [];
   const timers = new Map<RepoId, NodeJS.Timeout>();
   let closed = false;
+  let broken = false;
 
   const notify = (ids: RepoId[]) => {
     for (const id of ids) {
@@ -32,22 +40,22 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId) => void): {
     }
   };
 
-  const observe = (dir: string, recursive: boolean, ids: RepoId[]) => {
+  const observe = (dir: string, kind: Kind, ids: RepoId[]) => {
     try {
-      const watcher = watch(dir, { recursive, persistent: false }, (_event, name) => { if (!ignored(name)) notify(ids); });
-      // Cartella eliminata o troppi file: quel repository smette di notificare, il server no.
-      watcher.on('error', () => watcher.close());
+      const watcher = watch(dir, { recursive: kind === 'refs', persistent: false }, (_event, name) => { if (!ignored(kind, name)) notify(ids); });
+      // Cartella eliminata o troppi file: si segnala, così chi ha creato l'osservatore può riaprirlo; il server non cade.
+      watcher.on('error', () => { broken = true; watcher.close(); });
       watchers.push(watcher);
-    } catch { /* cartella assente o non osservabile */ }
+    } catch { broken = true; }
   };
 
   const ready = (async () => {
     // Lo stesso percorso può servire più repository (worktree collegati): si osserva una volta e si avvisano tutti.
-    const dirs = new Map<string, { recursive: boolean; ids: Set<RepoId> }>();
-    const add = (dir: string, recursive: boolean, id: RepoId) => {
-      const entry = dirs.get(`${recursive}:${dir}`) ?? { recursive, ids: new Set() };
+    const dirs = new Map<string, { kind: Kind; ids: Set<RepoId> }>();
+    const add = (dir: string, kind: Kind, id: RepoId) => {
+      const entry = dirs.get(`${kind}:${dir}`) ?? { kind, ids: new Set() };
       entry.ids.add(id);
-      dirs.set(`${recursive}:${dir}`, entry);
+      dirs.set(`${kind}:${dir}`, entry);
     };
     const found = await Promise.all(repos.map(async (repo) => {
       try { return { repo, ...(await repoPaths(repo.path)) }; } catch { return null; }
@@ -56,19 +64,20 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId) => void): {
     for (const f of found) if (f) byCommon.set(f.commonDir, [...(byCommon.get(f.commonDir) ?? []), f.repo.id]);
     for (const f of found) {
       if (!f) continue;
-      add(f.gitDir, false, f.repo.id);
+      add(f.gitDir, 'gitdir', f.repo.id);
+      // refs esiste sempre, mentre refs/remotes può nascere dopo l'avvio (git remote add, primo push).
       for (const id of byCommon.get(f.commonDir) ?? []) {
-        add(f.commonDir, false, id);
-        add(join(f.commonDir, 'refs', 'heads'), true, id);
-        add(join(f.commonDir, 'refs', 'remotes'), true, id);
+        add(f.commonDir, 'gitdir', id);
+        add(join(f.commonDir, 'refs'), 'refs', id);
       }
     }
     if (closed) return;
-    for (const [key, { recursive, ids }] of dirs) observe(key.slice(key.indexOf(':') + 1), recursive, [...ids]);
+    for (const [key, { kind, ids }] of dirs) observe(key.slice(key.indexOf(':') + 1), kind, [...ids]);
   })();
 
   return {
     ready,
+    failed: () => broken,
     close() {
       closed = true;
       for (const w of watchers) w.close();
