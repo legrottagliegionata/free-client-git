@@ -70,10 +70,31 @@ export function isProtected(ref: string, integration: string | null): boolean {
   return PROTECTED_NAMES.has(name) || (integration !== null && name === shortName(integration));
 }
 
-export function completeStatus(s: RepoStatus, branches: BranchInfo[], integration: string | null): RepoStatus {
+export function completeStatus(s: RepoStatus, branches: Pick<BranchInfo, 'ref' | 'state'>[], integration: string | null): RepoStatus {
   const current = s.branch === null ? null : `${HEADS}${s.branch}`;
   const otherAhead = branches.filter((b) => b.ref !== current && (b.state === 'ahead' || b.state === 'diverged')).length;
   return { ...s, integration, otherAhead };
+}
+
+type RefRow = Awaited<ReturnType<typeof readRefs>>[number];
+
+/** Conta solo un branch remoto: un branch locale o un branch protetto con altro nome (develop, main...) non vuol dire essere stato inviato. */
+function sentUpstream(l: RefRow, integration: string | null) {
+  const sent = l.upstream !== null && l.upstream.startsWith(REMOTES) && !(isProtected(l.upstream, integration) && shortName(l.upstream) !== shortName(l.ref));
+  return { sent, upstream: sent ? l.upstream : null, gone: sent && l.gone, ahead: sent ? l.ahead : 0, behind: sent ? l.behind : 0 };
+}
+
+/**
+ * Stato dei branch locali ricavato dai soli riferimenti, senza git cherry: basta per sapere quali hanno commit da inviare.
+ * Il branch di integrazione senza un upstream remoto valido non si confronta qui: risulta non in anticipo.
+ */
+export function pushStates(refs: RefRow[], integration: string | null): Pick<BranchInfo, 'ref' | 'state'>[] {
+  const counterpart = integration === null ? null : `${HEADS}${shortName(integration)}`;
+  return refs.filter((r) => r.ref.startsWith(HEADS)).map((l) => {
+    const valid = l.ref === counterpart && l.upstream !== null && l.upstream.startsWith(REMOTES) && !l.gone;
+    const { ahead, behind } = l.ref === counterpart ? (valid ? l : { ahead: 0, behind: 0 }) : sentUpstream(l, integration);
+    return { ref: l.ref, state: ahead && behind ? 'diverged' : ahead ? 'ahead' : 'pushed' };
+  });
 }
 
 interface CacheEntry { m: number; l: string | null; h?: string | null; hn?: string; u: number }
@@ -244,12 +265,7 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache)
       const state: BranchState = c.ahead && c.behind ? 'diverged' : c.ahead ? 'ahead' : c.behind ? 'behind' : 'pushed';
       return { ...base, gone: l.gone && l.upstream !== null && l.upstream.startsWith(REMOTES), upstream: l.upstream?.startsWith(REMOTES) ? l.upstream : null, ahead: c.ahead, behind: c.behind, missing: 0, late: 0, state };
     }
-    // Conta solo un branch remoto: un branch locale o un branch protetto con altro nome (develop, main...) non vuol dire essere stato inviato.
-    const sent = l.upstream !== null && l.upstream.startsWith(REMOTES) && !(isProtected(l.upstream, integration) && shortName(l.upstream) !== shortName(l.ref));
-    const upstream = sent ? l.upstream : null;
-    const gone = sent && l.gone;
-    const ahead = sent ? l.ahead : 0;
-    const behind = sent ? l.behind : 0;
+    const { upstream, gone, ahead, behind } = sentUpstream(l, integration);
 
     let missing: number | null = null;
     let late: number | null = null;

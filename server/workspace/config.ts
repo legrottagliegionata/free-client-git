@@ -19,13 +19,15 @@ const isStrings = (value: unknown): value is string[] => Array.isArray(value) &&
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-function parseWorkspace(value: unknown): Workspace | null {
+export function parseWorkspace(value: unknown): Workspace | null {
   if (!isRecord(value)) return null;
   const { id, name, roots, excluded = [], extra = [], order = [], favorites = [] } = value;
   if (typeof id !== 'string' || typeof name !== 'string' || !isStrings(roots)) return null;
   if (!isStrings(excluded) || !isStrings(extra) || !isStrings(order) || !isStrings(favorites)) return null;
   const { ticketPattern = DEFAULT_TICKET_PATTERN, integration = {}, done = {}, autoFetchMinutes = null } = value;
   if (typeof ticketPattern !== 'string' || !isRecord(integration) || !isRecord(done)) return null;
+  if (!Object.values(integration).every((v) => typeof v === 'string')) return null;
+  if (!Object.values(done).every((marks) => isRecord(marks) && Object.values(marks).every((v) => typeof v === 'string'))) return null;
   if (autoFetchMinutes !== null && typeof autoFetchMinutes !== 'number') return null;
   return {
     id, name, roots, excluded, extra, order, favorites, ticketPattern, autoFetchMinutes,
@@ -34,8 +36,10 @@ function parseWorkspace(value: unknown): Workspace | null {
   };
 }
 
+const SUPPORTED_VERSION = 1;
+
 /** Un file illeggibile non si tratta come vuoto: il salvataggio successivo lo cancellerebbe. */
-export async function loadWorkspaces(): Promise<Workspace[]> {
+async function readConfig(): Promise<Workspace[]> {
   const file = configFile();
   let text: string;
   try {
@@ -50,12 +54,17 @@ export async function loadWorkspaces(): Promise<Workspace[]> {
   } catch (error) {
     throw new Error(`La configurazione ${file} non è un JSON valido (${(error as Error).message}). Correggi o sposta il file: non viene sovrascritto.`);
   }
+  if (isRecord(parsed) && typeof parsed.version === 'number' && parsed.version > SUPPORTED_VERSION) {
+    throw new Error(`La configurazione ${file} ha la versione ${parsed.version}, più recente di quella supportata (${SUPPORTED_VERSION}). Aggiorna GitWorkspaces: il file non viene modificato.`);
+  }
   const list = isRecord(parsed) && Array.isArray(parsed.workspaces) ? parsed.workspaces.map(parseWorkspace) : null;
   if (!list || list.includes(null)) {
     throw new Error(`La configurazione ${file} non ha la forma attesa. Correggi o sposta il file: non viene sovrascritto.`);
   }
   return list as Workspace[];
 }
+
+export const loadWorkspaces = readConfig;
 
 let saving: Promise<void> = Promise.resolve();
 let tmpCounter = 0;
@@ -73,11 +82,15 @@ export async function writeFileAtomic(file: string, text: string): Promise<void>
   }
 }
 
-const write = (json: string) => writeFileAtomic(configFile(), json);
+// Un file che non si capisce può contenere il lavoro dell'utente: non lo si sostituisce.
+async function write(json: string): Promise<void> {
+  await readConfig();
+  await writeFileAtomic(configFile(), json);
+}
 
 /** I salvataggi si accodano: l'ultimo vince e il file non è mai a metà. */
 export function saveWorkspaces(list: Workspace[]): Promise<void> {
-  const json = `${JSON.stringify({ version: 1, workspaces: list }, null, 2)}\n`;
+  const json = `${JSON.stringify({ version: SUPPORTED_VERSION, workspaces: list }, null, 2)}\n`;
   const result = saving.then(() => write(json));
   saving = result.catch(() => {});
   return result;

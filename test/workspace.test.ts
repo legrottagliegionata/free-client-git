@@ -229,4 +229,27 @@ describe('configurazione', () => {
     writeFileSync(file(), JSON.stringify({ workspaces: [{ id: 3 }] }));
     await expect(loadWorkspaces()).rejects.toThrow(file());
   });
+
+  it('il salvataggio rifiuta di sostituire un file che non si legge', async () => {
+    writeFileSync(file(), '{ non è json');
+    await expect(saveWorkspaces([workspace()])).rejects.toThrow(file());
+    expect(readFileSync(file(), 'utf8')).toBe('{ non è json');
+    const odd = JSON.stringify({ workspaces: [{ id: 3 }] });
+    writeFileSync(file(), odd);
+    await expect(saveWorkspaces([workspace()])).rejects.toThrow('forma attesa');
+    expect(readFileSync(file(), 'utf8')).toBe(odd);
+    // Un rifiuto non blocca i salvataggi successivi, una volta sistemato il file.
+    rmSync(file());
+    await saveWorkspaces([workspace()]);
+    expect(await loadWorkspaces()).toHaveLength(1);
+  });
+
+  it('una versione più recente viene rifiutata e il file resta com\'è', async () => {
+    const future = JSON.stringify({ version: 2, workspaces: [], extra: 'campo nuovo' });
+    writeFileSync(file(), future);
+    await expect(loadWorkspaces()).rejects.toThrow(/versione 2/);
+    await expect(saveWorkspaces([workspace()])).rejects.toThrow(/versione 2/);
+    expect(readFileSync(file(), 'utf8')).toBe(future);
+    rmSync(file());
+  });
 });

@@ -1,0 +1,292 @@
+import { readFile, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { ErrorCode, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
+import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
+import { readCommit, readDiff, readLog, readRefs, readStatus } from '../git/read';
+import { GitError } from '../git/run';
+import { watchRepos } from '../watch';
+import { configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
+import { discover, propose } from '../workspace/discover';
+import { buildTickets } from '../workspace/tickets';
+import type { Auth } from './auth';
+
+export class HttpError extends Error {
+  constructor(public status: number, message: string, public code?: ErrorCode) {
+    super(message);
+  }
+}
+
+export interface Stream {
+  readonly closed: boolean;
+  onClose(listener: () => void): void;
+  write(value: unknown): void;
+  end(): void;
+}
+
+export interface Call {
+  query: URLSearchParams;
+  body: unknown;
+  /** Inizia una risposta a righe NDJSON: dopo questa chiamata il valore restituito dal gestore non si usa. */
+  stream(): Stream;
+}
+
+export interface Route {
+  method: 'GET' | 'POST' | 'PUT';
+  path: string;
+  /** Senza token: solo lo scambio del codice di sessione. */
+  open?: boolean;
+  /** Limite del corpo in byte (predefinito: 1 MB). */
+  maxBody?: number;
+  handler(call: Call): Promise<unknown>;
+}
+
+export interface Deps {
+  auth: Auth;
+  emit(event: ServerEvent): void;
+  addEventClient(stream: Stream): void;
+}
+
+const UI_BODY = 256 * 1024;
+const LOG_LIMIT = 300;
+const STATUS_PARALLEL = 8;
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function required(query: URLSearchParams, name: string): string {
+  const value = query.get(name);
+  if (!value) throw new HttpError(400, `Parametro mancante: ${name}`, 'invalid');
+  return value;
+}
+
+function emptyStatus(id: RepoId, error: string): RepoStatus {
+  return {
+    id, error, head: null, branch: null, upstream: null, ahead: 0, behind: 0, otherAhead: 0, files: [], stash: 0,
+    pending: null, lastFetch: null, hasRemote: false, integration: null,
+  };
+}
+
+async function parallel<T>(items: T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  const queue = [...items];
+  await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, async () => {
+    for (let item = queue.shift(); item !== undefined; item = queue.shift()) await work(item);
+  }));
+}
+
+export function createRoutes(deps: Deps): { routes: Route[]; close(): void } {
+  const discovered = new Map<string, RepoInfo[]>();
+  let watcher: { close(): void } | null = null;
+  let watched = '';
+  let watching: Promise<void> = Promise.resolve();
+
+  // L'osservatore segue i repository di ogni workspace già scoperto e si aggiorna quando la scoperta cambia.
+  function refreshWatch(): Promise<void> {
+    watching = watching.then(async () => {
+      const all = new Map<RepoId, RepoInfo>();
+      for (const list of discovered.values()) for (const repo of list) all.set(repo.id, repo);
+      const key = [...all.values()].map((r) => `${r.id}=${r.path}`).sort().join('\n');
+      if (key === watched) return;
+      watched = key;
+      watcher?.close();
+      const next = watchRepos([...all.values()], (repo) => deps.emit({ type: 'changed', repo }));
+      watcher = next;
+      await next.ready;
+    }).catch(() => {});
+    return watching;
+  }
+
+  async function workspaceOf(id: string): Promise<Workspace> {
+    const found = (await loadWorkspaces()).find((w) => w.id === id);
+    if (!found) throw new HttpError(404, 'Workspace sconosciuto');
+    return found;
+  }
+
+  async function rediscover(ws: Workspace): Promise<RepoInfo[]> {
+    const list = await discover(ws);
+    discovered.set(ws.id, list);
+    await refreshWatch();
+    return list;
+  }
+
+  const reposOf = async (ws: Workspace) => discovered.get(ws.id) ?? rediscover(ws);
+
+  // Gli id si risolvono dall'ultima scoperta: il browser non indica mai un percorso.
+  async function repoOf(ws: Workspace, id: string): Promise<RepoInfo> {
+    const known = (await reposOf(ws)).find((r) => r.id === id);
+    if (known) return known;
+    const fresh = (await rediscover(ws)).find((r) => r.id === id);
+    if (!fresh) throw new HttpError(404, 'Repository sconosciuto');
+    return fresh;
+  }
+
+  const context = async (query: URLSearchParams) => {
+    const ws = await workspaceOf(required(query, 'ws'));
+    return { ws, repo: await repoOf(ws, required(query, 'repo')) };
+  };
+
+  async function statusLine(ws: Workspace, repo: RepoInfo): Promise<RepoStatus> {
+    try {
+      await stat(repo.path);
+    } catch {
+      return emptyStatus(repo.id, 'La cartella del repository non esiste più');
+    }
+    try {
+      const [status, integration, refs] = await Promise.all([readStatus(repo), integrationRef(repo.path, ws), readRefs(repo.path)]);
+      return completeStatus(status, pushStates(refs, integration), integration);
+    } catch {
+      return emptyStatus(repo.id, 'Impossibile leggere lo stato del repository');
+    }
+  }
+
+  const uiFile = () => join(configDir(), 'ui.json');
+
+  const routes: Route[] = [
+    {
+      method: 'POST', path: '/api/session', open: true,
+      async handler({ body }) {
+        const token = deps.auth.redeem(isRecord(body) ? body.code : undefined);
+        if (token === null) throw new HttpError(401, 'Codice non valido o scaduto');
+        return { token };
+      },
+    },
+    { method: 'GET', path: '/api/ping', handler: async () => ({ app: 'gitworkspaces' }) },
+    { method: 'GET', path: '/api/workspaces', handler: () => loadWorkspaces() },
+    {
+      method: 'PUT', path: '/api/workspaces',
+      async handler({ body }) {
+        if (!Array.isArray(body)) throw new HttpError(400, 'Atteso un elenco di workspace', 'invalid');
+        const list = body.map(parseWorkspace);
+        if (list.includes(null)) throw new HttpError(400, 'Un workspace non ha la forma attesa', 'invalid');
+        const valid = list as Workspace[];
+        if (new Set(valid.map((w) => w.id)).size !== valid.length) throw new HttpError(400, 'Gli identificativi dei workspace devono essere diversi', 'invalid');
+        for (const ws of valid) {
+          try { new RegExp(ws.ticketPattern); } catch {
+            throw new HttpError(400, `L'espressione dei ticket di "${ws.name}" non è valida`, 'invalid');
+          }
+        }
+        try { await saveWorkspaces(valid); } catch {
+          throw new HttpError(500, 'Impossibile salvare la configurazione: controlla il file dei workspace');
+        }
+        discovered.clear();
+        void refreshWatch();
+        deps.emit({ type: 'workspaces' });
+        return valid;
+      },
+    },
+    {
+      method: 'POST', path: '/api/workspaces/propose',
+      async handler({ body }) {
+        const folder = isRecord(body) ? body.folder : undefined;
+        if (typeof folder !== 'string' || folder === '') throw new HttpError(400, 'Indica una cartella', 'invalid');
+        try { return await propose(folder); } catch {
+          throw new HttpError(400, 'La cartella non si può leggere', 'invalid');
+        }
+      },
+    },
+    {
+      method: 'GET', path: '/api/repos',
+      async handler({ query }) { return rediscover(await workspaceOf(required(query, 'ws'))); },
+    },
+    {
+      method: 'GET', path: '/api/status',
+      async handler({ query, stream }) {
+        const ws = await workspaceOf(required(query, 'ws'));
+        const list = query.has('repo') ? [await repoOf(ws, required(query, 'repo'))] : await reposOf(ws);
+        const out = stream();
+        // Una riga per repository appena è pronta; se il browser se ne va, il lavoro non ancora iniziato si salta.
+        await parallel(list, STATUS_PARALLEL, async (repo) => {
+          if (out.closed) return;
+          const line = await statusLine(ws, repo);
+          out.write(line);
+        });
+        out.end();
+        return undefined;
+      },
+    },
+    {
+      method: 'GET', path: '/api/tickets',
+      async handler({ query }) {
+        const ws = await workspaceOf(required(query, 'ws'));
+        return buildTickets(ws, await reposOf(ws));
+      },
+    },
+    {
+      method: 'GET', path: '/api/branches',
+      async handler({ query }) {
+        const { ws, repo } = await context(query);
+        return readBranches(repo.path, ws);
+      },
+    },
+    {
+      method: 'GET', path: '/api/log',
+      async handler({ query }) {
+        const { repo } = await context(query);
+        const ref = query.get('ref');
+        if (ref !== null && !(await readRefs(repo.path)).some((r) => r.ref === ref)) throw new HttpError(400, 'Riferimento non valido', 'invalid');
+        const rawSkip = query.get('skip') ?? '0';
+        const skip = /^\d{1,9}$/.test(rawSkip) ? Number(rawSkip) : NaN;
+        if (Number.isNaN(skip)) throw new HttpError(400, 'Valore di skip non valido', 'invalid');
+        return readLog(repo.path, { ref, skip, limit: LOG_LIMIT });
+      },
+    },
+    {
+      method: 'GET', path: '/api/commit',
+      async handler({ query }) {
+        const { repo } = await context(query);
+        const sha = query.get('sha') ?? '';
+        if (!SHA.test(sha)) throw new HttpError(400, 'Commit non valido', 'invalid');
+        try { return await readCommit(repo.path, sha); } catch (error) {
+          if (error instanceof GitError) throw new HttpError(404, 'Commit non trovato');
+          throw error;
+        }
+      },
+    },
+    {
+      method: 'GET', path: '/api/diff',
+      async handler({ query }) {
+        const { repo } = await context(query);
+        const path = required(query, 'path');
+        const old = query.get('old') ?? undefined;
+        if (path.includes('\0') || old?.includes('\0')) throw new HttpError(400, 'Percorso non valido', 'invalid');
+        const file = old === undefined ? { path } : { path, old };
+        if (query.has('sha')) {
+          const sha = query.get('sha')!;
+          if (!SHA.test(sha)) throw new HttpError(400, 'Commit non valido', 'invalid');
+          try { return await readDiff(repo.path, { sha }, file); } catch (error) {
+            if (error instanceof GitError) throw new HttpError(404, 'Commit non trovato');
+            throw error;
+          }
+        }
+        const staged = query.get('staged');
+        if (staged !== 'true' && staged !== 'false') throw new HttpError(400, 'Indica sha oppure staged=true|false', 'invalid');
+        return readDiff(repo.path, { staged: staged === 'true' }, file);
+      },
+    },
+    {
+      method: 'GET', path: '/api/ui',
+      async handler() {
+        try {
+          const state: unknown = JSON.parse(await readFile(uiFile(), 'utf8'));
+          return isRecord(state) ? state : {};
+        } catch { return {}; }
+      },
+    },
+    {
+      method: 'PUT', path: '/api/ui', maxBody: UI_BODY,
+      async handler({ body }) {
+        if (!isRecord(body)) throw new HttpError(400, 'Atteso un oggetto JSON', 'invalid');
+        await writeFileAtomic(uiFile(), JSON.stringify(body));
+        return body;
+      },
+    },
+    {
+      method: 'GET', path: '/api/events',
+      async handler({ stream }) {
+        deps.addEventClient(stream());
+        return undefined;
+      },
+    },
+  ];
+
+  return { routes, close: () => { watcher?.close(); watcher = null; } };
+}
