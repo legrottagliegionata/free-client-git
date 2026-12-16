@@ -144,7 +144,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
 - [ ] **Step 4: implementare `run.ts`.** Variabili tolte: `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_NAMESPACE`, `GIT_PREFIX`, `GPG_TTY`. Aggiunte: `GIT_TERMINAL_PROMPT=0`, `GIT_EDITOR=true`, `LC_MESSAGES=C` (togliendo `LC_ALL`, così i messaggi sono in inglese ma la codifica resta quella dell'utente). `GIT_LITERAL_PATHSPECS=1` solo in lettura e, nel Task 6, per stage e unstage: se arrivasse agli hook di commit, strumenti come lint-staged smetterebbero di funzionare. Processo `detached` su macOS e Linux: così SSH non trova un terminale su cui restare in attesa e si può chiudere l'intero gruppo; su Windows si usa `taskkill /T /F`. `auth` si riconosce da `Permission denied`, `Authentication failed`, `could not read Username`, `gpg failed to sign`.
 - [ ] **Step 5:** stesso comando → PASS; `pnpm typecheck` → nessun errore.
 - [ ] **Step 6:** `git commit -m "feat: base del progetto ed esecutore git"`
-- [ ] **Step 7, con l'utente (non blocca gli altri task):** pagina di prova aperta in Edge con `--app=`, che intercetta `keydown` di Cmd+W, Cmd+T e Cmd+1. L'utente preme i tasti; l'esito si annota qui. Se Cmd+W chiude la finestra, si usa Option+W e si chiede se rivalutare Electron.
+- [x] **Step 7, con l'utente (non blocca gli altri task):** pagina di prova aperta in Edge con `--app=`, che intercetta `keydown` di Cmd+W, Cmd+T e Cmd+1. L'utente preme i tasti; l'esito si annota qui. **Esito, 16 dicembre 2026, Edge su macOS:** Option+W, Cmd+1, Cmd+T e Cmd+W arrivano tutti alla pagina e la finestra resta aperta. Le scorciatoie con Cmd/Ctrl si usano quindi nella finestra propria; quelle con Option/Alt restano per quando l'interfaccia è aperta in una normale scheda del browser.
 
 ### Task 2: Workspace, scoperta e configurazione
 
@@ -360,8 +360,9 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `la ricerca trova per nome, cartella e branch; i filtri sono Da inviare, Modificati, Con stash, In sospeso`
   - `un preferito sale in cima e ci resta dopo un nuovo avvio`
   - `alla prima apertura propone i workspace trovati e salva solo quelli confermati`
+  - `Cmd+W e Option+W chiudono la tab attiva e annullano l'azione del browser; sulla Panoramica la annullano soltanto`
   - `un nome di branch "<img src=x onerror=…>" compare come testo`
-- [ ] **Step 3:** FAIL. **Step 4:** implementare con componenti standalone, signal e CDK (trascinamento, finestre di dialogo). Colori e tema da `prototipo/public/style.css`. Le impostazioni di un workspace permettono di cambiare nome, radici, esclusi, ordine, espressione del ticket, branch di integrazione e fetch periodico. Tab: Option/Alt+W chiude, Option/Alt+frecce spostano, Option/Alt+1…9 cambiano workspace, in base al tasto fisico (`event.code`); Cmd/Ctrl+W solo se l'esito del Task 1 lo consente. Stato riletto al ritorno in primo piano e ogni 30 s per la tab visibile. **Step 5:** PASS e `pnpm build` senza errori.
+- [ ] **Step 3:** FAIL. **Step 4:** implementare con componenti standalone, signal e CDK (trascinamento, finestre di dialogo). Colori e tema da `prototipo/public/style.css`. Le impostazioni di un workspace permettono di cambiare nome, radici, esclusi, ordine, espressione del ticket, branch di integrazione e fetch periodico. Scorciatoie, in base al tasto fisico (`event.code`): Cmd/Ctrl+W oppure Option/Alt+W chiude la tab, e sulla Panoramica non fa nulla, così non si chiude la finestra per errore; Cmd/Ctrl+1…9 oppure Option/Alt+1…9 cambia workspace; Option/Alt+frecce sinistra e destra cambia tab; Cmd/Ctrl+T porta alla ricerca dei repository. Stato riletto al ritorno in primo piano e ogni 30 s per la tab visibile. **Step 5:** PASS e `pnpm build` senza errori.
 - [ ] **Step 6:** `git commit -m "feat: interfaccia a workspace e tab"`
 
 ### Task 10: Interfaccia: panoramica e azioni di gruppo

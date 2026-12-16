@@ -115,7 +115,7 @@ In questo documento `develop` indica il branch di integrazione del repository; l
 
 Tre aree: **grafo** (come nel prototipo, con scelta del branch), **modifiche** (file non in stage, file in stage, diff, messaggio di commit) e **dettagli** del commit selezionato. In alto branch corrente, branch seguito e i pulsanti fetch, pull e push. Un worktree si apre come una tab propria, riconoscibile dal nome del branch.
 
-Aprire un repository già aperto porta alla sua tab. Le tab si chiudono, si riordinano e si cambiano da tastiera. Le scorciatoie non devono coincidere con quelle del browser, per esempio Cmd/Ctrl+1…9.
+Aprire un repository già aperto porta alla sua tab. Le tab si chiudono, si riordinano e si cambiano da tastiera. Le scorciatoie sono quelle abituali (Cmd/Ctrl+W, Cmd/Ctrl+1…9), con un'alternativa in Option/Alt.
 
 ## 4. Definizione di un workspace
 
@@ -223,7 +223,7 @@ Angular nel browser  ⇄  server Node su 127.0.0.1  ⇄  git dell'utente  ⇄  r
 - Il doppio clic avvia il server se è spento e apre GitWorkspaces in una finestra propria, senza barra degli indirizzi, con Edge o Chrome; se mancano, in una scheda del browser predefinito. Se GitWorkspaces è già attivo apre solo la finestra.
 - Il server si spegne da solo qualche minuto dopo la chiusura dell'ultima finestra, mai durante un'operazione.
 - Un programma aperto da un'icona non riceve il `PATH` del terminale. GitWorkspaces lo recupera dalla shell dell'utente, altrimenti gli hook che usano `node` o `pnpm` fallirebbero.
-- Da verificare all'inizio della fase 1: nella finestra propria, Cmd/Ctrl+W deve poter chiudere la tab di GitWorkspaces e non l'intera finestra. Se il browser non lo permette, si usa un'altra scorciatoia oppure si rivaluta Electron.
+- Nella finestra propria Cmd+W, Cmd+T e Cmd+1…9 arrivano a GitWorkspaces, quindi chiudono la tab e cambiano workspace come in un'app desktop (provato con Edge su macOS). In una normale scheda del browser valgono le alternative con Option/Alt.
 - Se l'avvio non riesce, l'errore si vede in una finestra, non in un terminale che non c'è.
 
 **Server**, diviso in parti indipendenti:
