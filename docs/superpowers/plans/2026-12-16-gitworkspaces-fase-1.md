@@ -83,7 +83,8 @@ export interface BranchInfo {
 export interface TicketBranch { repo: RepoId; remoteOnly: boolean; branch: BranchInfo }
 export interface Ticket { code: string | null; closed: boolean; groups: { name: string; branches: TicketBranch[] }[] }
 export interface Commit { sha: string; parents: string[]; author: string; date: number; refs: string[]; subject: string }
-export interface DiffView { digest: string; binary: boolean; truncated: boolean; header: string; hunks: { header: string; lines: string[] }[] }
+export interface DiffView { digest: string; binary: boolean; truncated: boolean; hunkable: boolean; // hunkable: i blocchi si possono mettere in stage uno a uno
+  header: string; hunks: { header: string; lines: string[] }[] }
 export interface Replaced { remoteSha: string; commits: Commit[]; integrated: boolean }
 
 export type Operation =
@@ -278,6 +279,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `stage di un file eliminato registra l'eliminazione`
   - `unstage funziona prima del primo commit`
   - `hunk mette in stage solo il secondo blocco`, e il contrario da stage; anche senza a capo finale
+  - `hunk su un diff con hunkable false dà "invalid" e non cambia nulla`: file ISO-8859-1, file diventato collegamento simbolico, file in conflitto
   - `hunk con digest superato dà "stale" e non cambia nulla`
   - `il messaggio conserva una riga che inizia con #`
   - `amend cambia il messaggio e conserva l'autore`
@@ -412,6 +414,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `attivando amend il messaggio dell'ultimo commit viene proposto; disattivandolo torna la bozza`
   - `la bozza del messaggio sopravvive al cambio di tab`
   - `se il commit fallisce il messaggio resta`
+  - `con hunkable false i pulsanti dei blocchi non ci sono e si legge che il file si mette in stage solo per intero`
   - `dopo un amend di un commit già inviato il pulsante diventa "Push forzato…" e apre il dialogo`
   - `il dialogo elenca i commit sostituiti e, se integrated è false, avvisa che sono di altri`
   - `su un branch protetto il push forzato non è disponibile, con spiegazione`
