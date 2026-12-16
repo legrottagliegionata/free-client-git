@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { lstat, open, readFile, readlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Commit, DiffView, FileChange, Pending, RepoInfo, RepoStatus } from '../../shared/api';
+import type { Commit, DiffView, FileChange, Pending, Replaced, RepoInfo, RepoStatus } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
-import { git } from './run';
+import { git, GitError } from './run';
 
 const MAX_DIFF_CHARS = 300_000;
 const BINARY_SNIFF_BYTES = 8_000;
@@ -19,7 +19,7 @@ const PENDING: [string, Exclude<Pending, null>][] = [
   ['CHERRY_PICK_HEAD', 'cherry-pick'], ['REVERT_HEAD', 'revert'],
 ];
 
-async function pendingOperation(gitDir: string): Promise<Pending> {
+export async function pendingOperation(gitDir: string): Promise<Pending> {
   for (const [file, name] of PENDING) if (await exists(join(gitDir, file))) return name;
   return null;
 }
@@ -119,6 +119,28 @@ export async function readLog(path: string, q: { ref: string | null; skip: numbe
     });
   }
   return { commits: commits.slice(0, q.limit), more: commits.length > q.limit };
+}
+
+const MAX_REPLACED = 100;
+
+/**
+ * Commit che un push forzato del branch toglierebbe dal remoto, secondo l'ultimo fetch.
+ * integrated: il commit remoto è già passato dal branch locale, quindi non si perde il lavoro di altri.
+ */
+export async function readReplaced(path: string, ref: string): Promise<Replaced> {
+  const refs = await readRefs(path);
+  const local = ref.startsWith('refs/heads/') ? refs.find((r) => r.ref === ref) : undefined;
+  if (!local) throw new GitError('invalid', 'Il branch indicato non esiste');
+  const remote = local.upstream?.startsWith('refs/remotes/') ? refs.find((r) => r.ref === local.upstream) : undefined;
+  if (!remote) throw new GitError('invalid', 'Il branch non segue un branch remoto esistente');
+  const { commits } = await readLog(path, { ref: `${local.sha}..${remote.sha}`, skip: 0, limit: MAX_REPLACED });
+  let integrated = commits.length === 0;
+  if (!integrated) {
+    try {
+      integrated = (await git(path, ['log', '-g', '--format=%H', '--end-of-options', ref, '--'])).split('\n').includes(remote.sha);
+    } catch { /* senza reflog non si può dire: resta l'avviso */ }
+  }
+  return { remoteSha: remote.sha, commits, integrated };
 }
 
 // Opzioni che rendono l'output indipendente dalla configurazione dell'utente e impediscono di scrivere l'index.

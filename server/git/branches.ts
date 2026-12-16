@@ -13,8 +13,8 @@ const CACHE_VERSION = 2;
 const TOUCH_AFTER_MS = 24 * 60 * 60 * 1000;
 const PROTECTED_NAMES = new Set(['develop', 'master', 'main']);
 
-const HEADS = 'refs/heads/';
-const REMOTES = 'refs/remotes/';
+export const HEADS = 'refs/heads/';
+export const REMOTES = 'refs/remotes/';
 
 /** Nome senza prefisso: "feature/x" per refs/heads/feature/x e per refs/remotes/origin/feature/x. */
 export function shortName(ref: string): string {
@@ -76,10 +76,10 @@ export function completeStatus(s: RepoStatus, branches: Pick<BranchInfo, 'ref' |
   return { ...s, integration, otherAhead };
 }
 
-type RefRow = Awaited<ReturnType<typeof readRefs>>[number];
+export type RefRow = Awaited<ReturnType<typeof readRefs>>[number];
 
 /** Conta solo un branch remoto: un branch locale o un branch protetto con altro nome (develop, main...) non vuol dire essere stato inviato. */
-function sentUpstream(l: RefRow, integration: string | null) {
+export function sentUpstream(l: RefRow, integration: string | null) {
   const sent = l.upstream !== null && l.upstream.startsWith(REMOTES) && !(isProtected(l.upstream, integration) && shortName(l.upstream) !== shortName(l.ref));
   return { sent, upstream: sent ? l.upstream : null, gone: sent && l.gone, ahead: sent ? l.ahead : 0, behind: sent ? l.behind : 0 };
 }

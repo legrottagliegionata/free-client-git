@@ -2,7 +2,8 @@ import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, join, posix } from 'node:path';
 import type { Operation, RepoInfo, Workspace } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
-import { readDiff } from './read';
+import { HEADS, integrationRef, isProtected, REMOTES, sentUpstream, shortName, type RefRow } from './branches';
+import { pendingOperation, readDiff, readRefs } from './read';
 import { git, GitError, LOCK_MESSAGE } from './run';
 
 export interface Context {
@@ -203,12 +204,16 @@ function unmergedNames(output: string): string[] {
   return [...new Set(output.split('\0').filter(Boolean).map((entry) => entry.slice(entry.indexOf('\t') + 1)))];
 }
 
+/** Il messaggio di blocco potrebbe venire da un hook: conta solo se il file di blocco c'è davvero. */
+async function lockFailure(stderr: string): Promise<GitError | null> {
+  const lock = LOCK_MESSAGE.exec(stderr)?.[1];
+  return lock && await exists(lock) ? new GitError('locked', 'Un altro processo git sta usando il repository: attendi che finisca e riprova', stderr) : null;
+}
+
 /** Solo ciò che git scrive di suo: l'output di un hook può contenere qualunque frase, quindi non decide nulla. */
 async function commitFailure(repo: RepoInfo, stderr: string): Promise<GitError> {
-  const lock = LOCK_MESSAGE.exec(stderr)?.[1];
-  if (lock && await exists(lock)) {
-    return new GitError('locked', 'Un altro processo git sta usando il repository: attendi che finisca e riprova', stderr);
-  }
+  const locked = await lockFailure(stderr);
+  if (locked) return locked;
   let signing = false;
   try { signing = (await git(repo.path, ['config', '--type=bool', '--get', 'commit.gpgsign'])).trim() === 'true'; } catch { /* non impostato */ }
   const failedToSign = /^fatal: failed to write commit object/m.test(stderr) && /^error: .*(?:sign|key|agent)/im.test(stderr);
@@ -217,6 +222,11 @@ async function commitFailure(repo: RepoInfo, stderr: string): Promise<GitError> 
     return new GitError('auth', 'La firma del commit non è riuscita: controlla la chiave di firma (GPG o SSH) e riprova', stderr);
   }
   return new GitError('failed', 'Il commit non è riuscito: leggi l\'output di git qui sopra (un hook potrebbe averlo rifiutato)', stderr);
+}
+
+/** Hash abbreviato per i messaggi; se git non risponde resta quello intero. */
+async function shortHash(path: string, sha: string): Promise<string> {
+  try { return (await git(path, ['rev-parse', '--short', sha])).trim(); } catch { return sha; }
 }
 
 const words = (output: string) => output.trim().split(/\s+/).filter(Boolean);
@@ -245,22 +255,23 @@ async function leftStaged(repo: RepoInfo): Promise<boolean> {
  * cosa è rimasto in stage e se un commit con i genitori attesi esiste.
  */
 async function settleMovedHead(repo: RepoInfo, before: string | null, expectedParents: string[], message: string, stderr: string): Promise<string> {
+  const unclear = () => new GitError('stale', 'Il branch è cambiato nel frattempo: controlla gli ultimi commit prima di riprovare', stderr);
   let staged: boolean;
-  try { staged = await leftStaged(repo); } catch { staged = true; }
+  try { staged = await leftStaged(repo); } catch { throw unclear(); }
   if (staged) {
-    throw new GitError('stale', 'Nel frattempo è stato creato un altro commit: le tue modifiche sono ancora in stage, riprova', stderr);
+    throw new GitError('stale', 'Nel frattempo il branch è cambiato e ci sono ancora modifiche in stage: controlla gli ultimi commit prima di riprovare.', stderr);
   }
   const candidate = await findCandidate(repo, before, expectedParents);
-  if (candidate === null) {
-    throw new GitError('stale', 'Il branch è cambiato nel frattempo: controlla gli ultimi commit prima di riprovare', stderr);
-  }
-  const short = (await git(repo.path, ['rev-parse', '--short', candidate])).trim();
-  let same = false;
+  if (candidate === null) throw unclear();
+  const short = await shortHash(repo.path, candidate);
+  let same: boolean;
   try {
     const wanted = await git(repo.path, ['stripspace'], { input: message });
     const actual = await git(repo.path, ['log', '-1', '--format=%B', '--encoding=UTF-8', candidate]);
     same = actual.trimEnd() === wanted.trimEnd();
-  } catch { /* si dice che il messaggio va controllato */ }
+  } catch {
+    return `${short}, ma non è stato possibile controllare il messaggio: verificalo`;
+  }
   return same
     ? `${short} (un hook finale è stato interrotto o è fallito: controlla l'output)`
     : `${short}, ma il messaggio non è quello che hai scritto: un hook o un altro programma potrebbe averlo cambiato, controllalo`;
@@ -311,6 +322,309 @@ async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commi
   return `${label}${short ? `: ${short}` : ''}`;
 }
 
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const lines = (output: string) => output.split('\n').filter(Boolean);
+
+const remoteNames = async (path: string) => lines(await git(path, ['remote']));
+
+/** Riferimento del branch corrente, anche senza commit; null con HEAD staccato. */
+async function currentRef(path: string): Promise<string | null> {
+  try { return (await git(path, ['symbolic-ref', '--quiet', 'HEAD'])).trim(); } catch { return null; }
+}
+
+async function shaOf(path: string, ref: string): Promise<string | null> {
+  try { return (await git(path, ['show-ref', '--verify', '--hash', ref])).trim(); } catch { return null; }
+}
+
+async function configValues(path: string, key: string): Promise<string[]> {
+  try { return lines(await git(path, ['config', '--get-all', key])); } catch { return []; }
+}
+
+/** Remoto e nome sul remoto del branch seguito, secondo git: il riferimento locale può avere un altro nome, e il remoto può contenere "/". */
+async function trackingOf(path: string, row: RefRow): Promise<{ remote: string; branch: string } | null> {
+  if (!row.upstream?.startsWith(REMOTES)) return null;
+  const [remote, ref] = (await git(path, ['for-each-ref', '--format=%(upstream:remotename)%00%(upstream:remoteref)', row.ref])).trim().split('\0');
+  return remote && ref?.startsWith(HEADS) ? { remote, branch: ref.slice(HEADS.length) } : null;
+}
+
+/** Nessuna operazione in sospeso e nessun file in conflitto. */
+async function requireIdle(path: string): Promise<void> {
+  const pending = await pendingOperation((await repoPaths(path)).gitDir);
+  if (pending) invalid(`C'è un ${pending} in sospeso: concludilo o annullalo, poi riprova`);
+  const conflicted = unmergedNames(await git(path, ['ls-files', '-u', '-z']));
+  if (conflicted.length) invalid(`Ci sono file in conflitto (${conflicted.join(', ')}): risolvili, poi riprova`);
+}
+
+/**
+ * Accesso rifiutato dal remoto. Git scrive per ultimo la propria riga d'errore: ciò che viene prima può essere di un hook o del server.
+ */
+function accessDenied(stderr: string): boolean {
+  const all = lines(stderr).map((l) => l.trim());
+  const end = all.findLastIndex((l) => /^(?:fatal|error): /.test(l));
+  const own = all[end] ?? '';
+  if (/^fatal: (?:Authentication failed for |could not read (?:Username|Password) for )/.test(own)) return true;
+  if (/^fatal: unable to access .*The requested URL returned error: 40[13]/.test(own)) return true;
+  return own === 'fatal: Could not read from remote repository.' && /Permission denied \(/.test(all[end - 1] ?? '');
+}
+
+const DENIED = 'il remoto ha rifiutato l\'accesso, controlla le credenziali o la chiave SSH';
+
+async function fetchRemote(ctx: Context, remote: string): Promise<void> {
+  // Con una destinazione fuori da refs/remotes/ (un mirror, i tag) --prune eliminerebbe branch e tag che esistono solo qui.
+  const prunable = (await configValues(ctx.repo.path, `remote.${remote}.fetch`))
+    .every((spec) => !spec.includes(':') || spec.slice(spec.indexOf(':') + 1).startsWith(REMOTES));
+  try {
+    await git(ctx.repo.path, ['fetch', prunable ? '--prune' : '--no-prune', '--no-prune-tags', remote], { mode: 'write', signal: ctx.signal, onOutput: ctx.onOutput });
+  } catch (error) {
+    if (!(error instanceof GitError) || error.code === 'cancelled') throw error;
+    const locked = await lockFailure(error.stderr);
+    if (locked) throw locked;
+    throw accessDenied(error.stderr)
+      ? new GitError('auth', `Fetch da ${remote} non riuscito: ${DENIED}`, error.stderr)
+      : new GitError('failed', `Fetch da ${remote} non riuscito: leggi l'output di git`, error.stderr);
+  }
+}
+
+async function fetchOperation(ctx: Context): Promise<string> {
+  const remotes = await remoteNames(ctx.repo.path);
+  if (remotes.length === 0) throw new GitError('noRemote', 'Il repository non ha un remoto');
+  const failed = new Map<string, GitError>();
+  for (const remote of remotes) {
+    try { await fetchRemote(ctx, remote); } catch (error) {
+      if (!(error instanceof GitError) || error.code === 'cancelled') throw error;
+      failed.set(remote, error);
+    }
+  }
+  if (failed.size === 0) return `Fetch completato da ${remotes.join(', ')}`;
+  const errors = [...failed.values()];
+  if (remotes.length === 1) throw errors[0]!;
+  const done = remotes.filter((r) => !failed.has(r));
+  const code = errors.every((e) => e.code === errors[0]!.code) ? errors[0]!.code : 'failed';
+  throw new GitError(code, `Fetch non riuscito da ${[...failed.keys()].join(', ')}${done.length ? `; riuscito da ${done.join(', ')}` : ''}. Leggi l'output di git`);
+}
+
+/** Perché git non ha spostato HEAD: se HEAD è fermo gli hook finali non sono partiti, e l'errore è di git. */
+async function moveFailure(error: GitError): Promise<GitError> {
+  const { stderr } = error;
+  if (error.code === 'cancelled') {
+    return new GitError('cancelled', 'Operazione annullata: il branch non è cambiato, ma alcuni file potrebbero essere già stati aggiornati. Controlla le modifiche', stderr);
+  }
+  // "error: …:" seguito da un file per riga, rientrato con un tab.
+  const files = [...stderr.matchAll(/^error: .*:\n((?:\t.*\n)+)/gm)].flatMap((m) => lines(m[1]!).map((l) => l.slice(1)));
+  if (files.length) {
+    return new GitError('dirty', `Questi file hanno modifiche che verrebbero sovrascritte: ${[...new Set(files)].join(', ')}. Fai un commit o mettile da parte, poi riprova`, stderr);
+  }
+  const elsewhere = /^fatal: '.*' is already (?:checked out|used by worktree) at '(.*)'$/m.exec(stderr)?.[1];
+  if (elsewhere) return new GitError('invalid', `Il branch è già aperto in un altro worktree: ${elsewhere}`, stderr);
+  return await lockFailure(stderr) ?? new GitError('failed', 'L\'operazione non è riuscita: leggi l\'output di git', stderr);
+}
+
+/** Esegue un comando che sposta HEAD. L'esito dipende da dov'è HEAD alla fine; restituisce la nota sull'hook finale, se è fallito. */
+async function moveHead(ctx: Context, args: string[], arrived: () => Promise<boolean>): Promise<string> {
+  let failure: GitError | null = null;
+  try { await git(ctx.repo.path, args, { mode: 'write', signal: ctx.signal, onOutput: ctx.onOutput }); } catch (error) {
+    if (!(error instanceof GitError)) throw error;
+    failure = error;
+  }
+  if (await arrived()) return failure ? ' (un hook finale è stato interrotto o è fallito: controlla l\'output)' : '';
+  throw failure ? await moveFailure(failure) : new GitError('failed', 'Git non ha segnalato errori ma il branch non è quello atteso: controlla lo stato del repository');
+}
+
+async function pullOperation(ctx: Context): Promise<string> {
+  const { path } = ctx.repo;
+  await requireIdle(path);
+  const branch = await currentRef(path);
+  if (branch === null) return invalid('HEAD è staccato: passa a un branch prima di fare pull');
+  if ((await remoteNames(path)).length === 0) throw new GitError('noRemote', 'Il repository non ha un remoto');
+  const row = (await readRefs(path)).find((r) => r.ref === branch);
+  const tracked = row ? await trackingOf(path, row) : null;
+  if (!row?.upstream || !tracked) return invalid('Il branch corrente non segue un branch remoto: non c\'è nulla da cui fare pull');
+  const name = `${tracked.remote}/${tracked.branch}`;
+  await fetchRemote(ctx, tracked.remote);
+  // Lo scaricamento può durare: nel frattempo un altro programma può aver cambiato branch.
+  if (await currentRef(path) !== branch) throw new GitError('stale', 'Il branch corrente è cambiato durante lo scaricamento: riprova');
+  const tip = await shaOf(path, row.upstream);
+  if (tip === null) return invalid(`${name} non esiste più sul remoto`);
+  const [ahead = 0, behind = 0] = words(await git(path, ['rev-list', '--left-right', '--count', `${branch}...${tip}`])).map(Number);
+  if (behind === 0) return `Il branch è già aggiornato rispetto a ${name}`;
+  if (ahead > 0) throw new GitError('diverged', `Il branch e ${name} sono divergenti (${ahead} commit solo qui, ${behind} solo sul remoto): il pull fa solo avanzamenti diretti`);
+  const note = await moveHead(ctx, ['merge', '--ff-only', '--no-squash', '--no-autostash', tip], async () => await headOf(path) === tip);
+  return `Avanzato di ${behind} commit da ${name}: ${await shortHash(path, tip)}${note}`;
+}
+
+interface PushTarget { remote: string; branch: string; /** Riferimento locale che git aggiorna dopo l'invio. */ tracking: string; follow: boolean }
+
+async function pushTarget(path: string, row: RefRow, tracked: { remote: string; branch: string } | null, integration: string | null): Promise<PushTarget> {
+  const own = shortName(row.ref);
+  const upstream = sentUpstream(row, integration).upstream;
+  if (upstream && tracked && (tracked.branch === own || !isProtected(`${HEADS}${tracked.branch}`, integration))) {
+    return { ...tracked, tracking: upstream, follow: false };
+  }
+  const remotes = await remoteNames(path);
+  if (remotes.length === 0) throw new GitError('noRemote', 'Il repository non ha un remoto a cui inviare il branch');
+  const remote = remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0]! : null;
+  if (remote === null) return invalid(`Ci sono più remoti (${remotes.join(', ')}) e nessuno si chiama origin: imposta il branch remoto da seguire, poi riprova`);
+  return { remote, branch: own, tracking: `${REMOTES}${remote}/${own}`, follow: true };
+}
+
+/** Riga di --porcelain del nostro refspec. L'hook pre-push scrive sullo stesso output, ma sempre prima dell'ultima riga "To". */
+function pushResult(stdout: string, refspec: string): { flag: string; summary: string } | null {
+  const all = stdout.split('\n');
+  const start = all.findLastIndex((l) => l.startsWith('To '));
+  const line = start === -1 ? undefined : all.slice(start + 1).find((l) => l.slice(1).startsWith(`\t${refspec}\t`));
+  return line === undefined ? null : { flag: line[0]!, summary: line.slice(refspec.length + 3) };
+}
+
+/** Git non ha dato esito positivo: il remoto può aver ricevuto tutto lo stesso, quindi non si dice mai che nulla è stato inviato senza saperlo. */
+async function pushFailure(path: string, error: GitError, target: PushTarget, refspec: string, forced: boolean): Promise<GitError> {
+  const name = `${target.remote}/${target.branch}`;
+  const { stderr } = error;
+  if (error.code === 'cancelled') {
+    return new GitError('cancelled', `Push annullato, ma ${name} potrebbe averlo già ricevuto: fai fetch per controllare`, stderr);
+  }
+  const result = pushResult(error.stdout, refspec);
+  if (result?.flag === '!' && result.summary.startsWith('[rejected]')) {
+    return new GitError('rejected', forced
+      ? `${name} è cambiato rispetto al commit mostrato: fai fetch e ricontrolla prima di sostituirlo`
+      : `${name} contiene commit che qui mancano: fai fetch e integrali prima di riprovare`, stderr);
+  }
+  if (result?.flag === '!' && result.summary.startsWith('[remote rejected]')) {
+    return new GitError('rejected', `Il remoto ha rifiutato il push su ${name}: leggi l'output di git`, stderr);
+  }
+  if (accessDenied(stderr)) return new GitError('auth', `Push su ${name} non riuscito: ${DENIED}`, stderr);
+  return new GitError('failed', `Il push su ${name} non è riuscito: leggi l'output di git (un hook potrebbe averlo fermato). Se l'invio era già iniziato, fai fetch per controllare`, stderr);
+}
+
+/** Come git push -u, che però non funziona quando si invia un hash. */
+async function setUpstream(path: string, branch: string, target: PushTarget): Promise<boolean> {
+  try {
+    await git(path, ['config', '--replace-all', `branch.${branch}.remote`, target.remote], { mode: 'write' });
+    await git(path, ['config', '--replace-all', `branch.${branch}.merge`, `${HEADS}${target.branch}`], { mode: 'write' });
+    return true;
+  } catch { return false; }
+}
+
+async function pushOperation(ctx: Context, op: Extract<Operation, { op: 'push' | 'forcePush' }>): Promise<string> {
+  const { path } = ctx.repo;
+  if (op.ref === 'HEAD') return invalid('HEAD è staccato: non c\'è un branch da inviare. Crea prima un branch');
+  const refs = await readRefs(path);
+  const row = op.ref.startsWith(HEADS) ? refs.find((r) => r.ref === op.ref) : undefined;
+  if (!row) return invalid('Il branch da inviare non esiste');
+  const integration = await integrationRef(path, ctx.ws);
+  const tracked = await trackingOf(path, row);
+  if (op.op === 'forcePush') {
+    const names = [row.ref, row.upstream, tracked && `${HEADS}${tracked.branch}`];
+    if (names.some((ref) => ref && isProtected(ref, integration))) {
+      throw new GitError('protected', 'Il push forzato non è permesso sul branch di integrazione, né su develop, master e main');
+    }
+    if (!SHA.test(op.remoteSha) || /^0+$/.test(op.remoteSha)) return invalid('Il commit remoto da sostituire non è valido');
+    if (!tracked || row.gone) return invalid('Il branch non segue un branch remoto esistente: non c\'è nulla da sostituire');
+  }
+  const target = await pushTarget(path, row, tracked, integration);
+  const name = `${target.remote}/${target.branch}`;
+  // on-demand e only invierebbero anche i submodule: di quella configurazione si tiene solo il controllo.
+  const submodules = ['check', 'on-demand', 'only'].includes((await configValues(path, 'push.recurseSubmodules')).at(-1) ?? '') ? 'check' : 'no';
+  const manyUrls = lines(await git(path, ['remote', 'get-url', '--push', '--all', target.remote])).length > 1;
+  // Si invia l'hash, non il nome: tra il nostro controllo e la lettura di git il branch potrebbe muoversi.
+  const refspec = `${op.sha}:${HEADS}${target.branch}`;
+  const args = [
+    'push', '--porcelain', '--no-follow-tags', `--recurse-submodules=${submodules}`,
+    ...(op.op === 'forcePush' ? ['--no-force-if-includes', `--force-with-lease=${HEADS}${target.branch}:${op.remoteSha}`] : []),
+    target.remote, refspec,
+  ];
+  const before = await shaOf(path, target.tracking);
+  if (await shaOf(path, op.ref) !== op.sha) throw new GitError('stale', 'Il branch è cambiato nel frattempo: nulla è stato inviato. Ricontrolla e riprova');
+  if (ctx.signal.aborted) throw new GitError('cancelled', 'Operazione annullata');
+
+  let note = '';
+  let upToDate = false;
+  try {
+    const out = await git(path, args, { mode: 'write', signal: ctx.signal, onOutput: ctx.onOutput });
+    upToDate = pushResult(out, refspec)?.flag === '=';
+  } catch (error) {
+    if (!(error instanceof GitError)) throw error;
+    if (manyUrls && error.code !== 'cancelled') {
+      throw new GitError('failed', `${target.remote} ha più indirizzi e il push non è riuscito su tutti: leggi l'output di git per sapere quali lo hanno ricevuto`, error.stderr);
+    }
+    // Git sposta il riferimento remoto locale solo dopo la conferma del remoto.
+    const confirmed = !manyUrls && before !== op.sha && await shaOf(path, target.tracking) === op.sha;
+    if (!confirmed) throw await pushFailure(path, error, target, refspec, op.op === 'forcePush');
+    note = ' (il remoto ha confermato, poi la connessione si è interrotta: controlla l\'output)';
+  }
+  if (target.follow && !await setUpstream(path, shortName(op.ref), target)) note += `, ma non è stato possibile impostare ${name} come branch seguito`;
+  const short = await shortHash(path, op.sha);
+  if (upToDate) return `${name} è già aggiornato: ${short}${note}`;
+  return `${op.op === 'forcePush' ? 'Push forzato' : 'Push'} su ${name}: ${short}${note}`;
+}
+
+/** Un nome accettato da git e libero: "x" e "x/y" non possono esistere insieme. */
+async function requireFreeName(path: string, name: string, refs: RefRow[]): Promise<void> {
+  if (name.startsWith('-') || name === 'HEAD') invalid('Il nome del branch non è valido');
+  // Con il riferimento intero git non espande espressioni come @{-1}.
+  try { await git(path, ['check-ref-format', `${HEADS}${name}`]); } catch { invalid('Il nome del branch non è valido'); }
+  const ref = `${HEADS}${name}`;
+  const taken = refs.find((r) => r.ref === ref || r.ref.startsWith(`${ref}/`) || (r.ref.startsWith(HEADS) && ref.startsWith(`${r.ref}/`)));
+  if (taken) invalid(taken.ref === ref ? `Esiste già un branch "${name}"` : `Il nome è incompatibile con il branch "${shortName(taken.ref)}"`);
+}
+
+async function createBranchOperation(ctx: Context, op: Extract<Operation, { op: 'createBranch' }>): Promise<string> {
+  const { path } = ctx.repo;
+  await requireIdle(path);
+  const refs = await readRefs(path);
+  await requireFreeName(path, op.name, refs);
+  if (SHA.test(op.from)) {
+    try { await git(path, ['cat-file', '-e', `${op.from}^{commit}`]); } catch { return invalid('Il commit di partenza non esiste'); }
+  } else if (!refs.some((r) => r.ref === op.from)) return invalid('Il punto di partenza non esiste: indica un branch, un tag o un commit');
+  const note = await moveHead(ctx, ['switch', '--no-guess', '--no-track', '-c', op.name, op.from], async () => await currentRef(path) === `${HEADS}${op.name}`);
+  return `Creato il branch ${op.name}${note}`;
+}
+
+async function switchOperation(ctx: Context, op: Extract<Operation, { op: 'switch' }>): Promise<string> {
+  const { path } = ctx.repo;
+  await requireIdle(path);
+  const refs = await readRefs(path);
+  if (!refs.some((r) => r.ref === op.ref) || !(op.ref.startsWith(HEADS) || op.ref.startsWith(REMOTES))) return invalid('Il branch indicato non esiste');
+  let name = shortName(op.ref);
+  let args: string[] | null = null;
+  if (op.ref.startsWith(REMOTES)) {
+    const remote = (await remoteNames(path)).filter((r) => op.ref.startsWith(`${REMOTES}${r}/`)).sort((a, b) => b.length - a.length)[0];
+    if (!remote) return invalid('Il branch appartiene a un remoto che non è più configurato');
+    name = op.ref.slice(`${REMOTES}${remote}/`.length);
+    const local = refs.find((r) => r.ref === `${HEADS}${name}`);
+    if (local && local.upstream !== op.ref) return invalid(`Esiste già un branch locale "${name}" che non segue ${remote}/${name}`);
+    if (!local) {
+      await requireFreeName(path, name, refs);
+      args = ['switch', '--no-guess', '--track', '-c', name, op.ref];
+    }
+  }
+  const ref = `${HEADS}${name}`;
+  if (args === null) {
+    if (await currentRef(path) === ref) return `Sei già su ${name}`;
+    if (name.startsWith('-')) return invalid('Il nome del branch comincia con un trattino: git non permette di passarci');
+    args = ['switch', '--no-guess', name]; // git switch accetta solo il nome breve, e lo cerca prima tra i branch
+  }
+  const note = await moveHead(ctx, args, async () => await currentRef(path) === ref);
+  return `Ora sei su ${name}${note}`;
+}
+
+async function mergetoolOperation(ctx: Context): Promise<string> {
+  const { path } = ctx.repo;
+  const conflicted = async () => unmergedNames(await git(path, ['ls-files', '-u', '-z']));
+  if ((await conflicted()).length === 0) return invalid('Non ci sono file in conflitto');
+  // Senza configurazione git proverebbe da sé strumenti da terminale, che qui non si possono usare.
+  if (!(await configValues(path, 'merge.tool')).length && !(await configValues(path, 'merge.guitool')).length) {
+    return invalid('Nessuno strumento di merge configurato: imposta merge.tool (git config --global merge.tool "nome"), poi riprova');
+  }
+  let failure: GitError | null = null;
+  try { await git(path, ['mergetool', '--no-prompt'], { mode: 'write', signal: ctx.signal, onOutput: ctx.onOutput }); } catch (error) {
+    if (!(error instanceof GitError) || error.code === 'cancelled') throw error;
+    failure = error;
+  }
+  const left = await conflicted();
+  if (left.length) throw new GitError('failed', `Restano file in conflitto: ${left.join(', ')}`, failure?.stderr);
+  return 'Conflitti risolti';
+}
+
 /** Esegue un'operazione che scrive: restituisce il messaggio per l'utente, oppure lancia GitError. */
 export async function execute(ctx: Context, operation: Operation): Promise<string> {
   switch (operation.op) {
@@ -318,6 +632,12 @@ export async function execute(ctx: Context, operation: Operation): Promise<strin
     case 'unstage': return pathspecOperation(ctx, operation);
     case 'hunk': return hunkOperation(ctx, operation);
     case 'commit': return commitOperation(ctx, operation);
-    default: return invalid('Questa operazione non è ancora disponibile');
+    case 'fetch': return fetchOperation(ctx);
+    case 'pull': return pullOperation(ctx);
+    case 'push':
+    case 'forcePush': return pushOperation(ctx, operation);
+    case 'createBranch': return createBranchOperation(ctx, operation);
+    case 'switch': return switchOperation(ctx, operation);
+    case 'mergetool': return mergetoolOperation(ctx);
   }
 }

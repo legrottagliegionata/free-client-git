@@ -13,7 +13,7 @@ export interface GitOptions {
 }
 
 export class GitError extends Error {
-  constructor(public code: ErrorCode, message: string, public stderr = '') {
+  constructor(public code: ErrorCode, message: string, public stderr = '', public stdout = '') {
     super(message);
     this.name = 'GitError';
   }
@@ -141,11 +141,12 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         stderr += err.end();
         if (interrupted && exited?.code !== 0) {
           interrupted.stderr = stderr;
+          interrupted.stdout = stdout;
           return reject(interrupted);
         }
         if (exited?.code === 0) return resolve(opts.raw ? Buffer.concat(chunks) : stdout);
         const message = stderr.trim() || `git ${args[0] ?? ''} non è riuscito (codice ${exited?.code ?? 'sconosciuto'})`;
-        reject(new GitError(classify(stderr), message, stderr));
+        reject(new GitError(classify(stderr), message, stderr, stdout));
       };
       const interrupt = (error: GitError) => {
         if (interrupted || exited || pid === undefined) return;

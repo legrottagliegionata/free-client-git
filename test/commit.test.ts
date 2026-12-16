@@ -184,17 +184,6 @@ describe('forma delle operazioni', () => {
     expect(snapshot(repo)).toEqual(before);
   });
 
-  it('le operazioni non ancora disponibili rispondono "invalid" con un messaggio chiaro', async () => {
-    const repo = await fresh();
-    const before = snapshot(repo);
-    for (const operation of [{ op: 'fetch' }, { op: 'pull' }, { op: 'mergetool' }, { op: 'switch', ref: 'refs/heads/main' }]) {
-      const lines = await run(repo, operation);
-      expect(lines[0]).toMatchObject({ type: 'start' });
-      expect(last(lines)).toMatchObject({ ok: false, code: 'invalid', message: 'Questa operazione non è ancora disponibile' });
-    }
-    expect(snapshot(repo)).toEqual(before);
-  });
-
   it('un repository o un workspace sconosciuto dà 404', async () => {
     expect((await client.post('/api/run', { ws: 'w1', repo: '0123456789abcdef', operation: { op: 'fetch' } })).status).toBe(404);
     expect((await client.post('/api/run', { ws: 'nessuno', repo: '0123456789abcdef', operation: { op: 'fetch' } })).status).toBe(404);
@@ -646,6 +635,8 @@ describe('commit, esiti veri', () => {
 });
 
 
+const STILL_STAGED = 'Nel frattempo il branch è cambiato e ci sono ancora modifiche in stage: controlla gli ultimi commit prima di riprovare.';
+
 describe('commit, di chi è davvero', () => {
   const commitOf = (repo: TestRepo, message: string) =>
     repo.git('commit-tree', repo.git('rev-parse', 'HEAD^{tree}').trim(), '-p', 'HEAD', '-m', message).trim();
@@ -664,7 +655,7 @@ describe('commit, di chi è davvero', () => {
     });
     const end = last(lines);
     expect(end).toMatchObject({ ok: false, code: 'stale' });
-    expect(end.message).toMatch(/altro commit/);
+    expect(end.message).toBe(STILL_STAGED);
     expect(repo.git('log', '-1', '--format=%s').trim()).toBe('altrui');
     expect(staged(repo)).toEqual(['a.txt']);
   });
@@ -874,6 +865,23 @@ describe('commit, esito dedotto da ciò che è rimasto in stage', () => {
     expect(end.message).not.toMatch(/nulla di ciò/);
   });
 
+  it.skipIf(IS_WINDOWS).each([
+    ['ciò che è in stage', 'echo rotto > .git/index', { ok: false, code: 'stale' }, /^Il branch è cambiato nel frattempo: controlla gli ultimi commit/],
+    ['il messaggio', 'git config log.date non-valida', { ok: true }, /non è stato possibile controllare il messaggio/],
+  ] as const)('se il controllo non riesce non si afferma nulla su %s', async (_what, body, outcome, text) => {
+    const repo = await fresh();
+    hook(repo, 'post-commit', `${body}; echo finale >&2; sleep 5`);
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    let job = '';
+    const end = last(await run(repo, { op: 'commit', message: 'nostro', amend: false }, (line) => {
+      if (line.type === 'start') job = line.job;
+      if (line.type === 'output' && line.text.includes('finale')) void client.post('/api/cancel', { job });
+    }));
+    expect(end).toMatchObject(outcome);
+    expect(end.message).toMatch(text);
+  });
+
   it.skipIf(IS_WINDOWS)('un messaggio con accenti e i18n.logOutputEncoding=ISO-8859-1 è riconosciuto come il nostro', async () => {
     const repo = await fresh();
     repo.git('config', 'i18n.logOutputEncoding', 'ISO-8859-1');
@@ -1055,8 +1063,8 @@ describe.skipIf(IS_WINDOWS)('hook, annullamento e coda', () => {
     const seen = new Set<string>();
     const listening = client.lines('/api/events', undefined, (line) => { if (line.type === 'changed') seen.add(line.repo); return [...wanted].every((id) => seen.has(id)); });
     await until(() => server.windows() >= 1);
-    // Un'operazione non disponibile non tocca il disco: l'osservatore non può essere la fonte dell'evento.
-    expect(last(await run(repo, { op: 'fetch' }))).toMatchObject({ ok: false, code: 'invalid' });
+    // Un fetch senza remoti non tocca il disco: l'osservatore non può essere la fonte dell'evento.
+    expect(last(await run(repo, { op: 'fetch' }))).toMatchObject({ ok: false, code: 'noRemote' });
     await listening;
     expect(seen).toEqual(wanted);
   });

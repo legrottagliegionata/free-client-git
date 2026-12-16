@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { ErrorCode, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
-import { readCommit, readDiff, readLog, readRefs, readStatus } from '../git/read';
+import { readCommit, readDiff, readLog, readRefs, readReplaced, readStatus } from '../git/read';
 import { enqueue } from '../git/queue';
 import { GitError } from '../git/run';
 import { execute, insideRepo, parseOperation } from '../git/write';
@@ -166,11 +166,13 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       try { key = (await repoPaths(repo.path)).commonDir; } catch {
         throw new GitError('failed', 'Il repository non è raggiungibile: controlla che la cartella esista ancora');
       }
-      const queued = enqueue(key, async () => {
+      const work = async () => {
         if (signal.aborted) throw interrupted(); // annullata in coda: non parte mai
         started = true;
         return execute({ repo, ws, signal, onOutput: (text) => out.write({ type: 'output', text } satisfies JobLine) }, operation);
-      });
+      };
+      // Lo strumento di merge resta aperto finché l'utente lo usa: in coda bloccherebbe tutto il resto.
+      const queued = operation.op === 'mergetool' ? work() : enqueue(key, work);
       settling.add(queued);
       void queued.then(() => {}, () => {}).then(() => settling.delete(queued));
       const cancelledInQueue = new Promise<never>((_, reject) => {
@@ -316,6 +318,16 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
         const staged = query.get('staged');
         if (staged !== 'true' && staged !== 'false') throw new HttpError(400, 'Indica sha oppure staged=true|false', 'invalid');
         return readDiff(repo.path, { staged: staged === 'true' }, file);
+      },
+    },
+    {
+      method: 'GET', path: '/api/replaced',
+      async handler({ query }) {
+        const { repo } = await context(query);
+        try { return await readReplaced(repo.path, required(query, 'ref')); } catch (error) {
+          if (error instanceof GitError && error.code === 'invalid') throw new HttpError(400, error.message, 'invalid');
+          throw error;
+        }
       },
     },
     {
