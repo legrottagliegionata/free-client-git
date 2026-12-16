@@ -179,7 +179,7 @@ describe('fetch', () => {
     const before = local();
     const lines = await run(repo, { op: 'fetch' });
     expect(last(lines)).toMatchObject({ ok: true });
-    expect(lines.map((l) => (l.type === 'output' ? l.text : '')).join('')).toMatch(/ignorat/);
+    expect(lines.map((l) => (l.type === 'output' ? l.text : '')).join('')).toContain('GitWorkspaces non applica queste regole di fetch di origin: +refs/heads/*:refs/heads/*\n');
     expect(local()).toBe(before);
     expect(sha(repo, 'main')).toBe(mine);
     const remotes = refsOf(repo.remote!);
@@ -198,7 +198,7 @@ describe('fetch', () => {
     expect(last(lines)).toMatchObject({ ok: true });
     const output = lines.map((l) => (l.type === 'output' ? l.text : '')).join('');
     expect(output).toContain('+refs/notes/*:refs/notes/*');
-    expect(output).not.toMatch(/branch locali/);
+    expect(output).not.toMatch(/branch locali|scriv/);
   });
 
   it('le destinazioni scritte in forma breve valgono come le intende git', async () => {
@@ -218,11 +218,62 @@ describe('fetch', () => {
     expect(sha(repo, 'refs/tags/solo-mio')).toBe(tip);
     expect(repo.git('for-each-ref', '--format=%(refname)', 'refs/heads').trim()).toBe('refs/heads/main');
     expect(output).not.toMatch(/\[deleted\]/);
-    const ignored = output.split('\n').find((l) => l.includes('ignorate'))!;
+    const ignored = output.split('\n').find((l) => l.includes('non applica'))!;
     expect(ignored).toContain(specs[2]);
     expect(ignored).toContain(specs[3]);
     expect(ignored).not.toContain('abbrev');
     expect(ignored).not.toContain('punta');
+  });
+
+  /** Un tag v1 diverso da quello del remoto, e sul remoto un tag nuovo che nessun branch raggiunge. */
+  function withTags(repo: TestRepo): { mine: string; theirs: string } {
+    const mine = sha(repo);
+    const theirs = repo.git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'loro').trim();
+    repo.git('push', '-q', 'origin', `${theirs}:refs/tags/v1`, `${theirs}:refs/tags/nuovo`, `${theirs}:refs/tags/notte`);
+    repo.git('tag', 'v1');
+    return { mine, theirs };
+  }
+  const output = (lines: JobLine[]) => lines.map((l) => (l.type === 'output' ? l.text : '')).join('');
+  const refNames = (repo: TestRepo, prefix: string) => repo.git('for-each-ref', '--format=%(refname)', prefix).split('\n').filter(Boolean);
+
+  it.each([
+    '+refs/tags/*:tags/*', 'refs/tags/*:tags/*', '+refs/heads/*:remotes/altro/*', '+refs/heads/*:heads/*', '+refs/heads/*:copie/*',
+  ])('la regola %s, che git non applica, non cambia nulla e non ferma il fetch', async (spec) => {
+    const repo = await fresh();
+    const { mine } = withTags(repo);
+    // Senza configurare il remoto "altro": il suo fetch rimetterebbe a posto ciò che quello di origin ha tolto.
+    for (const name of ['main', 'suo']) repo.git('update-ref', `refs/remotes/altro/${name}`, 'HEAD');
+    const arrived = colleague(repo, 'main');
+    repo.git('config', '--add', 'remote.origin.fetch', spec);
+    const lines = await run(repo, { op: 'fetch' });
+    expect(last(lines)).toMatchObject({ ok: true });
+    expect(output(lines)).toContain(`GitWorkspaces non applica queste regole di fetch di origin: ${spec}\n`);
+    expect(sha(repo, 'refs/tags/v1')).toBe(mine);
+    expect(refNames(repo, 'refs/heads')).toEqual(['refs/heads/main']);
+    expect(refNames(repo, 'refs/remotes/altro')).toEqual(['refs/remotes/altro/main', 'refs/remotes/altro/suo']);
+    expect(sha(repo, 'refs/remotes/altro/main')).toBe(mine);
+    expect(sha(repo, 'refs/remotes/origin/main')).toBe(arrived);
+  });
+
+  it.each([
+    ['+refs/tags/*:refs/tags/*', ['nuovo', 'v1']],
+    ['refs/tags/*:refs/tags/*', ['nuovo', 'v1']],
+    ['+refs/tags/v*:refs/tags/v*', ['v1']],
+    ['+refs/tags/v1:refs/tags/v1', ['v1']],
+    ['+refs/tags/v1:tags/v1', ['v1']],
+    ['+refs/heads/v*:refs/tags/v*', ['v1', 'v2']],
+  ])('con la regola %s nessun tag locale si sposta e il fetch riesce', async (spec, tags) => {
+    const repo = await fresh();
+    const { mine, theirs } = withTags(repo);
+    repo.git('push', '-q', 'origin', `${theirs}:refs/heads/v1`, `${theirs}:refs/heads/v2`);
+    const arrived = colleague(repo, 'main');
+    repo.git('config', '--add', 'remote.origin.fetch', spec);
+    repo.git('config', '--add', 'remote.origin.fetch', '^refs/tags/notte');
+    repo.git('config', 'remote.origin.tagOpt', '--no-tags'); // solo ciò che chiede la regola
+    expect(await result(repo, { op: 'fetch' })).toMatchObject({ ok: true });
+    expect(repo.git('tag').trim().split('\n')).toEqual(tags);
+    expect(sha(repo, 'refs/tags/v1')).toBe(mine);
+    expect(sha(repo, 'refs/remotes/origin/main')).toBe(arrived);
   });
 
   it('una regola di fetch per i tag non elimina quelli solo locali, ma i branch spariti si tolgono', async () => {
@@ -638,28 +689,165 @@ describe('push', () => {
   });
 
   describe('dopo un push non riuscito si dice solo ciò che il remoto conferma', () => {
-    it.skipIf(IS_WINDOWS)('se l\'hook pre-push invia per conto suo e poi fallisce, il remoto ha già il commit', async () => {
+    const X = 'origin/lavoro';
+    const CONFIRMED = `Git ha segnalato che ${X} ha ricevuto il commit, ma non è stato possibile confermarlo: fai fetch per controllare`;
+    const REFUSED = `Il push su ${X} è stato rifiutato: leggi l'output di git. `;
+    const HOOK = 'L\'hook pre-push ha fermato il push: leggi l\'output. ';
+    const DENIED = `Push su ${X} non riuscito: il remoto ha rifiutato l'accesso, controlla le credenziali o la chiave SSH. `;
+    const STOPPED = `Il push su ${X} si è interrotto: leggi l'output di git. `;
+    const HAS = `${X} ha già questo commit: fai fetch per aggiornare`;
+    const NOT = `${X} non è a questo commit`;
+    const UNREAD = `Non è stato possibile controllare ${X}`;
+    const IF = '. Se l\'invio era già iniziato, fai fetch per controllare';
+    const MISSING = `${X} contiene commit che qui mancano: fai fetch e integrali prima di riprovare`;
+    const MOVED = `${X} non è più al commit mostrato: fai fetch e ricontrolla prima di sostituirlo`;
+
+    /** Cosa risponde il remoto dopo il push. "fermo": com'era prima che git lo leggesse. */
+    type Tip = 'nostro' | 'altro' | 'assente' | 'illeggibile' | 'fermo';
+    interface World { repo: TestRepo; /** Comando che porta il remoto nello stato voluto. */ become: string; tip: Tip }
+    const afterReceive = ({ repo, become, tip }: World) => serverHook(repo, 'post-receive', `${tip === 'nostro' ? ':' : become}\nkill -9 $PPID`);
+    const collide = ({ repo, become }: World) => { colleague(repo, 'lavoro'); hook(repo, 'pre-push', become); };
+    /** Ciò che fa finire il push nella riga della tabella. */
+    const rows: Record<string, { force?: boolean; enter(world: World): void }> = {
+      'git lo dà per riuscito': { enter: afterReceive },
+      'git dà per riuscito quello forzato': { force: true, enter: afterReceive },
+      'git lo rifiuta': { enter: collide },
+      'git rifiuta quello forzato': { force: true, enter: collide },
+      'il remoto lo rifiuta': {
+        enter({ repo, become, tip }) {
+          hook(repo, 'pre-push', become); // se l'hook ha già inviato il commit, il remoto rifiuta da sé il valore di partenza superato
+          if (tip !== 'nostro') serverHook(repo, 'pre-receive', 'exit 1');
+        },
+      },
+      'un hook lo ferma': { enter: ({ repo, become }) => hook(repo, 'pre-push', `${become}\nexit 1`) },
+      'l\'accesso è rifiutato': {
+        enter({ repo, become }) {
+          const ssh = join(repo.path, '.git', 'sola-lettura');
+          script(ssh, `case "$2" in git-upload-pack*) eval "exec $2";; esac\n${become}\necho 'git@esempio: Permission denied (publickey).' >&2; exit 255`);
+          repo.git('config', 'core.sshCommand', ssh);
+          repo.git('config', 'ssh.variant', 'simple');
+          repo.git('remote', 'set-url', 'origin', `ssh://git@esempio.invalid${repo.remote}`);
+        },
+      },
+      'la connessione cade senza un esito': {
+        enter({ repo, become, tip }) {
+          if (tip === 'nostro') return serverHook(repo, 'reference-transaction', 'if [ "$1" = committed ]; then kill -9 $PPID; fi');
+          hook(repo, 'pre-push', become);
+          serverHook(repo, 'pre-receive', 'kill -9 $PPID');
+        },
+      },
+    };
+    const table: [row: string, tip: Tip, code: string | null, message: string][] = [
+      ['git lo dà per riuscito', 'nostro', null, ''],
+      ['git lo dà per riuscito', 'altro', 'failed', CONFIRMED],
+      ['git lo dà per riuscito', 'assente', 'failed', CONFIRMED],
+      ['git lo dà per riuscito', 'illeggibile', 'failed', CONFIRMED],
+      ['git dà per riuscito quello forzato', 'nostro', null, ''],
+      ['git dà per riuscito quello forzato', 'altro', 'failed', CONFIRMED],
+      ['git dà per riuscito quello forzato', 'assente', 'failed', CONFIRMED],
+      ['git dà per riuscito quello forzato', 'illeggibile', 'failed', CONFIRMED],
+      ['git lo rifiuta', 'nostro', 'failed', REFUSED + HAS],
+      ['git lo rifiuta', 'fermo', 'rejected', REFUSED + MISSING],
+      ['git lo rifiuta', 'altro', 'rejected', REFUSED + NOT], // nel frattempo è tornato a un commit che abbiamo
+      ['git lo rifiuta', 'assente', 'rejected', REFUSED + NOT],
+      ['git lo rifiuta', 'illeggibile', 'failed', REFUSED + UNREAD],
+      ['git rifiuta quello forzato', 'nostro', 'failed', REFUSED + HAS],
+      ['git rifiuta quello forzato', 'fermo', 'rejected', REFUSED + MOVED],
+      ['git rifiuta quello forzato', 'altro', 'rejected', REFUSED + NOT], // nel frattempo è tornato al commit mostrato
+      ['git rifiuta quello forzato', 'assente', 'rejected', REFUSED + MOVED],
+      ['git rifiuta quello forzato', 'illeggibile', 'failed', REFUSED + UNREAD],
+      ['il remoto lo rifiuta', 'nostro', 'failed', REFUSED + HAS],
+      ['il remoto lo rifiuta', 'altro', 'rejected', REFUSED + NOT],
+      ['il remoto lo rifiuta', 'assente', 'rejected', REFUSED + NOT],
+      ['il remoto lo rifiuta', 'illeggibile', 'failed', REFUSED + UNREAD],
+      ['un hook lo ferma', 'nostro', 'failed', HOOK + HAS],
+      ['un hook lo ferma', 'altro', 'failed', HOOK + NOT],
+      ['un hook lo ferma', 'assente', 'failed', HOOK + NOT],
+      ['un hook lo ferma', 'illeggibile', 'failed', HOOK + UNREAD],
+      ['l\'accesso è rifiutato', 'nostro', 'auth', DENIED + HAS],
+      ['l\'accesso è rifiutato', 'altro', 'auth', DENIED + NOT],
+      ['l\'accesso è rifiutato', 'assente', 'auth', DENIED + NOT],
+      ['l\'accesso è rifiutato', 'illeggibile', 'auth', DENIED + UNREAD],
+      ['la connessione cade senza un esito', 'nostro', 'failed', STOPPED + HAS],
+      ['la connessione cade senza un esito', 'altro', 'failed', STOPPED + NOT + IF],
+      ['la connessione cade senza un esito', 'assente', 'failed', STOPPED + NOT + IF],
+      ['la connessione cade senza un esito', 'illeggibile', 'failed', STOPPED + UNREAD + IF],
+    ];
+
+    it.skipIf(IS_WINDOWS).each(table)('%s, il remoto poi è: %s', async (row, tip, code, message) => {
       const repo = await fresh();
-      repo.git('switch', '-q', '-c', 'nuovo');
+      const start = sha(repo);
+      const { force = false, enter } = rows[row]!;
+      repo.git('switch', '-q', '-c', 'lavoro');
+      repo.git('push', '-q', ...(force ? ['-u'] : []), 'origin', 'lavoro');
       const mine = repo.commit('mio');
-      hook(repo, 'pre-push', `git push -q --no-verify origin ${mine}:refs/heads/nuovo\nexit 1`);
-      const end = await push(repo, 'nuovo');
-      expect(refsOf(repo.remote!)['refs/heads/nuovo']).toBe(mine);
-      expect(end).toMatchObject({ ok: false, code: 'failed' });
-      expect(end.message).toMatch(/hook/);
-      expect(end.message).toMatch(/ha già questo commit/);
-      expect(end.message).toMatch(/fetch/);
-      expect(upstreamOf(repo, 'nuovo')).toBe('');
+      const remote = `git --git-dir='${repo.remote}'`;
+      const become = {
+        nostro: `git push -q --force --no-verify '${repo.remote}' ${mine}:refs/heads/lavoro`,
+        altro: `${remote} update-ref refs/heads/lavoro ${start}`,
+        assente: `${remote} update-ref -d refs/heads/lavoro`,
+        illeggibile: ':',
+        fermo: ':',
+      }[tip];
+      enter({ repo, become, tip });
+      if (tip === 'illeggibile') {
+        const upload = join(repo.path, '.git', 'upload-rotto');
+        script(upload, 'exit 1');
+        repo.git('config', 'remote.origin.uploadpack', upload);
+      }
+      const end = force ? await forcePush(repo, 'lavoro', start) : await push(repo, 'lavoro');
+      const actual = refsOf(repo.remote!)['refs/heads/lavoro'];
+      if (tip === 'nostro') expect(actual).toBe(mine);
+      if (tip === 'altro') expect(actual).toBe(start);
+      if (tip === 'assente') expect(actual).toBeUndefined();
+      if (code === null) {
+        expect(end).toMatchObject({ ok: true });
+        expect(end.message).toMatch(/connessione/);
+      } else expect(end).toEqual({ type: 'end', ok: false, code, message });
+      if (!force) expect(upstreamOf(repo, 'lavoro')).toBe(code === null ? 'refs/remotes/origin/lavoro' : '');
     });
 
-    it.skipIf(IS_WINDOWS)('se il remoto accetta ma la sua risposta si perde, il remoto ha già il commit', async () => {
+    it('se non è partito nulla non dice che l\'invio può ancora completarsi', async () => {
       const repo = await fresh();
-      serverHook(repo, 'reference-transaction', 'if [ "$1" = committed ]; then kill -9 $PPID; fi');
-      const mine = repo.commit('mio');
-      const end = await push(repo, 'main');
-      expect(refsOf(repo.remote!)['refs/heads/main']).toBe(mine);
-      expect(end).toMatchObject({ ok: false, code: 'failed' });
-      expect(end.message).toMatch(/ha già questo commit/);
+      const lib = await makeRepo({ remote: true });
+      repo.git('-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', lib.remote!, 'lib');
+      repo.git('-C', 'lib', '-c', 'user.name=Prova', '-c', 'user.email=p@example.com', 'commit', '-q', '--allow-empty', '-m', 'solo qui');
+      repo.git('switch', '-q', '-c', 'lavoro');
+      repo.commit('con submodule');
+      repo.git('config', 'push.recurseSubmodules', 'check');
+      expect(await push(repo, 'lavoro')).toMatchObject({ ok: false, code: 'failed', message: STOPPED + NOT + IF });
+      repo.git('config', '--unset', 'push.recurseSubmodules');
+      repo.git('remote', 'set-url', 'origin', join(base, 'non-esiste.git'));
+      expect(await push(repo, 'lavoro')).toMatchObject({ ok: false, code: 'failed', message: STOPPED + UNREAD + IF });
+    });
+
+    const COUNTS = 'origin ha più indirizzi: lavoro è a questo commit su ';
+    const PARTIAL = `Il push su ${X} non risulta confermato da tutti gli indirizzi: leggi l'output di git. `;
+    const dropAfter = (dir: string) => script(join(dir, 'hooks', 'post-receive'), 'kill -9 $PPID');
+    const unreadable = (repo: TestRepo) => {
+      const upload = join(repo.path, '.git', 'upload-rotto');
+      script(upload, 'exit 1');
+      repo.git('config', 'remote.origin.uploadpack', upload); // vale solo per il primo indirizzo, che è anche quello di fetch
+    };
+    const refuse = (dir: string) => script(join(dir, 'hooks', 'pre-receive'), 'exit 1');
+    it.skipIf(IS_WINDOWS).each<[string, (repo: TestRepo, second: string) => void, string | null]>([
+      ['entrambi confermati, poi la connessione cade', (r) => dropAfter(r.remote!), null],
+      ['entrambi confermati, poi uno non si può leggere', (r) => { dropAfter(r.remote!); unreadable(r); }, `${CONFIRMED}. ${COUNTS}1 di 2, 1 non controllabile`],
+      ['uno confermato che non si può leggere, l\'altro rifiuta', (r, second) => { refuse(second); unreadable(r); }, `${CONFIRMED}. ${COUNTS}0 di 2, 1 non controllabile`],
+      ['uno riceve, l\'altro rifiuta', (_r, second) => refuse(second), `${PARTIAL}${COUNTS}1 di 2${IF}`],
+      ['uno riceve, per l\'altro un hook ferma il push', (r, second) => hook(r, 'pre-push', `[ "$2" != '${second}' ]`), `${HOOK}${COUNTS}1 di 2`],
+      ['uno riceve, con l\'altro cade la connessione', (_r, second) => script(join(second, 'hooks', 'pre-receive'), 'kill -9 $PPID'), `${PARTIAL}${COUNTS}1 di 2${IF}`],
+    ])('più indirizzi: %s', async (_what, setup, message) => {
+      const repo = await fresh();
+      const second = addRemote(repo, 'secondo');
+      for (const url of [repo.remote!, second]) repo.git('remote', 'set-url', '--add', '--push', 'origin', url);
+      repo.git('switch', '-q', '-c', 'lavoro');
+      repo.commit('mio');
+      setup(repo, second);
+      const end = await push(repo, 'lavoro');
+      if (message === null) expect(end).toMatchObject({ ok: true });
+      else expect(end).toEqual({ type: 'end', ok: false, code: 'failed', message });
+      expect(upstreamOf(repo, 'lavoro')).toBe(message === null ? 'refs/remotes/origin/lavoro' : '');
     });
 
     /** Un clone superficiale: segue solo main, quindi per gli altri branch non c'è alcun riferimento remoto locale. */
@@ -681,10 +869,8 @@ describe('push', () => {
 
     const commit = (repo: TestRepo) => { repo.git('commit', '-q', '--allow-empty', '-m', 'mio'); return repo; };
     const NOT_THERE = /origin\/\S+ non è a questo commit/;
-    const PENDING = /potrebbe ancora completarsi: fai fetch per controllare/;
-    interface Case { what: string; code?: string; setup(repo: TestRepo): TestRepo | Promise<TestRepo>; says: RegExp[]; pending?: boolean }
+    interface Case { what: string; setup(repo: TestRepo): TestRepo | Promise<TestRepo>; says: RegExp[] }
     const cases: Case[] = [
-      { what: 'un hook ferma il push', setup: (r) => { hook(r, 'pre-push', 'exit 1'); return commit(r); }, says: [/hook/, NOT_THERE] },
       { what: 'un hook ferma il push dopo che un collega ha inviato', setup: (r) => { colleague(r, 'main'); hook(r, 'pre-push', 'exit 1'); return commit(r); }, says: [/hook/, NOT_THERE] },
       {
         what: 'un hook ferma il secondo push da un clone superficiale',
@@ -713,22 +899,14 @@ describe('push', () => {
         setup(r) { const fork = forked(r); hook(r, 'pre-push', `git push -q --no-verify '${fork}' HEAD:refs/heads/main\nexit 1`); return commit(r); },
         says: [/hook/, /origin\/main ha già questo commit/, /fetch/],
       },
-      { what: 'il branch non esiste ancora sul remoto', setup: (r) => { r.git('switch', '-q', '-c', 'nuovo'); hook(r, 'pre-push', 'exit 1'); return commit(r); }, says: [/origin\/nuovo non è a questo commit/] },
-      { what: 'il remoto muore prima di accettare', setup: (r) => { serverHook(r, 'pre-receive', 'kill -9 $PPID'); return commit(r); }, says: [NOT_THERE], pending: true },
-      { what: 'il remoto rifiuta', code: 'rejected', setup: (r) => { serverHook(r, 'pre-receive', 'exit 1'); return commit(r); }, says: [/rifiutato/, NOT_THERE] },
-      {
-        what: 'il remoto non si può più leggere',
-        setup(r) { hook(r, 'pre-push', `mv '${r.remote}' '${r.remote}.via'\nexit 1`); return commit(r); },
-        says: [/hook/, /[Nn]on è stato possibile controllare origin\/main/],
-      },
     ];
 
-    it.skipIf(IS_WINDOWS).each(cases)('$what', async ({ code = 'failed', setup, says, pending = false }) => {
+    it.skipIf(IS_WINDOWS).each(cases)('$what', async ({ setup, says }) => {
       const repo = await setup(await fresh());
       const end = await push(repo, current(repo).replace('refs/heads/', ''));
-      expect(end).toMatchObject({ ok: false, code });
+      expect(end).toMatchObject({ ok: false, code: 'failed' });
       for (const text of says) expect(end.message).toMatch(text);
-      if (pending) expect(end.message).toMatch(PENDING); else expect(end.message).not.toMatch(/potrebbe/);
+      expect(end.message).not.toMatch(/potrebbe/);
       expect(end.message).not.toMatch(/nulla è stato inviato|è cambiato|invariato/i);
     });
 
@@ -1078,6 +1256,42 @@ describe('creare e cambiare branch', () => {
       expect(end.message).not.toMatch(/creato/);
       expect(snapshot(repo)).toEqual(before);
     }
+  });
+
+  it('un nome con una cartella che differisce solo per le maiuscole da quella di un branch esistente dà "invalid"', async () => {
+    const repo = await fresh();
+    repo.git('branch', 'feature/Uno');
+    repo.git('branch', 'gruppo/sotto/due');
+    repo.git('update-ref', 'refs/remotes/origin/FEATURE/tre', 'HEAD');
+    const before = snapshot(repo);
+    for (const [op, existing] of [
+      [{ op: 'createBranch', name: 'FEATURE/dos', from: 'refs/heads/main' }, 'feature/Uno'],
+      [{ op: 'switch', ref: 'refs/remotes/origin/FEATURE/tre' }, 'feature/Uno'],
+      [{ op: 'createBranch', name: 'gruppo/Sotto/altro/x', from: 'refs/heads/main' }, 'gruppo/sotto/due'],
+      [{ op: 'createBranch', name: 'Main/x', from: 'refs/heads/main' }, 'main'],
+      [{ op: 'createBranch', name: 'Gruppo', from: 'refs/heads/main' }, 'gruppo/sotto/due'],
+    ] as const) {
+      const end = await result(repo, op);
+      expect(end, JSON.stringify(op)).toMatchObject({ ok: false, code: 'invalid' });
+      expect(end.message).toContain(`"${existing}"`);
+      expect(snapshot(repo)).toEqual(before);
+    }
+    // Le maiuscole contano solo dove la cartella è la stessa.
+    for (const name of ['feature/UNO-bis', 'gruppo/Feature', 'gruppo/sotto/Due-2']) {
+      expect(await result(repo, { op: 'createBranch', name, from: 'refs/heads/main' }), name).toMatchObject({ ok: true });
+      expect(await push(repo, name), name).toMatchObject({ ok: true });
+    }
+  });
+
+  it.skipIf(IS_WINDOWS)('non dice che il branch corrente non è cambiato se HEAD si è spostato', async () => {
+    const repo = await fresh();
+    repo.git('branch', 'altrove');
+    hook(repo, 'post-checkout', 'git symbolic-ref HEAD refs/heads/altrove; exit 1');
+    const end = await result(repo, { op: 'createBranch', name: 'nuovo', from: 'refs/heads/main' });
+    expect(current(repo)).toBe('refs/heads/altrove');
+    expect(end).toMatchObject({ ok: false, code: 'failed' });
+    expect(end.message).not.toMatch(/non è cambiato/);
+    expect(end.message).toMatch(/"nuovo" è stato creato/);
   });
 
   it.skipIf(IS_WINDOWS)('non dice di aver creato un branch che non c\'è', async () => {

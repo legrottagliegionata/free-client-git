@@ -36,15 +36,20 @@ async function treeState(path: string): Promise<string | null> {
   try { return await git(path, ['status', '--porcelain=v2', '--branch', '--untracked-files=all', '-z']); } catch { return null; }
 }
 
-const PARTIAL = 'Il branch corrente non è cambiato, ma alcuni file potrebbero essere già stati aggiornati: controlla le modifiche';
+/** Commit e branch di HEAD, dalle intestazioni di treeState. */
+const headIn = (state: string) => state.split('\0').filter((l) => /^# branch\.(?:oid|head) /.test(l)).join('\0');
 
 /** Perché git non ha spostato HEAD. Il testo di git vale come spiegazione solo se nulla è cambiato: più avanti possono scrivere anche gli hook. */
-async function moveFailure(error: GitError, unchanged: boolean): Promise<GitError> {
+async function moveFailure(error: GitError, before: string | null, after: string | null, created: boolean): Promise<GitError> {
   const { stderr } = error;
-  if (error.code === 'cancelled') return new GitError('cancelled', unchanged ? 'Operazione annullata: nulla è cambiato' : `Operazione annullata. ${PARTIAL}`, stderr);
+  const unchanged = !created && before !== null && before === after;
+  const partial = before !== null && after !== null && headIn(before) === headIn(after)
+    ? 'Il branch corrente non è cambiato, ma alcuni file potrebbero essere già stati aggiornati: controlla le modifiche'
+    : 'Il branch corrente e alcuni file potrebbero essere cambiati: controlla lo stato del repository';
+  if (error.code === 'cancelled') return new GitError('cancelled', unchanged ? 'Operazione annullata: nulla è cambiato' : `Operazione annullata. ${partial}`, stderr);
   const locked = await lockFailure(stderr);
-  if (locked) return unchanged ? locked : new GitError('locked', `Un altro processo git sta usando il repository. ${PARTIAL}`, stderr);
-  if (!unchanged) return new GitError('failed', `L'operazione non è riuscita: leggi l'output di git. ${PARTIAL}`, stderr);
+  if (locked) return unchanged ? locked : new GitError('locked', `Un altro processo git sta usando il repository. ${partial}`, stderr);
+  if (!unchanged) return new GitError('failed', `L'operazione non è riuscita: leggi l'output di git. ${partial}`, stderr);
   // "error: …:" seguito da un file per riga, rientrato con un tab.
   const files = [...stderr.matchAll(/^error: .*:\n((?:\t.*\n)+)/gm)].flatMap((m) => lines(m[1]!).map((l) => l.slice(1)));
   if (files.length) {
@@ -76,20 +81,32 @@ export async function moveHead(ctx: Context, move: Move): Promise<string> {
   const created = move.creates !== undefined && (await readRefs(path)).some((r) => r.ref === `${HEADS}${move.creates}`);
   if (await move.arrived() && (created || move.creates === undefined)) return failure ? ' (un hook finale è stato interrotto o è fallito: controlla l\'output)' : '';
   if (!failure) throw new GitError('failed', 'Git non ha segnalato errori ma il branch non è quello atteso: controlla lo stato del repository');
-  const reason = await moveFailure(failure, !created && before !== null && before === await treeState(path));
+  const reason = await moveFailure(failure, before, await treeState(path), created);
   if (created) reason.message += `. Il branch "${move.creates}" è stato creato`;
   throw reason;
 }
 
-/** Un nome accettato da git e libero: "x" e "x/y" non possono esistere insieme, e "X" e "x" non convivono su ogni disco. */
+/**
+ * Due branch che non possono convivere: "x" e "x/y" mai, e nomi o cartelle uguali a parte le maiuscole non su ogni disco
+ * (git sposterebbe HEAD su un branch che poi elenca con le maiuscole dell'altro).
+ */
+function clash(a: string, b: string): boolean {
+  const [x, y] = [a.split('/'), b.split('/')];
+  for (let i = 0; i < x.length && i < y.length; i++) {
+    if (x[i] !== y[i]) return x[i]!.toLowerCase() === y[i]!.toLowerCase();
+  }
+  return true;
+}
+
+/** Un nome accettato da git e che può convivere con i branch locali. */
 async function requireFreeName(path: string, name: string, refs: RefRow[]): Promise<void> {
   if (name.startsWith('-') || name === 'HEAD') invalid('Il nome del branch non è valido');
   // Con il riferimento intero git non espande espressioni come @{-1}.
   try { await git(path, ['check-ref-format', `${HEADS}${name}`]); } catch { invalid('Il nome del branch non è valido'); }
-  const ref = `${HEADS}${name}`;
-  const same = (r: RefRow) => r.ref.toLowerCase() === ref.toLowerCase();
-  const taken = refs.find((r) => same(r) || r.ref.startsWith(`${ref}/`) || (r.ref.startsWith(HEADS) && ref.startsWith(`${r.ref}/`)));
-  if (taken) invalid(same(taken) ? `Esiste già un branch "${shortName(taken.ref)}"` : `Il nome è incompatibile con il branch "${shortName(taken.ref)}"`);
+  const taken = refs.filter((r) => r.ref.startsWith(HEADS)).map((r) => shortName(r.ref)).find((local) => clash(local, name));
+  if (taken === undefined) return;
+  if (taken.toLowerCase() === name.toLowerCase()) invalid(`Esiste già un branch "${taken}"`);
+  invalid(`Il nome è incompatibile con il branch "${taken}": le cartelle in comune devono avere le stesse maiuscole, e un branch non può essere anche una cartella`);
 }
 
 /**
