@@ -232,7 +232,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `un ticket con soli branch done ha closed: true e sta in fondo`
   - `un'espressione non valida dà errore "invalid" e non blocca gli altri workspace`
   - `la seconda chiamata a dati invariati non esegue git cherry`
-- [ ] **Step 3:** FAIL. **Step 4:** implementare. `missing` da `git cherry`, eseguito solo se `rev-list --count` è maggiore di zero. Cache in `configDir()/missing.json` con chiave `hashIntegrazione:hashBranch`, al massimo 5.000 voci, eliminando le meno recenti. `hint`: primo commit di integrazione che contiene il nome del branch, altrimenti il primo con lo stesso oggetto dell'ultimo commit mancante. **Step 5:** PASS.
+- [ ] **Step 3:** FAIL. **Step 4:** implementare. `missing` da `git cherry`, eseguito solo se `rev-list --count` è maggiore di zero. Cache in `configDir()/missing.json` con chiave `hashIntegrazione:hashBranch`, al massimo 5.000 voci, eliminando le meno recenti. `hint`: primo commit di integrazione che contiene il nome del branch, altrimenti il primo con lo stesso titolo (`%s`) dell'ultimo commit mancante. **Step 5:** PASS.
 - [ ] **Step 6:** `git commit -m "feat: stato dei branch e vista per ticket"`
 
 ### Task 5: Server HTTP e protezione
@@ -381,7 +381,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `etichette degli stati`: nuovo, mai inviato, divergente ↑N ↓M, ↑N da inviare, ↓N da ricevere, concluso, da controllare, inviato
   - `da un ticket si aprono tutti i suoi repository in tab; le azioni valgono per il ticket o per un solo gruppo`
   - `un branch indietro mostra "2 dietro" quando late è 2`
-  - `un ticket remoteOnly è segnato "solo sul remoto"`
+  - `un branch remoteOnly è segnato "solo sul remoto"; se in un ticket sono più di 3 stanno chiusi in una riga "altri 29 branch solo sul remoto"`
   - `i ticket chiusi sono compressi in fondo`
   - `"Segna concluso" compare solo su "da controllare"`
   - `il dialogo parte dalle righe selezionate dal server e conferma solo quelle`
