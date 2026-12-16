@@ -255,7 +255,7 @@ describe('protezione', () => {
   });
 
   it('le richieste di scrittura non ancora previste non esistono', async () => {
-    expect((await client.post('/api/group/run', {})).status).toBe(404);
+    expect((await client.post('/api/group/rebase', {})).status).toBe(404);
     expect((await client.post('/api/ping', {})).status).toBe(405);
   });
 });

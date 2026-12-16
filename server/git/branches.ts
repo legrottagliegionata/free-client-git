@@ -244,6 +244,8 @@ export interface RepoScan {
   branches: BranchInfo[];
   /** Ref della copia locale del branch di integrazione, se esiste. */
   counterpart: string | null;
+  /** I riferimenti da cui sono ricavati i branch. */
+  refs: RefRow[];
   /** Branch presenti solo sul remoto il cui nome soddisfa il filtro. */
   remoteOnly(accept: (name: string) => boolean): Promise<BranchInfo[]>;
 }
@@ -326,7 +328,7 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache)
     }));
   }
 
-  return { integration, branches, counterpart, remoteOnly };
+  return { integration, branches, counterpart, refs, remoteOnly };
 }
 
 export async function readBranches(path: string, ws: Workspace): Promise<BranchInfo[]> {

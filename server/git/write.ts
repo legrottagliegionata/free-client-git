@@ -9,6 +9,8 @@ export interface Context {
   ws: Workspace;
   signal: AbortSignal;
   onOutput(text: string): void;
+  /** Nessuno ha chiesto l'operazione: git non deve aprire richieste di credenziali. */
+  unattended?: boolean;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);

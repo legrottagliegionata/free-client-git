@@ -1,15 +1,17 @@
 import { readFile, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { ErrorCode, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
+import type { ErrorCode, GroupLine, GroupTarget, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
 import { readCommit, readDiff, readLog, readRefs, readReplaced, readStatus } from '../git/read';
-import { enqueue } from '../git/queue';
+import { parallel, perform, type Outcome } from '../git/queue';
 import { GitError } from '../git/run';
-import { execute, insideRepo, parseOperation } from '../git/write';
+import { insideRepo, parseOperation, type Context } from '../git/write';
 import { watchRepos } from '../watch';
+import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../workspace/autofetch';
 import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
-import { discover, propose, repoPaths } from '../workspace/discover';
+import { discover, propose } from '../workspace/discover';
+import { parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
 import { buildTickets } from '../workspace/tickets';
 import type { Auth } from './auth';
 
@@ -67,13 +69,6 @@ function emptyStatus(id: RepoId, error: string): RepoStatus {
     id, error, head: null, branch: null, upstream: null, ahead: 0, behind: 0, otherAhead: 0, files: [], stash: 0,
     pending: null, lastFetch: null, hasRemote: false, integration: null,
   };
-}
-
-async function parallel<T>(items: T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
-  const queue = [...items];
-  await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, async () => {
-    for (let item = queue.shift(); item !== undefined; item = queue.shift()) await work(item);
-  }));
 }
 
 export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; close(): Promise<void> } {
@@ -151,48 +146,57 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     for (const id of new Set([repo.id, ...affected])) deps.emit({ type: 'changed', repo: id });
   }
 
-  interface Job { controller: AbortController }
-  const jobs = new Map<string, Job>();
+  const jobs = new Map<string, AbortController>();
   const settling = new Set<Promise<unknown>>();
   let closing = false;
-  const interrupted = () => new GitError('cancelled', 'Operazione annullata');
 
-  async function runJob(id: string, ws: Workspace, repo: RepoInfo, operation: Operation, job: Job, out: Stream): Promise<void> {
-    const { signal } = job.controller;
-    let started = false;
-    let line: JobLine;
-    try {
-      let key: string;
-      try { key = (await repoPaths(repo.path)).commonDir; } catch {
-        throw new GitError('failed', 'Il repository non è raggiungibile: controlla che la cartella esista ancora');
-      }
-      const work = async () => {
-        if (signal.aborted) throw interrupted(); // annullata in coda: non parte mai
-        started = true;
-        return execute({ repo, ws, signal, onOutput: (text) => out.write({ type: 'output', text } satisfies JobLine) }, operation);
-      };
-      // Lo strumento di merge resta aperto finché l'utente lo usa: in coda bloccherebbe tutto il resto.
-      const queued = operation.op === 'mergetool' ? work() : enqueue(key, work);
-      settling.add(queued);
-      void queued.then(() => {}, () => {}).then(() => settling.delete(queued));
-      const cancelledInQueue = new Promise<never>((_, reject) => {
-        const give = () => { if (!started) reject(interrupted()); };
-        if (signal.aborted) give(); else signal.addEventListener('abort', give, { once: true });
-      });
-      line = { type: 'end', ok: true, message: await Promise.race([queued, cancelledInQueue]) };
-    } catch (error) {
-      if (error instanceof GitError) line = { type: 'end', ok: false, code: error.code, message: error.message };
-      else {
-        process.stderr.write(`Errore di un'operazione: ${error instanceof Error ? error.message : String(error)}\n`);
-        line = { type: 'end', ok: false, code: 'failed', message: 'Operazione non riuscita per un errore interno' };
-      }
-    }
+  async function runOperation(ctx: Context, operation: Operation, check?: () => Promise<void>): Promise<Outcome> {
+    const { started, ...outcome } = await perform(ctx, operation, check);
     // Subito, senza aspettare l'osservatore: chi ascolta rilegge lo stato.
-    if (started) await announce(ws, repo).catch(() => {});
-    jobs.delete(id);
-    out.write(line);
-    out.end();
+    if (started) await announce(ctx.ws, ctx.repo).catch(() => {});
+    return outcome;
   }
+
+  /** Avvia un lavoro che continua anche se il browser se ne va: la prima riga porta l'id con cui annullarlo. */
+  async function startJob(stream: () => Stream, work: (out: Stream, signal: AbortSignal) => Promise<JobLine | void>): Promise<void> {
+    // Nessun await tra questo controllo e la registrazione: una richiesta in volo durante close() non deve partire.
+    if (closing) throw new HttpError(503, 'Il server si sta chiudendo');
+    const id = randomUUID();
+    const controller = new AbortController();
+    jobs.set(id, controller);
+    const out = stream();
+    out.write({ type: 'start', job: id } satisfies JobLine);
+    const finished = (async () => {
+      let last: JobLine | void = undefined;
+      try { last = await work(out, controller.signal); } finally {
+        jobs.delete(id);
+        if (last) out.write(last);
+        out.end();
+      }
+    })();
+    settling.add(finished);
+    try { await finished; } finally { settling.delete(finished); }
+  }
+
+  /** Come repoOf, ma per un elenco: un solo repository sconosciuto rifiuta tutta la richiesta. */
+  async function groupRepos(ws: Workspace, targets: GroupTarget[]): Promise<RepoInfo[]> {
+    const covers = (list: RepoInfo[]) => targets.every((t) => list.some((r) => r.id === t.repo));
+    const known = await reposOf(ws);
+    if (covers(known)) return known;
+    const fresh = await rediscover(ws);
+    if (!covers(fresh)) throw new HttpError(400, 'Un repository indicato non fa parte del workspace', 'invalid');
+    return fresh;
+  }
+
+  async function groupRequest(body: unknown, running: boolean) {
+    if (!isRecord(body) || typeof body.ws !== 'string') throw new HttpError(400, 'Indica workspace, azione e repository', 'invalid');
+    const { action, targets } = parseGroup(body, running);
+    const ws = await workspaceOf(body.ws);
+    return { ws, action, targets, repos: await groupRepos(ws, targets) };
+  }
+
+  const autoFetch = createAutoFetch({ repos: reposOf, fetched: (ws, repo) => announce(ws, repo).catch(() => {}) });
+  void autoFetch.refresh();
 
   const uiFile = () => join(configDir(), 'ui.json');
 
@@ -219,6 +223,9 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
           try { new RegExp(ws.ticketPattern); } catch {
             throw new HttpError(400, `L'espressione dei ticket di "${ws.name}" non è valida`, 'invalid');
           }
+          if (ws.autoFetchMinutes !== null && !validInterval(ws.autoFetchMinutes)) {
+            throw new HttpError(400, `L'intervallo del fetch automatico di "${ws.name}" deve essere tra ${MIN_MINUTES} e ${MAX_MINUTES} minuti`, 'invalid');
+          }
         }
         try { await saveWorkspaces(valid); } catch (error) {
           if (error instanceof ConfigError) throw error;
@@ -227,6 +234,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
         generation++;
         discovered.clear();
         void refreshWatch();
+        await autoFetch.refresh();
         deps.emit({ type: 'workspaces' });
         return valid;
       },
@@ -338,17 +346,10 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
         const operation = parseOperation(body.operation);
         const ws = await workspaceOf(body.ws);
         const repo = await repoOf(ws, body.repo);
-        // Nessun await tra questo controllo e la registrazione: una richiesta in volo durante close() non deve partire.
-        if (closing) throw new HttpError(503, 'Il server si sta chiudendo');
-        const id = randomUUID();
-        const job: Job = { controller: new AbortController() };
-        jobs.set(id, job);
-        const out = stream();
-        out.write({ type: 'start', job: id } satisfies JobLine);
-        const finished = runJob(id, ws, repo, operation, job, out);
-        settling.add(finished);
-        void finished.then(() => settling.delete(finished));
-        await finished;
+        await startJob(stream, async (out, signal) => {
+          const ctx: Context = { repo, ws, signal, onOutput: (text) => out.write({ type: 'output', text } satisfies JobLine) };
+          return { type: 'end', ...await runOperation(ctx, operation) };
+        });
         return undefined;
       },
     },
@@ -356,8 +357,26 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       method: 'POST', path: '/api/cancel',
       async handler({ body }) {
         const job = isRecord(body) && typeof body.job === 'string' ? jobs.get(body.job) : undefined;
-        job?.controller.abort();
+        job?.abort();
         return { cancelled: job !== undefined };
+      },
+    },
+    {
+      method: 'POST', path: '/api/group/preview',
+      async handler({ body }) {
+        const { ws, action, targets, repos } = await groupRequest(body, false);
+        return preview(ws, action, targets, repos);
+      },
+    },
+    {
+      method: 'POST', path: '/api/group/run',
+      async handler({ body, stream }) {
+        const { ws, action, targets, repos } = await groupRequest(body, true);
+        await startJob(stream, async (out, signal) => {
+          const run: RunOperation = (repo, operation, check) => runOperation({ repo, ws, signal, onOutput: () => {} }, operation, check);
+          await runGroup(ws, action, targets, (result) => out.write(result satisfies GroupLine), { repos, run });
+        });
+        return undefined;
       },
     },
     {
@@ -391,7 +410,8 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     jobs: () => jobs.size,
     async close() {
       closing = true;
-      for (const job of jobs.values()) job.controller.abort();
+      for (const job of jobs.values()) job.abort();
+      await autoFetch.close();
       await Promise.allSettled([...settling]);
       watcher?.close();
       watcher = null;

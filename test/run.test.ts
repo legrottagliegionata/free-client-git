@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { git, GitError } from '../server/git/run';
 import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
 
-const touched = ['GIT_DIR', 'GIT_SSH_COMMAND', 'GIT_TRACE2_REDACT'];
+const touched = ['GIT_DIR', 'GIT_SSH_COMMAND', 'GIT_TRACE2_REDACT', 'SSH_AUTH_SOCK'];
 const before: Record<string, string | undefined> = {};
 let repo: TestRepo;
 
@@ -190,6 +190,34 @@ describe('esecutore git', () => {
     const text = readFileSync(trace, 'utf8');
     expect(text).toContain('127.0.0.1:1/x.git');
     expect(text).not.toContain('SEGRETO');
+  });
+
+  it.skipIf(process.platform === 'win32')('senza nessuno davanti non chiede credenziali, e lo dice anche agli strumenti dell\'utente', async () => {
+    const script = (name: string, body: string) => {
+      const path = join(repo.path, name);
+      writeFileSync(path, `#!/bin/sh\n${body}\n`);
+      chmodSync(path, 0o755);
+      return path;
+    };
+    const asked = join(repo.path, 'chiesto');
+    const seen = join(repo.path, 'interattivo');
+    repo.git('config', 'core.askPass', script('chiedi', `echo x >> '${asked}'; echo x`));
+    repo.git('config', 'credential.helper', script('deposito', `git config credential.interactive > '${seen}'`));
+    const fill = (unattended: boolean) => git(repo.path, ['credential', 'fill'], { unattended, input: 'protocol=https\nhost=esempio.invalid\n\n' });
+    await expect(fill(true)).rejects.toBeInstanceOf(GitError);
+    expect(existsSync(asked)).toBe(false);
+    expect(readFileSync(seen, 'utf8').trim()).toBe('false');
+    expect(await fill(false)).toContain('password=x');
+    expect(existsSync(asked)).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('senza nessuno davanti non usa gpg-agent come agente SSH, che chiederebbe la passphrase', async () => {
+    const socket = (unattended: boolean) => git(repo.path, ['-c', 'alias.e=!echo "$SSH_AUTH_SOCK"', 'e'], { unattended });
+    for (const [value, kept] of [['/x/S.gpg-agent.ssh', ''], ['/x/agent.1', '/x/agent.1']] as const) {
+      process.env.SSH_AUTH_SOCK = value;
+      expect(await socket(true)).toBe(`${kept}\n`);
+      expect(await socket(false)).toBe(`${value}\n`);
+    }
   });
 
   it('passa input allo standard input', async () => {

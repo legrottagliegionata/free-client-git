@@ -2,10 +2,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ErrorCode, Operation } from '../../shared/api';
+import { repoPaths } from '../workspace/discover';
 import { configValues, currentRef, moveHead, remoteNames, requireIdle, SHA, shaOf } from './branch-ops';
 import { HEADS, integrationRef, isProtected, REMOTES, sentUpstream, shortName, type RefRow } from './branches';
 import { headOf, invalid, lines, lockFailure, shortHash, words } from './commit';
-import { readRefs, wasTipOf } from './read';
+import { lastFetch, noteFetch, readRefs, wasTipOf } from './read';
 import { git, GitError } from './run';
 import type { Context } from './write';
 
@@ -50,6 +51,8 @@ function onlyNewTags(spec: string, local: string[]): string[] | null {
 
 async function fetchRemote(ctx: Context, remote: string): Promise<void> {
   const { path } = ctx.repo;
+  const paths = await repoPaths(path);
+  await lastFetch(paths); // da ricordare adesso: se questo fetch non riesce, git svuota il file con la data
   const configured = await configValues(path, `remote.${remote}.fetch`);
   const specs = configured.map(expandTarget);
   const target = (spec: string) => (spec.includes(':') ? spec.slice(spec.indexOf(':') + 1) : '');
@@ -57,27 +60,29 @@ async function fetchRemote(ctx: Context, remote: string): Promise<void> {
   const ignored = specs.filter((s) => target(s) !== '' && !target(s).startsWith(REMOTES) && !target(s).startsWith(TAGS));
   const excluded = specs.filter((s) => s.startsWith('^'));
   // Le regole passano dall'input: i tag da escludere possono essere migliaia.
-  const runs: { prune: string; rules?: string[] }[] = [];
-  if (tags.length === 0 && ignored.length === 0 && specs.every((s, i) => s === configured[i])) runs.push({ prune: '--prune' });
+  const runs: { flags: string[]; rules?: string[] }[] = [];
+  if (tags.length === 0 && ignored.length === 0 && specs.every((s, i) => s === configured[i])) runs.push({ flags: ['--prune'] });
   else {
     const branches = specs.filter((s) => !tags.includes(s) && !ignored.includes(s) && !excluded.includes(s));
     const all = `+${HEADS}*:${REMOTES}${remote}/*`;
     if (ignored.length && !branches.includes(all)) branches.push(all);
-    if (branches.length) runs.push({ prune: '--prune', rules: [...branches, ...excluded] });
+    if (branches.length) runs.push({ flags: ['--prune'], rules: [...branches, ...excluded] });
     // I tag a parte: --prune eliminerebbe quelli che esistono solo qui, e una regola con "+" sposterebbe quelli diversi.
     const local = tags.length ? lines(await git(path, ['for-each-ref', '--format=%(refname)', TAGS])) : [];
     for (const spec of tags) {
       const rules = onlyNewTags(spec, local);
-      if (rules) runs.push({ prune: '--no-prune', rules: [...rules, ...excluded] });
+      // FETCH_HEAD resta quello dei branch: senza tag nuovi qui risulterebbe vuoto, come dopo un errore.
+      if (rules) runs.push({ flags: ['--no-prune', '--no-write-fetch-head'], rules: [...rules, ...excluded] });
     }
   }
   if (ignored.length) ctx.onOutput(`GitWorkspaces non applica queste regole di fetch di ${remote}: ${configured.filter((_, i) => ignored.includes(specs[i]!)).join(', ')}\n`);
   try {
-    for (const { prune, rules } of runs) {
+    for (const { flags, rules } of runs) {
       // --refmap vuoto: altrimenti git applica comunque le regole configurate, oltre a quelle indicate qui.
-      const args = ['fetch', '--no-prune-tags', prune, ...(rules ? ['--refmap=', '--stdin'] : []), remote];
-      await git(path, args, { mode: 'write', signal: ctx.signal, onOutput: ctx.onOutput, input: rules?.map((r) => `${r}\n`).join('') });
+      const args = ['fetch', '--no-prune-tags', ...flags, ...(rules ? ['--refmap=', '--stdin'] : []), remote];
+      await git(path, args, { mode: 'write', signal: ctx.signal, onOutput: ctx.onOutput, input: rules?.map((r) => `${r}\n`).join(''), unattended: ctx.unattended });
     }
+    noteFetch(paths.commonDir);
   } catch (error) {
     if (!(error instanceof GitError) || error.code === 'cancelled') throw error;
     const locked = await lockFailure(error.stderr);
@@ -106,8 +111,10 @@ export async function fetchOperation(ctx: Context): Promise<string> {
   throw new GitError(code, `Fetch non riuscito da ${[...failed.keys()].join(', ')}${done.length ? `; riuscito da ${done.join(', ')}` : ''}. Leggi l'output di git`);
 }
 
-export async function pullOperation(ctx: Context): Promise<string> {
-  const { path } = ctx.repo;
+export interface PullSource { row: RefRow; upstream: string; remote: string; /** Nome leggibile: "origin/develop". */ name: string }
+
+/** Da dove il branch corrente riceverebbe i commit, con i controlli che non richiedono la rete. */
+export async function pullSource(path: string): Promise<PullSource> {
   await requireIdle(path);
   const branch = await currentRef(path);
   if (branch === null) return invalid('HEAD è staccato: passa a un branch prima di fare pull');
@@ -115,11 +122,16 @@ export async function pullOperation(ctx: Context): Promise<string> {
   const row = (await readRefs(path)).find((r) => r.ref === branch);
   const tracked = row ? await trackingOf(path, row) : null;
   if (!row?.upstream || !tracked) return invalid('Il branch corrente non segue un branch remoto: non c\'è nulla da cui fare pull');
-  const name = `${tracked.remote}/${tracked.branch}`;
-  await fetchRemote(ctx, tracked.remote);
+  return { row, upstream: row.upstream, remote: tracked.remote, name: `${tracked.remote}/${tracked.branch}` };
+}
+
+export async function pullOperation(ctx: Context): Promise<string> {
+  const { path } = ctx.repo;
+  const { row: { ref: branch }, upstream, remote, name } = await pullSource(path);
+  await fetchRemote(ctx, remote);
   // Lo scaricamento può durare: nel frattempo un altro programma può aver cambiato branch.
   if (await currentRef(path) !== branch) throw new GitError('stale', 'Il branch corrente è cambiato durante lo scaricamento: riprova');
-  const tip = await shaOf(path, row.upstream);
+  const tip = await shaOf(path, upstream);
   if (tip === null) return invalid(`${name} non esiste più sul remoto`);
   const [ahead = 0, behind = 0] = words(await git(path, ['rev-list', '--left-right', '--count', `${branch}...${tip}`])).map(Number);
   if (behind === 0) return `Il branch è già aggiornato rispetto a ${name}`;
@@ -145,6 +157,11 @@ async function pushTarget(path: string, row: RefRow, tracked: { remote: string; 
   const remote = remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0]! : null;
   if (remote === null) return invalid(`Ci sono più remoti (${remotes.join(', ')}) e nessuno si chiama origin: imposta il branch remoto da seguire, poi riprova`);
   return { remote, branch: own, follow: true };
+}
+
+/** Dove andrebbe un push del branch: la stessa regola del push vero. */
+export async function pushDestination(path: string, row: RefRow, integration: string | null): Promise<PushTarget> {
+  return pushTarget(path, row, await trackingOf(path, row), integration);
 }
 
 /** Righe di --porcelain del nostro refspec. Un hook può imitarle: con un solo indirizzo vale l'ultima, scritta da git dopo l'hook; con più indirizzi solo se sono quante ci si aspetta. */

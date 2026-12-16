@@ -54,4 +54,5 @@ export type GroupAction = 'fetch' | 'pull' | 'push';
 export interface GroupTarget { repo: RepoId; ref: string | null; sha: string | null }
 export interface GroupRow { target: GroupTarget; commits: number; selected: boolean; skip: string | null; warning: string | null }
 export interface GroupResult { target: GroupTarget; ok: boolean; code?: ErrorCode; message: string }
+export type GroupLine = { type: 'start'; job: string } | GroupResult; // la prima riga porta l'id per /api/cancel
 export type ServerEvent = { type: 'changed'; repo: RepoId } | { type: 'workspaces' } | { type: 'alive' };

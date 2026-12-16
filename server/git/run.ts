@@ -14,6 +14,8 @@ export interface GitOptions {
   config?: [key: string, value: string][];
   /** File in cui git registra ciò che fa (GIT_TRACE2_EVENT), separato da ciò che scrivono gli hook. */
   trace?: string;
+  /** Nessuna richiesta di credenziali o passphrase, nemmeno in una finestra: se mancano, il comando fallisce. */
+  unattended?: boolean;
 }
 
 export class GitError extends Error {
@@ -75,9 +77,20 @@ function buildEnv(mode: 'read' | 'write', opts: GitOptions): NodeJS.ProcessEnv {
     // In scrittura gli hook di commit (lint-staged e simili) devono ricevere i percorsi come li intendono loro.
     env.GIT_LITERAL_PATHSPECS = '1';
   }
-  if (opts.config) {
+  const config = [...opts.config ?? []];
+  if (opts.unattended) {
+    // Vuoto, non assente: così git non passa a core.askPass né a SSH_ASKPASS.
+    env.GIT_ASKPASS = '';
+    env.SSH_ASKPASS = '';
+    env.SSH_ASKPASS_REQUIRE = 'never';
+    env.GCM_INTERACTIVE = 'never';
+    config.push(['credential.interactive', 'false']);
+    // gpg-agent usato come agente SSH chiede la passphrase in una propria finestra.
+    if (env.SSH_AUTH_SOCK?.includes('gpg-agent')) delete env.SSH_AUTH_SOCK;
+  }
+  if (config.length) {
     let count = Number(env.GIT_CONFIG_COUNT) || 0;
-    for (const [key, value] of opts.config) {
+    for (const [key, value] of config) {
       env[`GIT_CONFIG_KEY_${count}`] = key;
       env[`GIT_CONFIG_VALUE_${count}`] = value;
       count++;
