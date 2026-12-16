@@ -200,6 +200,13 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   void autoFetch.refresh();
 
   const uiFile = () => join(configDir(), 'ui.json');
+  async function readUi(): Promise<Record<string, unknown>> {
+    try {
+      const state: unknown = JSON.parse(await readFile(uiFile(), 'utf8'));
+      return isRecord(state) ? state : {};
+    } catch { return {}; }
+  }
+  let uiWriting: Promise<unknown> = Promise.resolve();
 
   const routes: Route[] = [
     {
@@ -395,20 +402,23 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       },
     },
     {
-      method: 'GET', path: '/api/ui',
-      async handler() {
-        try {
-          const state: unknown = JSON.parse(await readFile(uiFile(), 'utf8'));
-          return isRecord(state) ? state : {};
-        } catch { return {}; }
-      },
+      method: 'GET', path: '/api/ui', handler: readUi,
     },
     {
+      // Ogni finestra manda solo ciò che ha cambiato: si unisce al contenuto salvato, un workspace alla volta e una richiesta dopo l'altra.
       method: 'PUT', path: '/api/ui', maxBody: UI_BODY,
       async handler({ body }) {
-        if (!isRecord(body)) throw new HttpError(400, 'Atteso un oggetto JSON', 'invalid');
-        await writeFileAtomic(uiFile(), JSON.stringify(body));
-        return body;
+        if (!isRecord(body) || (body.workspaces !== undefined && !isRecord(body.workspaces))) throw new HttpError(400, 'Atteso un oggetto JSON', 'invalid');
+        const { workspaces, ...general } = body;
+        const done = uiWriting.then(async () => {
+          const saved = await readUi();
+          const merged = workspaces === undefined ? {} : { workspaces: { ...(isRecord(saved.workspaces) ? saved.workspaces : {}), ...workspaces } };
+          const next = { ...saved, ...general, ...merged };
+          await writeFileAtomic(uiFile(), JSON.stringify(next));
+          return next;
+        });
+        uiWriting = done.catch(() => {});
+        return done;
       },
     },
     {

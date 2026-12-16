@@ -19,7 +19,8 @@ export const FIELD_NAMES: Record<EditField, string> = {
 
 /** Un'altra finestra ha cambiato gli stessi campi dopo che questa li aveva letti. */
 export class EditConflict extends Error {
-  constructor(readonly fields: EditField[], readonly fresh: Workspace) {
+  /** paths: i repository di cui è cambiato altrove il branch di integrazione. */
+  constructor(readonly fields: EditField[], readonly paths: string[], readonly fresh: Workspace) {
     super(`Nel frattempo un'altra finestra ha cambiato: ${fields.map((f) => FIELD_NAMES[f]).join(', ')}.`);
     this.name = 'EditConflict';
   }
@@ -31,15 +32,25 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stri
 export function applyEdit(fresh: Workspace, base: Workspace, edit: WorkspaceEdit): Workspace {
   const { integration, ...plain } = edit;
   const conflicts = (Object.keys(plain) as (keyof typeof plain)[]).filter((f) => !same(fresh[f], base[f]) && !same(fresh[f], edit[f])) as EditField[];
+  const paths: string[] = [];
   const choices = { ...fresh.integration };
   for (const [path, ref] of Object.entries(integration ?? {})) {
     const now = fresh.integration[path];
-    if (!same(now, base.integration[path]) && !same(now, ref) && !conflicts.includes('integration')) conflicts.push('integration');
+    if (!same(now, base.integration[path]) && !same(now, ref)) paths.push(path);
     if (ref === null) delete choices[path];
     else choices[path] = ref;
   }
-  if (conflicts.length) throw new EditConflict(conflicts, fresh);
+  if (paths.length) conflicts.push('integration');
+  if (conflicts.length) throw new EditConflict(conflicts, paths, fresh);
   return { ...fresh, ...plain, integration: choices };
+}
+
+/** Toglie dalle proprie modifiche solo ciò che è in conflitto. */
+export function withoutConflicts(edit: WorkspaceEdit, conflict: EditConflict): WorkspaceEdit {
+  const { integration, ...plain } = edit;
+  const kept: WorkspaceEdit = Object.fromEntries(Object.entries(plain).filter(([field]) => !conflict.fields.includes(field as EditField)));
+  const choices = Object.entries(integration ?? {}).filter(([path]) => !conflict.paths.includes(path));
+  return choices.length ? { ...kept, integration: Object.fromEntries(choices) } : kept;
 }
 
 /** Il server risolverebbe un percorso relativo, o con ~, dalla propria cartella: meglio dirlo subito. */

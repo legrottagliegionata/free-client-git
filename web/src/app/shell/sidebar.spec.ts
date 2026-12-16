@@ -66,6 +66,13 @@ describe('Sidebar', () => {
     expect(again.byText('button', 'Togli jdbc dai preferiti').getAttribute('aria-pressed')).toBe('true');
   });
 
+  it('un repository che non si legge mostra il motivo e non entra nei filtri', async () => {
+    api.statusBy.get('w1')![2] = status('jdbc', { error: 'Impossibile leggere lo stato del repository', files: changes(2) });
+    const page = await render(Sidebar, api);
+    expect(textOf(page.all('li')[2])).toContain('jdbc errore Impossibile leggere lo stato del repository');
+    expect(page.byText('[role=group] button', 'Modificati').textContent).toContain('0');
+  });
+
   it('un nome di branch "<img src=x onerror=…>" compare come testo', async () => {
     const name = '<img src=x onerror=alert(1)>';
     api.statusBy.get('w1')![2] = status('jdbc', { branch: name });

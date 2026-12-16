@@ -71,6 +71,22 @@ describe('Shell', () => {
     expect(page.store.tabs()).toEqual(['a', 'b']);
   });
 
+  it('Esc chiude ogni dialogo anche dopo un clic sul suo testo; con modifiche in sospeso chiede conferma', async () => {
+    const page = await render(Shell, api);
+    for (const name of ['Impostazioni', 'Aggiungi workspace']) {
+      await page.click(page.byText('button', name));
+      expect(page.all('[role=dialog]').length, name).toBe(1);
+      (document.activeElement as HTMLElement).blur(); // un clic sul testo lascia il fuoco al corpo della pagina
+      await page.key(document.body, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      expect(page.all('[role=dialog]').length, name).toBe(0);
+    }
+    await page.click(page.byText('button', 'Impostazioni'));
+    await page.type('input[name=name]', 'Mio');
+    (document.activeElement as HTMLElement).blur();
+    await page.key(document.body, { key: 'Escape', code: 'Escape', keyCode: 27 });
+    expect(textOf(page.all('[role=dialog]')[0])).toContain('Ci sono modifiche non salvate');
+  });
+
   it('con la sessione scaduta dice di riaprire GitWorkspaces dalla sua icona', async () => {
     const page = await render(Shell, api);
     api.expired.set(true);

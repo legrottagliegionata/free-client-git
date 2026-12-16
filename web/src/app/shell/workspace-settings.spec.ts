@@ -1,4 +1,5 @@
 import { DialogRef } from '@angular/cdk/dialog';
+import { Subject } from 'rxjs';
 import { FakeApi, repo, workspace } from '../testing/fake-api';
 import { cleanup, render, textOf, type Page } from '../testing/render';
 import { WorkspaceSettings } from './workspace-settings';
@@ -6,7 +7,7 @@ import { WorkspaceSettings } from './workspace-settings';
 describe('WorkspaceSettings', () => {
   let api: FakeApi;
   const close = vi.fn();
-  const open = () => render(WorkspaceSettings, api, [{ provide: DialogRef, useValue: { close } }]);
+  const open = () => render(WorkspaceSettings, api, [{ provide: DialogRef, useValue: { close, keydownEvents: new Subject() } }]);
   const save = (page: Page<WorkspaceSettings>) => page.click(page.byText('button', 'Salva'));
   const order = (page: Page<WorkspaceSettings>) => page.all('.repos .name').map(textOf);
 
@@ -95,7 +96,7 @@ describe('WorkspaceSettings', () => {
   it('il branch di integrazione si sceglie per repository, e un nome che non esiste non si salva', async () => {
     const page = await open();
     const fields = () => page.all('input[name=integration]') as HTMLInputElement[];
-    expect(fields().map((f) => [f.value, f.placeholder])).toEqual([['origin/main', 'origin/develop'], ['', 'origin/develop'], ['', 'origin/develop']]);
+    expect(fields().map((f) => [f.value, f.placeholder])).toEqual([['origin/main', ''], ['', 'origin/develop'], ['', 'origin/develop']]);
     const set = async (n: number, value: string) => { const f = fields()[n]!; f.value = value; f.dispatchEvent(new Event('input')); await page.settle(); };
     await set(0, '');
     await set(1, 'origin/inesistente');
@@ -105,6 +106,30 @@ describe('WorkspaceSettings', () => {
     await set(1, 'origin/main');
     await save(page);
     expect(api.list[0]!.integration).toEqual({ '/progetti/w1/b': 'refs/remotes/origin/main', '/non-mostrato': 'refs/remotes/origin/develop' });
+  });
+
+  it('il branch automatico è quello vero, anche dopo averne scelto uno a mano', async () => {
+    const field = (page: Page<WorkspaceSettings>) => page.all('input[name=integration]')[1] as HTMLInputElement;
+    const set = async (page: Page<WorkspaceSettings>, value: string) => { field(page).value = value; field(page).dispatchEvent(new Event('input')); await page.settle(); };
+    const page = await open();
+    await set(page, 'origin/main');
+    await save(page);
+    await vi.waitFor(() => expect(page.store.status().get('b')?.integration).toBe('refs/remotes/origin/main'));
+    await set(page, '');
+    expect(field(page).placeholder).toBe('origin/develop');
+  });
+
+  it('rinunciando ai branch in conflitto restano le altre scelte', async () => {
+    const page = await open();
+    const set = async (n: number, value: string) => { const f = page.all('input[name=integration]')[n] as HTMLInputElement; f.value = value; f.dispatchEvent(new Event('input')); await page.settle(); };
+    await set(1, 'origin/main');
+    await set(2, 'origin/main');
+    api.list[0]!.integration['/progetti/w1/b'] = 'refs/remotes/origin/develop';
+    await save(page);
+    await page.click(page.byText('button', 'Tieni quelle'));
+    expect((page.all('input[name=integration]') as HTMLInputElement[]).map((f) => f.value)).toEqual(['origin/main', 'origin/develop', 'origin/main']);
+    await save(page);
+    expect(api.list[0]!.integration).toMatchObject({ '/progetti/w1/b': 'refs/remotes/origin/develop', '/progetti/w1/c': 'refs/remotes/origin/main' });
   });
 
   it('un repository si esclude e si riprende', async () => {

@@ -1,4 +1,5 @@
 import { LiveAnnouncer } from '@angular/cdk/a11y';
+import { hasModifierKey } from '@angular/cdk/keycodes';
 import { DialogRef } from '@angular/cdk/dialog';
 import { CdkDrag, CdkDragHandle, CdkDropList, moveItemInArray, type CdkDragDrop } from '@angular/cdk/drag-drop';
 import { afterNextRender, Component, computed, ElementRef, inject, Injector, signal } from '@angular/core';
@@ -6,7 +7,7 @@ import type { RepoInfo, Workspace } from '../../../../shared/api';
 import { Api, ApiError } from '../core/api';
 import { placesOf } from '../core/repos';
 import { Store } from '../core/store';
-import { applyEdit, EditConflict, isAbsolutePath, type EditField, type WorkspaceEdit } from '../core/workspace-edit';
+import { applyEdit, EditConflict, isAbsolutePath, withoutConflicts, type EditField, type WorkspaceEdit } from '../core/workspace-edit';
 
 const REMOTES = 'refs/remotes/';
 const MAX_MINUTES = 1440;
@@ -143,7 +144,6 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
     .bar p { flex: 1; color: var(--bad); overflow-wrap: anywhere; }
     .actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); }
   `,
-  host: { '(keydown.escape)': 'cancel()' },
 })
 export class WorkspaceSettings {
   protected readonly dialog = inject(DialogRef);
@@ -180,6 +180,15 @@ export class WorkspaceSettings {
   protected readonly busy = signal(false);
   protected readonly defaultMinutes = DEFAULT_MINUTES;
   protected readonly maxMinutes = MAX_MINUTES;
+
+  constructor() {
+    // Dagli eventi del dialogo, non da quelli di questo elemento: dopo un clic sul testo il fuoco è altrove.
+    this.dialog.keydownEvents.subscribe((event) => {
+      if (event.key !== 'Escape' || hasModifierKey(event)) return;
+      event.preventDefault();
+      if (!this.leaving()) this.cancel();
+    });
+  }
 
   protected value<F extends Exclude<EditField, 'integration'>>(field: F): Workspace[F] {
     const edit = this.edit();
@@ -254,10 +263,10 @@ export class WorkspaceSettings {
     this.edit.update(({ integration: __, ...rest }) => (Object.keys(changed).length ? { ...rest, integration: changed } : rest));
   }
 
-  /** Il branch in uso adesso, che senza scelta manuale è quello automatico. */
+  /** Il branch che vale senza scelta manuale; niente se non si sa ancora. */
   protected automatic(repo: RepoInfo): string {
-    const ref = this.store.status().get(repo.id)?.integration;
-    return ref ? ref.slice(REMOTES.length) : 'nessuno';
+    const ref = this.store.automaticIntegration(repo.id);
+    return ref === undefined ? '' : ref === null ? 'nessuno' : ref.slice(REMOTES.length);
   }
 
   protected problem(repo: RepoInfo): string | undefined { return this.problems().get(`integration:${repo.path}`); }
@@ -312,7 +321,7 @@ export class WorkspaceSettings {
   protected keepTheirs(conflict: EditConflict): void {
     this.base.set(conflict.fresh);
     this.conflict.set(null);
-    this.edit.update((edit) => Object.fromEntries(Object.entries(edit).filter(([field]) => !conflict.fields.includes(field as EditField))));
+    this.edit.update((edit) => withoutConflicts(edit, conflict));
     if (conflict.fields.includes('order')) this.sequence.set(conflict.fresh.order);
   }
 

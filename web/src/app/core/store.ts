@@ -2,7 +2,7 @@ import { computed, DestroyRef, inject, Service, signal } from '@angular/core';
 import type { RepoId, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace } from '../../../../shared/api';
 import { Api, ApiError } from './api';
 import { totalsOf, type RepoFilter, type Totals } from './repos';
-import { EMPTY_UI, mergeUi, parseUi, type Tab, type UiState, type WorkspaceUi } from './ui-state';
+import { EMPTY_UI, parseUi, uiChange, type Tab, type UiState, type WorkspaceUi } from './ui-state';
 
 const SAVE_UI_MS = 400;
 const POLL_MS = 30_000;
@@ -12,8 +12,9 @@ const FIRST_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 30_000;
 // Il server manda "alive" ogni 20 s: dopo due mancati la connessione è persa anche se nessuno l'ha chiusa.
 const SILENCE_MS = 45_000;
-// Tornando in primo piano si rilegge subito lo stato del workspace attivo; il resto solo se è più vecchio di così.
-const OLD_MS = 60_000;
+// Oltre questa età si rileggono l'elenco dei repository, che nessun evento segnala, e lo stato dei workspace non attivi.
+// Un po' meno di due giri di POLL_MS, altrimenti ne servirebbero tre.
+const OLD_MS = 55_000;
 /** Oltre questo numero di repository cambiati insieme conviene una lettura unica. */
 const FEW = 5;
 
@@ -22,14 +23,18 @@ interface Data {
   repos: readonly RepoInfo[] | null;            // null: elenco non ancora letto
   status: ReadonlyMap<RepoId, RepoStatus>;
   tickets: Ticket[] | null;
+  automatic: ReadonlyMap<RepoId, string | null>; // branch di integrazione letto quando non c'era una scelta manuale
 }
 interface Reading { repos: boolean; status: boolean }
 
-const NO_DATA: Data = { repos: null, status: new Map(), tickets: null };
+const NO_DATA: Data = { repos: null, status: new Map(), tickets: null, automatic: new Map() };
 const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 /** Le parti della configurazione da cui dipendono elenco e stato dei repository. */
 const reading = (ws: Workspace) => [ws.roots, ws.excluded, ws.extra, ws.integration];
+
+/** Motivo con cui si chiude la connessione agli eventi quando la finestra non si vede. */
+const HIDDEN = Symbol('finestra nascosta');
 
 @Service()
 export class Store {
@@ -75,6 +80,9 @@ export class Store {
   readonly sidebar = computed(() => this.ui().sidebar);
 
   private listening = false;
+  private connection: AbortController | null = null;
+  private missed = false;                         // eventi persi: alla riconnessione si rilegge tutto
+  private outage = false;                         // l'avviso mostrato dipende dal server che non risponde
   private wake = () => {};
   private foregroundAt = 0;
 
@@ -88,7 +96,6 @@ export class Store {
       await this.api.openSession();
       if (this.api.expired()) return;
       const [saved, list] = await Promise.all([this.api.ui(), this.api.workspaces()]);
-      this.savedUi = saved;
       this.ui.set(parseUi(saved));
       this.selected.set(this.ui().active);
       this.applyConfig(list);
@@ -184,7 +191,7 @@ export class Store {
       }));
     } catch (error) {
       show(!favorite);
-      this.notice.set(`Preferito non salvato. ${message(error)}`);
+      this.warn('Preferito non salvato.', error);
     }
   }
 
@@ -199,9 +206,17 @@ export class Store {
     if (id === before) return;
     this.config.update((list) => list && move(list));
     try { await this.updateWorkspaces(move); } catch (error) {
-      this.notice.set(`Ordine non salvato. ${message(error)}`);
+      this.warn('Ordine non salvato.', error);
       this.reload();
     }
+  }
+
+  /** Il branch che il server userebbe senza scelta manuale: null se non ce n'è, undefined se non si sa. */
+  automaticIntegration(repo: RepoId): string | null | undefined { return this.current().automatic.get(repo); }
+
+  private manualIntegration(ws: string, id: RepoId): string | undefined {
+    const path = this.data().get(ws)?.repos?.find((r) => r.id === id)?.path;
+    return path === undefined ? undefined : this.workspaces().find((w) => w.id === ws)?.integration[path];
   }
 
   private applyConfig(list: readonly Workspace[]): void {
@@ -254,7 +269,8 @@ export class Store {
   private ticketRound: AbortController | null = null;
 
   private readonly stale = new Map<string, Reading>();
-  private readonly readAt = new Map<string, number>();
+  private readonly listedAt = new Map<string, number>(); // ultima lettura dell'elenco
+  private readonly readAt = new Map<string, number>();   // ultima lettura completa dello stato
   private round: AbortController | null = null;
   private turn = 0;
   private readonly appliedTurn = new Map<string, number>();
@@ -283,15 +299,15 @@ export class Store {
     const isActive = () => ws === this.selected();
     if (isActive()) this.refreshing.set(true);
     try {
-      if (what.repos || !this.data().get(ws)?.repos) {
-        const repos = await this.api.repos(ws, signal);
-        signal.throwIfAborted();
-        this.applyRepos(ws, repos);
-      }
+      const list = what.repos || !this.data().get(ws)?.repos;
+      if (list) await this.readList(ws, signal);
       // Un repository nuovo non ha ancora uno stato, neanche quando si era chiesto solo l'elenco.
       const { repos, status } = this.data().get(ws) ?? NO_DATA;
-      if (what.status || repos?.some((r) => !status.has(r.id))) await this.readStatus(ws, undefined, signal);
-      this.readAt.set(ws, Date.now());
+      if (what.status || repos?.some((r) => !status.has(r.id))) {
+        const failing = await this.readStatus(ws, undefined, signal);
+        this.readAt.set(ws, Date.now());
+        if (failing && !list) await this.readList(ws, signal);
+      }
       this.stale.delete(ws);
     } catch (error) {
       if (signal.aborted) return;
@@ -302,17 +318,34 @@ export class Store {
     }
   }
 
-  private async readStatus(ws: string, repo: RepoId | undefined, signal: AbortSignal): Promise<void> {
+  private async readList(ws: string, signal: AbortSignal): Promise<void> {
+    const repos = await this.api.repos(ws, signal);
+    signal.throwIfAborted();
+    this.applyRepos(ws, repos);
+    this.listedAt.set(ws, Date.now());
+  }
+
+  /** Vero se un repository ha cominciato a dare errore: di solito la sua cartella non c'è più, e l'elenco va riletto. */
+  private async readStatus(ws: string, repo: RepoId | undefined, signal: AbortSignal): Promise<boolean> {
     const turn = ++this.turn;
+    const before = this.config();
+    let failing = false;
     for await (const line of this.api.status(ws, repo, signal)) {
       signal.throwIfAborted();
       const key = `${ws} ${line.id}`;
       // Una lettura lunga può consegnare una riga più vecchia di quella già letta da una richiesta partita dopo.
       if (turn < (this.appliedTurn.get(key) ?? 0)) continue;
       this.appliedTurn.set(key, turn);
+      const old = this.data().get(ws)?.status.get(line.id);
+      if (line.error !== undefined && old?.error === undefined) failing = true;
+      if (line.error === undefined && before === this.config() && this.manualIntegration(ws, line.id) === undefined
+        && this.data().get(ws)?.automatic.get(line.id) !== line.integration) {
+        this.patch(ws, (d) => ({ automatic: new Map(d.automatic).set(line.id, line.integration) }));
+      }
       // Una riga uguale resta lo stesso oggetto: chi la mostra non si ridisegna.
-      if (!same(this.data().get(ws)?.status.get(line.id), line)) this.patch(ws, (d) => ({ status: new Map(d.status).set(line.id, line) }));
+      if (!same(old, line)) this.patch(ws, (d) => ({ status: new Map(d.status).set(line.id, line) }));
     }
+    return failing;
   }
 
   private async readSome(ws: string, ids: readonly RepoId[]): Promise<void> {
@@ -322,7 +355,8 @@ export class Store {
     }
     const { signal } = this.life;
     try {
-      await Promise.all(ids.map((id) => this.readStatus(ws, id, signal)));
+      const failing = await Promise.all(ids.map((id) => this.readStatus(ws, id, signal)));
+      if (failing.includes(true)) await this.readList(ws, signal);
     } catch (error) {
       if (signal.aborted) return;
       // Repository sparito: l'elenco è cambiato.
@@ -351,16 +385,28 @@ export class Store {
 
   /** Se il server non risponde lo dice già l'avviso di connessione; se la sessione è scaduta c'è la sua schermata. */
   private report(error: unknown): void {
-    if (this.api.expired() || (error instanceof ApiError && error.status === 0)) return;
-    this.notice.set(message(error));
+    if (error instanceof ApiError && error.status === 0) return;
+    this.warn('', error);
+  }
+
+  private warn(what: string, error: unknown): void {
+    if (this.api.expired()) return;
+    this.notice.set(`${what} ${message(error)}`.trim());
+    this.outage = error instanceof ApiError && error.status === 0;
   }
 
   // --- Eventi del server e finestra
 
   private async listen(): Promise<void> {
     let delay = FIRST_RETRY_MS;
+    const pause = (ms?: number) => new Promise<void>((ok) => {
+      const timer = ms === undefined ? undefined : setTimeout(ok, ms);
+      this.wake = () => { clearTimeout(timer); ok(); };
+    });
     while (!this.life.signal.aborted && !this.api.expired()) {
-      const connection = new AbortController();
+      // Il browser ammette poche connessioni per indirizzo, contando tutte le finestre: chi non si vede lascia la sua.
+      if (document.hidden) { this.missed = true; await pause(); continue; }
+      const connection = this.connection = new AbortController();
       const stop = () => connection.abort();
       this.life.signal.addEventListener('abort', stop);
       let silence = setTimeout(stop, SILENCE_MS);
@@ -369,7 +415,7 @@ export class Store {
           clearTimeout(silence);
           silence = setTimeout(stop, SILENCE_MS);
           delay = FIRST_RETRY_MS;
-          if (this.offline()) this.reconnected();
+          if (this.missed) this.catchUp();
           this.receive(event);
         }
       } catch { /* si riprova sotto */ } finally {
@@ -377,15 +423,19 @@ export class Store {
         this.life.signal.removeEventListener('abort', stop);
       }
       if (this.life.signal.aborted || this.api.expired()) return;
+      this.missed = true;
+      if (connection.signal.reason === HIDDEN) continue;
       this.offline.set(true);
-      await new Promise<void>((ok) => { const timer = setTimeout(ok, delay); this.wake = () => { clearTimeout(timer); ok(); }; });
+      await pause(delay);
       delay = Math.min(delay * 2, MAX_RETRY_MS);
     }
   }
 
-  private reconnected(): void {
+  /** La connessione è tornata: gli eventi persi nel frattempo no, quindi si rilegge tutto. */
+  private catchUp(): void {
+    this.missed = false;
     this.offline.set(false);
-    // Gli eventi persi nel frattempo non tornano.
+    if (this.outage) { this.outage = false; this.notice.set(null); }
     for (const { id } of this.workspaces()) this.mark(id, { repos: true, status: true });
     this.reload();
     if (this.unsaved.size || this.generalUnsaved) this.scheduleSave();
@@ -412,38 +462,44 @@ export class Store {
     const { signal } = this.life;
     const poll = setInterval(() => this.poll(), POLL_MS);
     signal.addEventListener('abort', () => clearInterval(poll));
-    const foreground = () => { if (document.visibilityState === 'visible' && !this.api.expired()) this.foreground(); };
-    document.addEventListener('visibilitychange', foreground, { signal });
-    window.addEventListener('focus', foreground, { signal });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.connection?.abort(HIDDEN);
+      else this.wake(); // riapre la connessione, e con quella si rilegge tutto
+    }, { signal });
+    window.addEventListener('focus', () => this.foreground(), { signal });
     window.addEventListener('pagehide', () => this.flushUi(), { signal });
   }
 
+  private readonly old = (at: ReadonlyMap<string, number>, ws: string) => Date.now() - (at.get(ws) ?? 0) > OLD_MS;
+
   private poll(): void {
     const ws = this.selected();
-    if (ws === null || document.visibilityState !== 'visible' || this.offline() || this.refreshing() || this.api.expired()) return;
+    if (ws === null || document.hidden || this.offline() || this.refreshing() || this.api.expired()) return;
     const tab = this.activeTab();
-    if (tab !== 'overview') { void this.readSome(ws, [tab]); return; }
-    this.mark(ws, { repos: false, status: true });
+    const list = this.old(this.listedAt, ws);
+    if (tab !== 'overview') void this.readSome(ws, [tab]);
+    if (tab !== 'overview' && !list) return;
+    this.mark(ws, { repos: list, status: tab === 'overview' });
     void this.restart();
   }
 
+  /** Il fuoco torna a una finestra rimasta visibile: le modifiche ai file non danno eventi, quindi si rilegge. */
   private foreground(): void {
     const now = Date.now();
-    // La finestra che torna visibile riceve di solito anche il fuoco.
-    if (now - this.foregroundAt < 1_000) return;
-    this.foregroundAt = now;
     if (this.offline()) { this.wake(); return; }
+    if (document.hidden || this.missed || this.api.expired() || now - this.foregroundAt < 1_000) return;
+    this.foregroundAt = now;
     for (const { id } of this.workspaces()) {
-      const old = now - (this.readAt.get(id) ?? 0) > OLD_MS;
-      if (id === this.selected()) this.mark(id, { repos: old, status: true });
-      else if (old) this.mark(id, { repos: true, status: true });
+      const status = id === this.selected() || this.old(this.readAt, id);
+      const repos = this.old(this.listedAt, id);
+      if (status || repos) this.mark(id, { repos, status });
     }
     void this.restart();
   }
 
   // --- Salvataggio dell'interfaccia
 
-  private savedUi: unknown = null;
+  private saveFailed = false;
   private unsaved = new Set<string>();
   private generalUnsaved = false;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -473,19 +529,20 @@ export class Store {
     this.unsaved = new Set();
     this.generalUnsaved = false;
     try {
-      this.savedUi = mergeUi(await this.api.ui(), this.ui(), workspaces, general);
-      await this.api.saveUi(this.savedUi as Record<string, unknown>);
-    } catch {
+      await this.api.saveUi(uiChange(this.ui(), workspaces, general));
+      this.saveFailed = false;
+    } catch (error) {
       // Resta da salvare: si riprova al prossimo cambiamento o quando il server torna.
       for (const id of workspaces) this.unsaved.add(id);
       this.generalUnsaved ||= general;
+      if (!this.saveFailed) this.warn('Le tab e i filtri non si riescono a salvare.', error);
+      this.saveFailed = true;
     }
   }
 
-  /** La finestra si chiude: non c'è tempo per rileggere, si parte dall'ultimo contenuto noto. */
   private flushUi(): void {
     if (!this.unsaved.size && !this.generalUnsaved) return;
     clearTimeout(this.saveTimer);
-    this.api.saveUi(mergeUi(this.savedUi, this.ui(), this.unsaved, this.generalUnsaved), true).catch(() => {});
+    this.api.saveUi(uiChange(this.ui(), this.unsaved, this.generalUnsaved), true).catch(() => {});
   }
 }

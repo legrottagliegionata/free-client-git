@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { changes, FakeApi, repo, status, workspace } from '../testing/fake-api';
-import { Api } from './api';
+import { Api, ApiError } from './api';
 import { Store } from './store';
 
 const settle = async (ms = 1) => { await vi.advanceTimersByTimeAsync(ms); };
@@ -19,6 +19,17 @@ async function started(api: FakeApi): Promise<Store> {
 
 describe('Store', () => {
   let api: FakeApi;
+  /** Fa passare il tempo con il server vivo: senza "alive" la connessione varrebbe come persa. */
+  const pass = async (ms: number) => {
+    for (let left = ms; left > 0; left -= 20_000) { await settle(Math.min(left, 20_000)); api.emit({ type: 'alive' }); }
+    await settle();
+  };
+  const visibility = async (state: 'visible' | 'hidden') => {
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue(state);
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(state === 'hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await settle(200);
+  };
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -26,7 +37,7 @@ describe('Store', () => {
     api.add(workspace('w1'), [repo('a'), repo('b'), repo('c')]);
     api.add(workspace('w2'), [repo('x'), repo('y')]);
   });
-  afterEach(() => { TestBed.resetTestingModule(); vi.useRealTimers(); });
+  afterEach(() => { TestBed.resetTestingModule(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
   it('openRepo su un repository già aperto attiva la sua tab senza duplicarla', async () => {
     const store = await started(api);
@@ -95,6 +106,44 @@ describe('Store', () => {
     expect(api.saved).toMatchObject({ futuro: 1, workspaces: { w1: { tabs: ['a', 'b'] }, w2: { tabs: ['x'] } } });
   });
 
+  it('chiudere una finestra non cancella le tab appena salvate da un\'altra', async () => {
+    const mine = await started(api);
+    const other = TestBed.runInInjectionContext(() => new Store());
+    await other.start();
+    await settle(1000);
+    other.selectWorkspace('w2');
+    await settle();
+    other.openRepo('x');
+    await settle(1000);
+    mine.openRepo('a');
+    window.dispatchEvent(new Event('pagehide'));
+    await settle(0);
+    expect(api.saved).toMatchObject({ workspaces: { w1: { tabs: ['a'] }, w2: { tabs: ['x'] } } });
+    // Dalla finestra che si chiude parte solo ciò che è cambiato lì.
+    expect(api.uiChanges.at(-1)).toEqual({ workspaces: { w1: expect.objectContaining({ tabs: ['a'] }) } });
+  });
+
+  it('un salvataggio non riuscito si dice una volta sola, e di nuovo solo dopo uno riuscito', async () => {
+    const store = await started(api);
+    await settle(1000);
+    api.errors.set('saveUi', new ApiError('Errore interno del server', 500));
+    store.openRepo('a');
+    await settle(1000);
+    expect(store.notice()).toContain('non si riescono a salvare');
+    store.notice.set(null);
+    store.openRepo('b');
+    await settle(1000);
+    expect(store.notice()).toBeNull();
+    api.errors.clear();
+    store.openRepo('c');
+    await settle(1000);
+    expect(api.saved).toMatchObject({ workspaces: { w1: { tabs: ['a', 'b', 'c'] } } });
+    api.errors.set('saveUi', new ApiError('Errore interno del server', 500));
+    store.closeTab('c');
+    await settle(1000);
+    expect(store.notice()).not.toBeNull();
+  });
+
   it('alla chiusura della finestra salva subito ciò che era in attesa', async () => {
     const store = await started(api);
     await settle(1000);
@@ -141,7 +190,7 @@ describe('Store', () => {
     await settle();
     expect(store.active()?.id).toBe('w2');
     expect(store.repos().map((r) => r.id)).toEqual(['x', 'y']);
-    expect([...store.status().keys()]).toEqual(['x', 'y']);
+    expect([...store.status().keys()].sort()).toEqual(['x', 'y']);
   });
 
   it('una riga di stato partita prima non sostituisce quella letta dopo', async () => {
@@ -233,6 +282,113 @@ describe('Store', () => {
     store.activate('overview');
     await settle(30_000);
     expect(api.count('status:w1')).toBe(whole + 1);
+  });
+
+  for (const tab of ['overview', 'b']) {
+    it(`con la finestra sempre visibile un worktree nuovo compare e uno tolto sparisce (tab ${tab})`, async () => {
+      api.reposBy.get('w1')!.push(repo('vecchio-wt', { main: 'a' }));
+      api.statusBy.get('w1')!.push(status('vecchio-wt'));
+      const store = await started(api);
+      if (tab !== 'overview') store.openRepo(tab);
+      await pass(60_000);
+      api.reposBy.set('w1', [repo('a'), repo('nuovo-wt', { main: 'a' }), repo('b'), repo('c')]);
+      api.statusBy.set('w1', [status('a'), status('nuovo-wt', { ahead: 1 }), status('b'), status('c')]);
+      await pass(90_000);
+      expect(store.repos().map((r) => r.id)).toEqual(['a', 'nuovo-wt', 'b', 'c']);
+      expect(store.status().get('nuovo-wt')?.ahead).toBe(1);
+      expect(store.status().has('vecchio-wt')).toBe(false);
+    });
+  }
+
+  it('la scelta manuale di un repository non vale per un altro con lo stesso nome', async () => {
+    api.reposBy.set('w1', [repo('a', { name: 'portal', path: '/uno/portal' })]);
+    api.statusBy.set('w1', [status('a')]);
+    api.list[0]!.integration = { '/due/portal': 'refs/remotes/origin/main' }; // escluso o scollegato
+    const store = await started(api);
+    expect(store.automaticIntegration('a')).toBe(store.status().get('a')!.integration);
+  });
+
+  it('un worktree tolto sparisce subito, appena la sua riga dà errore, e un errore che resta non fa rileggere di continuo', async () => {
+    api.reposBy.get('w1')!.push(repo('wt', { main: 'a' }));
+    api.statusBy.get('w1')!.push(status('wt'));
+    const store = await started(api);
+    const lists = api.count('repos:w1');
+    api.statusBy.set('w1', [status('a'), status('b', { error: 'Impossibile leggere' }), status('c'), status('wt', { error: 'La cartella del repository non esiste più' })]);
+    const release = api.hold('repos:w1');
+    api.emit({ type: 'changed', repo: 'wt' });
+    await settle(200);
+    api.reposBy.set('w1', [repo('a'), repo('b'), repo('c')]);
+    release();
+    await settle(200);
+    expect(store.repos().map((r) => r.id)).toEqual(['a', 'b', 'c']);
+    expect(api.count('repos:w1')).toBe(lists + 1);
+    await store.refresh(['b']);
+    await settle(200);
+    await store.refresh(['b']);
+    await settle(200);
+    expect(api.count('repos:w1')).toBe(lists + 2);
+  });
+
+  it('al ritorno in primo piano rilegge anche l\'elenco, se è vecchio, anche quando lo stato è appena stato letto', async () => {
+    const store = await started(api);
+    await settle(1_000);
+    const lists = api.count('repos:w1');
+    window.dispatchEvent(new Event('focus'));
+    await settle(200);
+    expect(api.count('repos:w1')).toBe(lists);
+    vi.setSystemTime(Date.now() + 61_000);
+    await store.refresh(['a']);
+    window.dispatchEvent(new Event('focus'));
+    await settle(200);
+    expect(api.count('repos:w1')).toBe(lists + 1);
+  });
+
+  it('una finestra nascosta lascia libera la connessione degli eventi; quando torna la riapre e si aggiorna', async () => {
+    const store = await started(api);
+    expect(api.streams()).toBe(1);
+    await visibility('hidden');
+    expect(api.streams()).toBe(0);
+    await settle(120_000);
+    expect(api.streams()).toBe(0);
+    expect(store.offline()).toBe(false);
+    api.list[0]!.name = 'Cambiato altrove';
+    api.statusBy.set('w1', [status('a', { ahead: 4 }), status('b'), status('c')]);
+    api.statusBy.set('w2', [status('x', { ahead: 1 }), status('y')]);
+    await visibility('visible');
+    expect(api.streams()).toBe(1);
+    expect(store.offline()).toBe(false);
+    expect(store.workspaces()[0]!.name).toBe('Cambiato altrove');
+    expect(store.status().get('a')?.ahead).toBe(4);
+    expect(store.totals().get('w2')?.push).toBe(1);
+  });
+
+  it('una finestra nascosta non riprova a collegarsi, e un server sparito nel frattempo si segnala al ritorno', async () => {
+    const store = await started(api);
+    await visibility('hidden');
+    api.down = true;
+    await settle(60_000);
+    const tries = api.count('events');
+    expect(store.offline()).toBe(false);
+    await visibility('visible');
+    expect(store.offline()).toBe(true);
+    expect(api.count('events')).toBe(tries + 1);
+  });
+
+  it('quando il server torna spariscono gli avvisi dovuti alla sua assenza, non gli altri', async () => {
+    const store = await started(api);
+    const [a] = store.repos();
+    api.down = true;
+    api.drop();
+    await store.toggleFavorite(a!);
+    expect(store.notice()).toContain('Preferito non salvato');
+    api.down = false;
+    await settle(2_000);
+    expect([store.offline(), store.notice()]).toEqual([false, null]);
+    api.errors.set('saveWorkspaces', new ApiError('La configurazione non è un JSON valido', 500));
+    await store.toggleFavorite(store.repos()[0]!);
+    api.drop();
+    await settle(2_000);
+    expect([store.offline(), store.notice()]).toEqual([false, 'Preferito non salvato. La configurazione non è un JSON valido']);
   });
 
   it('al ritorno in primo piano rilegge lo stato', async () => {

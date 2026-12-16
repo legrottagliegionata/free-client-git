@@ -137,17 +137,27 @@ export async function discover(ws: Workspace): Promise<RepoInfo[]> {
   }));
 }
 
+function proposal(root: string): Workspace {
+  return {
+    id: randomUUID(), name: basename(root) || root, roots: [root], excluded: [], extra: [], order: [], favorites: [],
+    ticketPattern: DEFAULT_TICKET_PATTERN, integration: {}, done: {}, autoFetchMinutes: null,
+  };
+}
+
+const enough = async (ws: Workspace) => (await discover(ws)).filter((r) => r.main === null).length >= 2;
+
+/** Un workspace per ogni sottocartella con almeno due repository; per ultima la cartella stessa, se ne contiene direttamente almeno due. */
 export async function propose(folder: string): Promise<Workspace[]> {
   const base = resolve(folder);
   const entries = await readdir(base, { withFileTypes: true });
   const result: Workspace[] = [];
-  for (const entry of entries.filter((e) => e.isDirectory() && !skipped(e.name)).sort((a, b) => a.name.localeCompare(b.name))) {
-    const root = join(base, entry.name);
-    const ws: Workspace = {
-      id: randomUUID(), name: entry.name, roots: [root], excluded: [], extra: [], order: [], favorites: [],
-      ticketPattern: DEFAULT_TICKET_PATTERN, integration: {}, done: {}, autoFetchMinutes: null,
-    };
-    if ((await discover(ws)).filter((r) => r.main === null).length >= 2) result.push(ws);
+  const folders = entries.filter((e) => e.isDirectory() && !skipped(e.name)).map((e) => join(base, e.name)).sort((a, b) => a.localeCompare(b));
+  for (const root of folders) {
+    const ws = proposal(root);
+    if (await enough(ws)) result.push(ws);
   }
+  // Solo i repository diretti: quelli più in basso sono già nelle sottocartelle.
+  const itself = proposal(base);
+  if (!entries.some((e) => e.name === '.git') && await enough({ ...itself, roots: [], extra: folders })) result.push(itself);
   return result;
 }

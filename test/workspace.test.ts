@@ -192,6 +192,19 @@ describe('propose', () => {
     expect(new Set(list.map((w) => w.id)).size).toBe(2);
     expect(existsSync(join(configDir(), 'workspaces.json'))).toBe(before);
   });
+
+  it('propone anche la cartella stessa, per ultima, se contiene direttamente almeno 2 repository', async () => {
+    initAt('s2', 'uno');
+    initAt('s2', 'due');
+    initAt('s2', 'smi', 'a');
+    initAt('s2', 'smi', 'b');
+    const list = await propose(join(dir, 's2'));
+    expect(list.map((w) => [w.name, w.roots])).toEqual([['smi', [join(dir, 's2', 'smi')]], ['s2', [join(dir, 's2')]]]);
+    // Un solo repository proprio non basta, e un repository non è una cartella di repository.
+    initAt('misto', 'x');
+    expect(await propose(join(dir, 'misto'))).toEqual([]);
+    expect(await propose(join(dir, 'misto', 'x'))).toEqual([]);
+  });
 });
 
 describe('configurazione', () => {

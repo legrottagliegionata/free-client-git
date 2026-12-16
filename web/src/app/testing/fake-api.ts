@@ -1,6 +1,6 @@
 import { signal } from '@angular/core';
 import type { RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace } from '../../../../shared/api';
-import { ApiError, type Api } from '../core/api';
+import { ApiError, type Api, type UiChange } from '../core/api';
 
 type Shape = { [K in keyof Api]: Api[K] };
 
@@ -35,6 +35,10 @@ export class FakeApi implements Shape {
   ticketsBy = new Map<string, Ticket[]>();
   knownRefs: string[] = ['refs/remotes/origin/develop', 'refs/remotes/origin/main'];
   down = false;
+  /** Modifiche dell'interfaccia ricevute, così come sono arrivate. */
+  uiChanges: UiChange[] = [];
+  /** Errore con cui rispondono le chiamate con questo nome. */
+  errors = new Map<string, ApiError>();
   calls: { name: string; signal?: AbortSignal }[] = [];
   private gates = new Map<string, Promise<void>>();
   private listeners = new Set<{ push(event: ServerEvent): void; end(): void }>();
@@ -52,6 +56,8 @@ export class FakeApi implements Shape {
     return release;
   }
   count(name: string): number { return this.calls.filter((c) => c.name === name).length; }
+  /** Quante connessioni agli eventi sono aperte adesso. */
+  streams(): number { return this.listeners.size; }
   emit(event: ServerEvent): void { for (const l of this.listeners) l.push(event); }
   drop(): void { for (const l of this.listeners) l.end(); }
 
@@ -60,6 +66,20 @@ export class FakeApi implements Shape {
     this.calls.push({ name, signal });
     if (this.down) throw new ApiError('GitWorkspaces non risponde', 0);
     await this.gates.get(name);
+    const error = this.errors.get(name);
+    if (error) throw error;
+  }
+
+  private known(ws: string, id?: string): void {
+    if (!this.list.some((w) => w.id === ws)) throw new ApiError('Workspace sconosciuto', 404);
+    if (id !== undefined && !this.reposBy.get(ws)?.some((r) => r.id === id)) throw new ApiError('Repository sconosciuto', 404);
+  }
+
+  // Come integrationFor sul server: la scelta manuale vale solo se il branch esiste.
+  private integrated(ws: string, line: RepoStatus): RepoStatus {
+    const path = this.reposBy.get(ws)?.find((r) => r.id === line.id)?.path;
+    const manual = path === undefined ? undefined : this.list.find((w) => w.id === ws)?.integration[path];
+    return manual && this.knownRefs.includes(manual) ? { ...line, integration: manual } : line;
   }
 
   async openSession() { await this.enter('session'); }
@@ -67,21 +87,37 @@ export class FakeApi implements Shape {
   async workspaces() { await this.enter('workspaces'); return structuredClone(this.list); }
   async saveWorkspaces(list: Workspace[]) {
     await this.enter('saveWorkspaces');
+    const invalid = (message: string) => new ApiError(message, 400, 'invalid');
+    if (new Set(list.map((w) => w.id)).size !== list.length) throw invalid('Gli identificativi dei workspace devono essere diversi');
+    for (const ws of list) {
+      try { new RegExp(ws.ticketPattern); } catch { throw invalid(`L'espressione dei ticket di "${ws.name}" non è valida`); }
+      const minutes = ws.autoFetchMinutes;
+      if (minutes !== null && !(minutes >= 1 && minutes <= 1440)) throw invalid(`L'intervallo del fetch automatico di "${ws.name}" deve essere tra 1 e 1440 minuti`);
+    }
     this.list = structuredClone(list);
     for (const ws of list) this.reposBy.set(ws.id, (this.reposBy.get(ws.id) ?? []).map((r) => ({ ...r, favorite: ws.favorites.includes(r.path) })));
+    // Il server avvisa tutte le finestre, compresa quella che ha salvato.
+    this.emit({ type: 'workspaces' });
     return structuredClone(list);
   }
   async propose(_folder: string, signal?: AbortSignal) { await this.enter('propose', signal); return structuredClone(this.proposals); }
-  async repos(ws: string, signal?: AbortSignal) { await this.enter(`repos:${ws}`, signal); return structuredClone(this.reposBy.get(ws) ?? []); }
+  async repos(ws: string, signal?: AbortSignal) { await this.enter(`repos:${ws}`, signal); this.known(ws); return structuredClone(this.reposBy.get(ws) ?? []); }
+  /** Una riga alla volta e non nell'ordine dell'elenco, come arrivano dal server. */
   async *status(ws: string, id?: string, signal?: AbortSignal) {
-    const all = structuredClone(this.statusBy.get(ws) ?? []);
+    const all = structuredClone(this.statusBy.get(ws) ?? []).map((line) => this.integrated(ws, line)).reverse();
     await this.enter(id === undefined ? `status:${ws}` : `status:${ws}:${id}`, signal);
-    for (const line of all) if (id === undefined || line.id === id) yield line;
+    this.known(ws, id);
+    for (const line of all) {
+      if (id !== undefined && line.id !== id) continue;
+      await null;
+      yield line;
+    }
   }
   async tickets(ws: string, signal?: AbortSignal) { await this.enter(`tickets:${ws}`, signal); return structuredClone(this.ticketsBy.get(ws) ?? []); }
   async branches() { return []; }
-  async log(_ws: string, _repo: string, o: { ref?: string | null } = {}) {
+  async log(ws: string, repo: string, o: { ref?: string | null } = {}) {
     await this.enter('log');
+    this.known(ws, repo);
     if (o.ref && !this.knownRefs.includes(o.ref)) throw new ApiError('Riferimento non valido', 400, 'invalid');
     return { commits: [], more: false };
   }
@@ -94,7 +130,13 @@ export class FakeApi implements Shape {
   async groupPreview() { return []; }
   async *groupRun() {}
   async ui() { await this.enter('ui'); return structuredClone(this.saved); }
-  async saveUi(state: Record<string, unknown>) { await this.enter('saveUi'); this.saved = structuredClone(state); return state; }
+  async saveUi(change: UiChange) {
+    await this.enter('saveUi');
+    this.uiChanges.push(structuredClone(change));
+    const { workspaces, ...general } = structuredClone(change);
+    this.saved = { ...this.saved, ...general, ...(workspaces ? { workspaces: { ...this.saved['workspaces'] as object, ...workspaces } } : {}) };
+    return this.saved;
+  }
   async *lines<T>(): AsyncGenerator<T, void, undefined> {}
 
   async *events(signal: AbortSignal): AsyncGenerator<ServerEvent> {

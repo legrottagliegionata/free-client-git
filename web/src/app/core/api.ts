@@ -11,6 +11,9 @@ export interface LogPage { commits: Commit[]; more: boolean }
 export interface CommitDetail { body: string; files: { code: string; path: string; old?: string }[] }
 export type DiffSource = { sha: string } | { staged: boolean };
 
+/** Ciò che cambia dello stato dell'interfaccia: il server sostituisce solo le voci presenti, e dei workspace solo quelli indicati. */
+export interface UiChange { active?: string | null; sidebar?: boolean; workspaces?: Record<string, unknown> }
+
 /** status 0: il server non ha risposto. Il messaggio è pensato per l'utente. */
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly code?: ErrorCode) {
@@ -87,7 +90,7 @@ export class Api {
 
   ui(): Promise<Record<string, unknown>> { return this.json('GET', '/api/ui'); }
   /** keepalive: la richiesta arriva al server anche se la finestra si sta chiudendo. */
-  saveUi(state: Record<string, unknown>, keepalive = false): Promise<unknown> { return this.json('PUT', '/api/ui', { body: state, keepalive }); }
+  saveUi(change: UiChange, keepalive = false): Promise<unknown> { return this.json('PUT', '/api/ui', { body: change, keepalive }); }
   events(signal: AbortSignal): AsyncIterable<ServerEvent> { return this.lines('GET', '/api/events', { signal }); }
 
   /** Risposta a righe NDJSON: un valore per riga, appena arriva. Chi smette di leggere chiude la connessione. */

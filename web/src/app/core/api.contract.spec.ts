@@ -1,0 +1,199 @@
+import { TestBed } from '@angular/core/testing';
+import type { GroupLine, GroupResult, JobLine, ServerEvent, Workspace } from '../../../../shared/api';
+import { startServer } from '../../../../server/http/server';
+import { cleanupFixtures, makeRepo, type TestRepo } from '../../../../test/fixtures';
+import { FakeApi, repo as fakeRepo, workspace } from '../testing/fake-api';
+import { Api, ApiError } from './api';
+
+type Server = Awaited<ReturnType<typeof startServer>>;
+
+const collect = async <T>(lines: AsyncIterable<T>) => { const all: T[] = []; for await (const line of lines) all.push(line); return all; };
+const failure = (work: Promise<unknown>) => work.then(() => { throw new Error('doveva fallire'); }, (error: ApiError) => ({ status: error.status, code: error.code }));
+/** Pubblici per TypeScript ma non rotte: lines è il modo di leggerle. */
+const NOT_ROUTES = ['constructor', 'lines', 'json', 'send'];
+
+let server: Server;
+let core: TestRepo;
+let jdbc: TestRepo;
+let api: Api;
+const used = new Set<string>();
+
+beforeAll(async () => {
+  // Prima di startServer: prepara anche l'ambiente isolato (GITWORKSPACES_HOME), senza il quale si scriverebbe nella configurazione vera.
+  core = await makeRepo({ remote: true, branch: 'develop' });
+  jdbc = await makeRepo({ remote: true, branch: 'develop' });
+  server = await startServer({ port: 0, webDir: core.path });
+  // Nel browser gli indirizzi sono relativi alla pagina servita dal server.
+  const real = globalThis.fetch;
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => real(new URL(path, `http://127.0.0.1:${server.port}`), init));
+  localStorage.clear();
+  history.replaceState(null, '', `/#c=${server.newCode()}`);
+  TestBed.resetTestingModule();
+  const plain = TestBed.inject(Api);
+  api = new Proxy(plain, {
+    get(target, name) {
+      const value = Reflect.get(target, name, target) as unknown;
+      if (typeof value !== 'function' || !Object.hasOwn(Api.prototype, name)) return value;
+      return (...args: unknown[]) => { used.add(String(name)); return (value as (...a: unknown[]) => unknown).apply(target, args); };
+    },
+  });
+  await api.openSession();
+});
+
+afterAll(async () => {
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  await server.close();
+  cleanupFixtures();
+});
+
+describe('Api con il server vero', () => {
+  const ws: Workspace = workspace('w1', { roots: [] });
+  const idOf = async (repo: TestRepo) => (await api.repos('w1')).find((r) => r.path === repo.path)!.id;
+
+  it('sessione, configurazione e stato dell\'interfaccia', async () => {
+    expect(api.expired()).toBe(false);
+    expect(location.hash).toBe('');
+    expect(await api.ping()).toEqual({ app: 'gitworkspaces' });
+    expect(await api.workspaces()).toEqual([]);
+    ws.extra = [core.path, jdbc.path];
+    expect(await api.saveWorkspaces([ws])).toEqual([ws]);
+    expect(await api.workspaces()).toEqual([ws]);
+    expect(await api.ui()).toEqual({});
+    await api.saveUi({ active: 'w1', workspaces: { w1: { tabs: ['a'] } } });
+    await api.saveUi({ workspaces: { w2: { tabs: ['b'] } } }, true);
+    expect(await api.ui()).toEqual({ active: 'w1', workspaces: { w1: { tabs: ['a'] }, w2: { tabs: ['b'] } } });
+  });
+
+  it('letture di un workspace e di un repository', async () => {
+    expect((await api.repos('w1')).map((r) => r.path).sort()).toEqual([core.path, jdbc.path].sort());
+    const id = await idOf(core);
+    core.git('switch', '-c', 'feature/S3-1-prova');
+    const sha = core.commit('S3-1 prova', { 'src/à b.txt': 'uno\n' });
+    core.git('push', '-u', 'origin', 'HEAD');
+    const all = await collect(api.status('w1'));
+    expect(all.map((s) => s.id).sort()).toEqual((await api.repos('w1')).map((r) => r.id).sort());
+    expect(await collect(api.status('w1', id))).toEqual([expect.objectContaining({ id, branch: 'feature/S3-1-prova', ahead: 0, integration: 'refs/remotes/origin/develop' })]);
+    expect((await api.tickets('w1')).map((t) => t.code)).toEqual(['S3-1']);
+    expect((await api.branches('w1', id)).map((b) => b.ref).sort()).toEqual(['refs/heads/develop', 'refs/heads/feature/S3-1-prova']);
+    const log = await api.log('w1', id, { ref: 'refs/heads/feature/S3-1-prova' });
+    expect([log.more, log.commits.map((c) => c.subject)]).toEqual([false, ['S3-1 prova', 'iniziale']]);
+    expect((await api.log('w1', id, { skip: 1 })).commits.length).toBe(1);
+    expect(await api.commit('w1', id, sha)).toMatchObject({ files: [{ code: 'A', path: 'src/à b.txt' }] });
+    expect((await api.diff('w1', id, { path: 'src/à b.txt' }, { sha })).hunks[0]!.lines).toEqual(['+uno']);
+  });
+
+  it('operazioni: righe di avanzamento, esito, commit sostituiti, annullamento', async () => {
+    const id = await idOf(core);
+    core.write('README.md', 'cambiato\n');
+    expect((await api.diff('w1', id, { path: 'README.md' }, { staged: false })).hunks.length).toBe(1);
+    const staged = await collect<JobLine>(api.run('w1', id, { op: 'stage', paths: ['README.md'] }));
+    expect([staged[0]!.type, staged.at(-1)]).toEqual(['start', expect.objectContaining({ type: 'end', ok: true })]);
+    const amended = await collect<JobLine>(api.run('w1', id, { op: 'commit', message: 'S3-1 rifatto', amend: true }));
+    expect(amended.at(-1)).toMatchObject({ ok: true });
+    expect(await api.replaced('w1', id, 'refs/heads/feature/S3-1-prova')).toMatchObject({ commits: [{ subject: 'S3-1 prova' }] });
+    expect(await api.jobs('w1')).toEqual([]);
+    expect(await api.cancel('nessuno')).toEqual({ cancelled: false });
+  });
+
+  it('azioni di gruppo: anteprima ed esecuzione', async () => {
+    const id = await idOf(jdbc);
+    const rows = await api.groupPreview('w1', 'fetch', [{ repo: id, ref: null, sha: null }]);
+    expect(rows).toEqual([expect.objectContaining({ target: expect.objectContaining({ repo: id }), skip: null })]);
+    const lines = await collect<GroupLine>(api.groupRun('w1', 'fetch', rows.map((r) => r.target)));
+    expect(lines[0]).toMatchObject({ type: 'start' });
+    expect((lines[1] as GroupResult)).toMatchObject({ ok: true, target: { repo: id } });
+  });
+
+  it('eventi: arrivano, e annullare chiude la connessione', async () => {
+    const stop = new AbortController();
+    const seen: ServerEvent[] = [];
+    const reading = (async () => { for await (const event of api.events(stop.signal)) { seen.push(event); if (event.type === 'workspaces') stop.abort(); } })();
+    await vi.waitFor(() => expect(server.windows()).toBe(1));
+    await api.saveWorkspaces([ws]);
+    await expect(reading).rejects.toBeDefined();
+    expect(seen.map((e) => e.type)).toContain('workspaces');
+    await vi.waitFor(() => expect(server.windows()).toBe(0));
+  });
+
+  it('propone i workspace di una cartella', async () => {
+    expect(await api.propose(core.path)).toEqual([]);
+  });
+
+  it('ogni metodo è stato provato', () => {
+    const routes = Object.getOwnPropertyNames(Api.prototype).filter((name) => !NOT_ROUTES.includes(name));
+    expect([...used].sort()).toEqual(routes.sort());
+  });
+});
+
+// Le stesse attese per il server e per quello finto: così i test dei componenti non si appoggiano a un comportamento inventato.
+describe.each(['vero', 'finto'])('comportamenti condivisi: server %s', (kind) => {
+  let subject: Api | FakeApi;
+  let id: string;
+  const ws = workspace('c1', { roots: [] });
+
+  beforeAll(async () => {
+    if (kind === 'vero') {
+      subject = api;
+      ws.extra = [core.path];
+      await api.saveWorkspaces([ws]);
+      id = (await api.repos('c1'))[0]!.id;
+    } else {
+      const fake = new FakeApi();
+      ws.extra = ['/progetti/w1/a'];
+      fake.add(structuredClone(ws), [fakeRepo('a')]);
+      fake.knownRefs = ['refs/remotes/origin/develop'];
+      fake.errors.set('propose', new ApiError('La cartella non si può leggere', 400, 'invalid'));
+      subject = fake;
+      id = 'a';
+    }
+  });
+
+  it('un repository o un workspace sconosciuto dà 404', async () => {
+    expect(await failure(collect(subject.status('c1', '0123456789abcdef')))).toEqual({ status: 404, code: undefined });
+    expect(await failure(subject.log('c1', '0123456789abcdef'))).toEqual({ status: 404, code: undefined });
+    expect(await failure(subject.repos('nessuno'))).toEqual({ status: 404, code: undefined });
+    expect(await failure(collect(subject.status('nessuno')))).toEqual({ status: 404, code: undefined });
+  });
+
+  it('una configurazione non valida dà 400 e non si salva', async () => {
+    for (const wrong of [[ws, ws], [{ ...ws, ticketPattern: '[' }], [{ ...ws, autoFetchMinutes: 0 }]]) {
+      expect(await failure(subject.saveWorkspaces(wrong))).toEqual({ status: 400, code: 'invalid' });
+    }
+    expect(await subject.workspaces()).toEqual([ws]);
+  });
+
+  it('un salvataggio avvisa anche la finestra che lo ha fatto', async () => {
+    const stop = new AbortController();
+    const seen: string[] = [];
+    const reading = (async () => { for await (const event of subject.events(stop.signal)) seen.push(event.type); })().catch(() => {});
+    await vi.waitFor(() => expect(seen).toEqual(['alive']));
+    await subject.saveWorkspaces([ws]);
+    await vi.waitFor(() => expect(seen).toContain('workspaces'));
+    stop.abort();
+    await reading;
+  });
+
+  it('un riferimento che non esiste e una cartella illeggibile danno 400', async () => {
+    expect(await failure(subject.log('c1', id, { ref: 'refs/remotes/origin/inesistente' }))).toEqual({ status: 400, code: 'invalid' });
+    expect((await subject.log('c1', id, { ref: 'refs/remotes/origin/develop' })).more).toBe(false);
+    expect(await failure(subject.propose('/cartella/che/non/esiste'))).toEqual({ status: 400, code: 'invalid' });
+  });
+
+  it('la scelta manuale del branch di integrazione vale solo se il branch esiste', async () => {
+    const [info] = await subject.repos('c1');
+    const read = async (ref: string) => {
+      await subject.saveWorkspaces([{ ...ws, integration: { [info!.path]: ref } }]);
+      return (await collect(subject.status('c1', id)))[0]!.integration;
+    };
+    expect(await read('refs/remotes/origin/inesistente')).toBe('refs/remotes/origin/develop');
+    expect(await read('refs/remotes/origin/develop')).toBe('refs/remotes/origin/develop');
+  });
+
+  it('lo stato dell\'interfaccia si unisce un workspace alla volta', async () => {
+    await subject.saveUi({ active: 'c1', workspaces: { c1: { tabs: ['a'], query: 'x' } } });
+    await subject.saveUi({ workspaces: { c1: { tabs: ['b'] }, c2: { tabs: [] } } });
+    expect(await subject.ui()).toMatchObject({ active: 'c1', workspaces: { c1: { tabs: ['b'] }, c2: { tabs: [] } } });
+    expect(((await subject.ui())['workspaces'] as Record<string, unknown>)['c1']).toEqual({ tabs: ['b'] });
+  });
+});

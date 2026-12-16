@@ -35,6 +35,37 @@ describe('RepoTabs', () => {
     expect(document.activeElement).toBe(page.all('[role=tab][aria-selected=true]')[0]);
   });
 
+  it('della tab attiva si porta in vista tutto, pulsante di chiusura compreso; la Panoramica non scorre', async () => {
+    const shown: Element[] = [];
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value(this: Element) { shown.push(this); } });
+    try {
+      const page = await render(RepoTabs, api);
+      page.store.activate('p2');
+      await page.settle();
+      expect(shown.at(-1)!.querySelector('button[aria-label^=Chiudi]')).not.toBeNull();
+      const overview = page.all('#tab-overview')[0]!;
+      expect(overview.closest('[role=tablist]')).not.toBeNull();
+      expect(overview.closest('.scroller')).toBeNull();
+      expect(shown.at(-1)!.closest('.scroller')).not.toBeNull();
+      // Restringendo la finestra la tab attiva può uscire dalla vista senza che cambi nulla nelle tab.
+      const before = shown.length;
+      window.dispatchEvent(new Event('resize'));
+      expect(shown.length).toBe(before + 1);
+    } finally { delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView; }
+  });
+
+  it('la rotella del mouse scorre le tab; lo zoom con Ctrl e lo scorrimento orizzontale restano al browser', async () => {
+    const page = await render(RepoTabs, api);
+    const scroller = page.all('.scroller')[0]!;
+    let left = 0;
+    Object.defineProperty(scroller, 'scrollLeft', { get: () => left, set: (value: number) => { left = value; } });
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 40 }));
+    expect(left).toBe(40);
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 40, ctrlKey: true }));
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaX: 50, deltaY: 10 }));
+    expect(left).toBe(40);
+  });
+
   it('la barra laterale si chiude e si riapre', async () => {
     const page = await render(RepoTabs, api);
     const toggle = page.all('button[aria-expanded]')[0]!;

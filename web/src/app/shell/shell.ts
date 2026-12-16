@@ -43,10 +43,12 @@ import { WorkspaceTabs } from './workspace-tabs';
         </div>
       </div>
     }
-    @if (store.notice(); as text) {
-      <p class="strip" role="alert">{{ text }} <button type="button" class="button" (click)="store.notice.set(null)">Chiudi</button></p>
-    }
-    <div class="connection" role="status">@if (store.offline() && !api.expired()) { <span>Server non raggiungibile, nuovo tentativo tra poco</span> }</div>
+    <div class="foot">
+      <div class="connection" role="status">@if (store.offline() && !api.expired()) { <span>Server non raggiungibile, nuovo tentativo tra poco</span> }</div>
+      @if (store.notice(); as text) {
+        <p class="strip" role="alert">{{ text }} <button type="button" class="button" (click)="store.notice.set(null)">Chiudi</button></p>
+      }
+    </div>
   `,
   styles: `
     :host { display: flex; flex-direction: column; height: 100vh; }
@@ -61,7 +63,9 @@ import { WorkspaceTabs } from './workspace-tabs';
     #tab-panel h1 { overflow-wrap: anywhere; font-size: 15px; font-weight: 650; }
     #tab-panel h1 .muted { font-weight: 400; }
     .strip { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 14px; border-top: 1px solid var(--bad); background: var(--side); color: var(--bad); overflow-wrap: anywhere; }
-    .connection span { position: fixed; right: 14px; bottom: 14px; padding: 5px 11px; border: 1px solid var(--warn); border-radius: 7px; background: var(--bg); color: var(--warn); }
+    .foot { position: relative; flex: none; }
+    .connection { position: absolute; right: 14px; bottom: calc(100% + 14px); }
+    .connection span { display: block; padding: 5px 11px; border: 1px solid var(--warn); border-radius: 7px; background: var(--bg); color: var(--warn); }
   `,
   host: { '(document:keydown)': 'key($event)', '(window:hashchange)': 'reopened()' },
 })

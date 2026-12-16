@@ -364,6 +364,20 @@ describe('letture', () => {
     expect((await (await api(again)).get('/api/ui')).body).toEqual(state);
     await again.close();
   });
+
+  it('due finestre che salvano insieme non si cancellano lo stato: si uniscono i workspace, uno per uno', async () => {
+    const other = await api(server);
+    await client.put('/api/ui', { futuro: 1, workspaces: { w0: { tabs: ['z'] }, w1: { tabs: ['vecchia'], query: 'x' } } });
+    await Promise.all(Array.from({ length: 10 }, (_, n) => [
+      client.put('/api/ui', { workspaces: { w1: { tabs: [`a${n}`] } } }),
+      other.put('/api/ui', { active: 'w2', workspaces: { w2: { tabs: [`b${n}`] } } }),
+    ]).flat());
+    expect((await client.get('/api/ui')).body).toMatchObject({
+      futuro: 1, active: 'w2', workspaces: { w0: { tabs: ['z'] }, w1: { tabs: ['a9'] }, w2: { tabs: ['b9'] } },
+    });
+    expect((await client.get('/api/ui')).body.workspaces.w1).toEqual({ tabs: ['a9'] });
+    expect((await client.put('/api/ui', { workspaces: ['w1'] })).status).toBe(400);
+  });
 });
 
 describe('stato', () => {

@@ -14,7 +14,7 @@ import { moveFocus, VERTICAL } from './tab-keys';
         #search [value]="store.query()" (input)="store.setQuery(search.value)" (keydown)="searchKey($event)">
       <div class="filters" role="group" aria-label="Filtri">
         @for (filter of filters; track filter.key) {
-          <button type="button" [attr.aria-pressed]="store.filter() === filter.key" (click)="toggle(filter.key)">{{ filter.label }} {{ totals()?.[filter.key] ?? 0 }}</button>
+          <button type="button" [attr.aria-pressed]="store.filter() === filter.key" (click)="toggle(filter.key)"><span>{{ filter.label }}</span> <b>{{ totals()?.[filter.key] ?? 0 }}</b></button>
         }
       </div>
       <ul #list (keydown)="listKey($event)" (focusin)="focused($event)">
@@ -40,15 +40,20 @@ import { moveFocus, VERTICAL } from './tab-keys';
     :host { flex: none; width: 310px; border-right: 1px solid var(--line); background: var(--side); }
     nav { display: flex; flex-direction: column; height: 100%; }
     .field { margin: 10px 14px 0; }
-    .filters { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 14px; }
-    .filters button { padding: 2px 8px; border: 1px solid var(--edge); border-radius: 6px; background: var(--bg); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .filters { display: grid; grid-template-columns: repeat(4, auto); gap: 4px; padding: 8px 14px; }
+    .filters button { display: flex; flex-direction: column-reverse; align-items: center; min-width: 0; padding: 2px 0 3px; border: 1px solid var(--edge); border-radius: 6px; background: var(--bg); font-size: 11px; line-height: 1.25; white-space: nowrap; }
+    .filters b { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
     .filters button:hover { background: var(--select); }
     .filters button[aria-pressed=true] { border-color: var(--accent); background: var(--accent); color: var(--bg); }
     ul { flex: 1; overflow-y: auto; padding-bottom: 10px; }
     .empty { padding: 14px; color: var(--muted); }
     .empty .button { margin-top: 8px; }
     .summary { padding: 8px 14px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
-    @media (max-width: 1250px) { :host { width: 260px; } }
+    @media (max-width: 1250px) {
+      :host { width: 260px; }
+      .filters { gap: 3px; padding: 8px 8px; }
+      .filters button { font-size: 10.5px; }
+    }
   `,
 })
 export class Sidebar {

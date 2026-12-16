@@ -5,27 +5,33 @@ import { Api } from '../core/api';
 import { Store } from '../core/store';
 import { isAbsolutePath } from '../core/workspace-edit';
 
-interface Proposal { ws: Workspace; name: string; chosen: boolean; known: string | null }
+interface Proposal { ws: Workspace; name: string; chosen: boolean; known: string | null; itself: boolean }
 
-/** Propone un workspace per ogni sottocartella con almeno due repository. È la prima schermata, e il dialogo del pulsante +. */
+const parentOf = (folder: string) => /^(.*[^\\/:])[\\/]+[^\\/]+$/.exec(folder)?.[1] ?? null;
+
+/** Il server restituisce il percorso nella forma del sistema: C:\x per c:/x. */
+const comparable = (folder: string) => folder.replace(/[\\/]+/g, '/').toLowerCase();
+
+/** Propone un workspace per ogni sottocartella con almeno due repository, e la cartella stessa se li contiene direttamente. È la prima schermata, e il dialogo del pulsante +. */
 @Component({
   selector: 'app-workspace-setup',
   template: `
     <h1>{{ dialog ? 'Aggiungi workspace' : 'Benvenuto in GitWorkspaces' }}</h1>
     <p>Indica la cartella che contiene i tuoi progetti: GitWorkspaces propone un workspace per ogni sottocartella con almeno due repository.</p>
-    <form (submit)="search($event, folder.value)">
-      <input class="field" name="folder" aria-label="Cartella dei progetti" placeholder="/Users/nome/progetti" autocomplete="off" spellcheck="false"
+    <form (submit)="$event.preventDefault(); search(folder.value)">
+      <input class="field" name="folder" aria-label="Cartella dei progetti" placeholder="/Users/nome/progetti" autocomplete="off" spellcheck="false" [value]="searched()"
         [attr.aria-invalid]="error() ? true : null" aria-describedby="setup-message" #folder>
       <button type="submit" class="button" [class.primary]="!proposals()?.length" [disabled]="busy()">Cerca</button>
     </form>
-    <p id="setup-message" role="status" [class.error]="error()">{{ error() ?? (busy() ? 'Ricerca dei repository…' : empty() ? 'Nessuna sottocartella con almeno due repository.' : '') }}</p>
+    <p id="setup-message" role="status" [class.error]="error()">{{ error() ?? (busy() ? 'Ricerca dei repository…' : empty() ? 'Qui ci sono meno di due repository. Se hai indicato un solo progetto, prova con la cartella che lo contiene.' : '') }}</p>
+    @if (empty() && parent(); as above) { <p><button type="button" class="button above" (click)="search(above)">Cerca in {{ above }}</button></p> }
     @if (proposals(); as list) {
       <ul>
         @for (item of list; track item.ws.id) {
           <li>
             <input type="checkbox" [checked]="item.chosen" [disabled]="item.known !== null" [attr.aria-label]="'Crea ' + item.ws.name" (change)="change(item, { chosen: !item.chosen })">
             <input class="field" name="name" [value]="item.name" [disabled]="!item.chosen" [attr.aria-label]="'Nome del workspace per ' + item.ws.roots[0]" #name (input)="change(item, { name: name.value })">
-            <span class="path">{{ item.ws.roots[0] }} @if (item.known !== null) { <em>già nel workspace {{ item.known }}</em> }</span>
+            <span class="path">{{ item.ws.roots[0] }} @if (item.known !== null) { <em>già nel workspace {{ item.known }}</em> } @else if (item.itself) { <em>questa cartella, con tutti i suoi repository</em> }</span>
           </li>
         }
       </ul>
@@ -38,6 +44,7 @@ interface Proposal { ws: Workspace; name: string; chosen: boolean; known: string
     </div>
   `,
   styles: `
+    .above { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; text-align: left; }
     :host { display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 640px; max-height: 88vh; padding: 20px 22px; }
     h1 { font-size: 18px; font-weight: 650; }
     form { display: flex; gap: 8px; }
@@ -59,19 +66,23 @@ export class WorkspaceSetup {
   protected readonly proposals = signal<readonly Proposal[] | null>(null);
   protected readonly busy = signal(false);
   protected readonly error = signal<string | null>(null);
+  protected readonly searched = signal('');
+  protected readonly parent = computed(() => parentOf(this.searched()));
   protected readonly empty = computed(() => this.proposals()?.length === 0);
   protected readonly chosen = computed(() => this.proposals()?.filter((p) => p.chosen) ?? []);
 
-  protected async search(event: Event, text: string): Promise<void> {
-    event.preventDefault();
-    const folder = text.trim();
+  protected async search(text: string): Promise<void> {
+    const folder = text.trim().replace(/([^\\/:])[\\/]+$/, '$1');
+    this.searched.set(folder);
     this.proposals.set(null);
     if (!isAbsolutePath(folder)) { this.error.set('Scrivi il percorso completo della cartella, senza abbreviazioni come ~.'); return; }
     await this.working(async () => {
       const found = await this.api.propose(folder);
       this.proposals.set(found.map((ws) => {
         const known = this.store.workspaces().find((w) => w.roots.some((root) => ws.roots.includes(root)))?.name ?? null;
-        return { ws, name: ws.name, chosen: known === null, known };
+        const itself = comparable(ws.roots[0]!) === comparable(folder);
+        // Insieme alle sue sottocartelle la cartella ripeterebbe gli stessi repository: la sceglie l'utente.
+        return { ws, name: ws.name, chosen: known === null && (!itself || found.length === 1), known, itself };
       }));
     });
   }

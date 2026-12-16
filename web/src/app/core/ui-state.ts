@@ -1,4 +1,5 @@
 import type { RepoId } from '../../../../shared/api';
+import type { UiChange } from './api';
 import { FILTERS, type RepoFilter } from './repos';
 
 export type Tab = 'overview' | RepoId;
@@ -45,14 +46,8 @@ export function parseUi(raw: unknown): UiState {
   };
 }
 
-/** Riporta sul contenuto già salvato solo ciò che è cambiato qui: un'altra finestra può aver salvato altri workspace. */
-export function mergeUi(saved: unknown, state: UiState, changed: ReadonlySet<string>, general: boolean): Record<string, unknown> {
-  const base = isRecord(saved) ? saved : {};
-  const others = isRecord(base['workspaces']) ? Object.entries(base['workspaces']) : [];
-  const mine = [...changed].flatMap((id) => { const ui = state.workspaces.get(id); return ui ? [[id, ui] as const] : []; });
-  return {
-    ...base,
-    ...(general ? { active: state.active, sidebar: state.sidebar } : {}),
-    workspaces: Object.fromEntries([...others, ...mine]),
-  };
+/** Da mandare al server: solo i workspace cambiati qui, più le voci generali se sono cambiate. */
+export function uiChange(state: UiState, changed: ReadonlySet<string>, general: boolean): UiChange {
+  const workspaces = Object.fromEntries([...changed].flatMap((id) => { const ui = state.workspaces.get(id); return ui ? [[id, ui]] : []; }));
+  return { ...(general ? { active: state.active, sidebar: state.sidebar } : {}), ...(changed.size ? { workspaces } : {}) };
 }
