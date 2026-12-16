@@ -1,9 +1,9 @@
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import type { Operation, RepoInfo, Workspace } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
 import { readDiff } from './read';
-import { git, GitError } from './run';
+import { git, GitError, LOCK_MESSAGE } from './run';
 
 export interface Context {
   repo: RepoInfo;
@@ -104,8 +104,10 @@ async function pathspecOperation(ctx: Context, op: Extract<Operation, { op: 'sta
   const run = (extra: string[], onOutput?: (text: string) => void) =>
     git(ctx.repo.path, ['--literal-pathspecs', ...args, ...extra, '--pathspec-from-file=-', '--pathspec-file-nul'], { mode: 'write', input, signal: ctx.signal, onOutput });
   if (!staging) {
-    const conflicted = await git(ctx.repo.path, ['--literal-pathspecs', 'ls-files', '-u', '-z', '--', ...op.paths]);
-    const names = unmergedNames(conflicted);
+    // Niente percorsi sulla riga di comando: i limiti degli argomenti (circa 32 000 caratteri su Windows) si superano con poche centinaia di file.
+    const asked = op.paths.map((p) => p.replace(/\/+$/, ''));
+    const names = unmergedNames(await git(ctx.repo.path, ['ls-files', '-u', '-z']))
+      .filter((name) => asked.some((p) => name === p || name.startsWith(`${p}/`)));
     if (names.length) return invalid(`Il file è in conflitto (${names.join(', ')}): toglierlo dallo stage perderebbe il conflitto. Risolvilo e mettilo in stage, oppure annulla il merge`);
   }
   try {
@@ -194,16 +196,31 @@ function unmergedNames(output: string): string[] {
 
 /** Solo ciò che git scrive di suo: l'output di un hook può contenere qualunque frase, quindi non decide nulla. */
 async function commitFailure(repo: RepoInfo, stderr: string): Promise<GitError> {
-  const lock = /Unable to create '([^']+\.lock)': File exists/.exec(stderr)?.[1];
+  const lock = LOCK_MESSAGE.exec(stderr)?.[1];
   if (lock && await exists(lock)) {
     return new GitError('locked', 'Un altro processo git sta usando il repository: attendi che finisca e riprova', stderr);
   }
   let signing = false;
   try { signing = (await git(repo.path, ['config', '--type=bool', '--get', 'commit.gpgsign'])).trim() === 'true'; } catch { /* non impostato */ }
-  if (signing && /^fatal: failed to write commit object/m.test(stderr) && /^error: .*(?:sign|key|agent)/im.test(stderr)) {
+  const failedToSign = /^fatal: failed to write commit object/m.test(stderr) && /^error: .*(?:sign|key|agent)/im.test(stderr);
+  const noSshKey = /^fatal: either user\.signingkey or gpg\.ssh\.defaultKeyCommand needs to be configured/m.test(stderr);
+  if (signing && (failedToSign || noSshKey)) {
     return new GitError('auth', 'La firma del commit non è riuscita: controlla la chiave di firma (GPG o SSH) e riprova', stderr);
   }
   return new GitError('failed', 'Il commit non è riuscito: leggi l\'output di git qui sopra (un hook potrebbe averlo rifiutato)', stderr);
+}
+
+const words = (output: string) => output.trim().split(/\s+/).filter(Boolean);
+
+/** Il commit in cima a HEAD è quello che abbiamo chiesto noi: stessi genitori e stesso messaggio dopo la pulizia. */
+async function isOurs(repo: RepoInfo, expectedParents: string[], message: string): Promise<boolean> {
+  try {
+    const [, ...parents] = words(await git(repo.path, ['rev-list', '--parents', '-n1', 'HEAD']));
+    if (parents.length !== expectedParents.length || parents.some((p, i) => p !== expectedParents[i])) return false;
+    const wanted = await git(repo.path, ['stripspace'], { input: message });
+    const actual = await git(repo.path, ['log', '-1', '--format=%B', 'HEAD']);
+    return actual.trimEnd() === wanted.trimEnd();
+  } catch { return false; }
 }
 
 async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commit' }>): Promise<string> {
@@ -212,10 +229,15 @@ async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commi
   const conflicted = unmergedNames(await git(repo.path, ['ls-files', '-u', '-z']));
   if (conflicted.length) return invalid(`Ci sono file in conflitto (${conflicted.join(', ')}): risolvili e mettili in stage prima del commit`);
   const before = await headOf(repo.path);
+  let expectedParents: string[] = before === null ? [] : [before];
   if (op.amend) {
     if (before === null) return invalid('Non c\'è ancora nessun commit da correggere');
     if (merging) return invalid('Durante un merge non si può correggere l\'ultimo commit: concludi prima il merge');
-  } else if (!merging) {
+    expectedParents = words(await git(repo.path, ['rev-list', '--parents', '-n1', before])).slice(1);
+  } else if (merging) {
+    const heads = await readFile(join((await repoPaths(repo.path)).gitDir, 'MERGE_HEAD'), 'utf8').catch(() => '');
+    expectedParents = [...expectedParents, ...words(heads)];
+  } else {
     // Concludere un merge è lecito anche senza differenze; altrimenti serve almeno una modifica in stage.
     const staged = await git(repo.path, ['diff', '--cached', '--name-only', '--ignore-submodules=none', '-z']);
     if (staged === '') return invalid('Non c\'è nulla in stage');
@@ -236,6 +258,9 @@ async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commi
     const after = await headOf(repo.path);
     if (after === null || after === before) {
       throw error.code === 'cancelled' ? error : await commitFailure(repo, error.stderr);
+    }
+    if (!(await isOurs(repo, expectedParents, op.message))) {
+      throw new GitError('stale', 'Un altro programma ha creato un commit nel frattempo: nulla di ciò che hai preparato è stato committato. Ricarica lo stato e riprova', error.stderr);
     }
     interruptedHook = true;
   }

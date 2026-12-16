@@ -74,8 +74,11 @@ function buildEnv(mode: 'read' | 'write'): NodeJS.ProcessEnv {
   return env;
 }
 
+/** Il messaggio di git quando un file di blocco esiste già; il gruppo è il percorso del blocco. */
+export const LOCK_MESSAGE = /Unable to create '(.*\.lock)': File exists/;
+
 function classify(stderr: string): ErrorCode {
-  if (/Unable to create '.*\.lock': File exists/.test(stderr)) return 'locked';
+  if (LOCK_MESSAGE.test(stderr)) return 'locked';
   if (/Permission denied \(|Authentication failed|could not read Username|gpg failed to sign/i.test(stderr)) return 'auth';
   return 'failed';
 }

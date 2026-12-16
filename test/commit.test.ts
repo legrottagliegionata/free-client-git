@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -644,6 +645,116 @@ describe('commit, esiti veri', () => {
   });
 });
 
+
+describe('commit, di chi è davvero', () => {
+  const commitOf = (repo: TestRepo, message: string) =>
+    repo.git('commit-tree', repo.git('rev-parse', 'HEAD^{tree}').trim(), '-p', 'HEAD', '-m', message).trim();
+
+  it.skipIf(IS_WINDOWS)('un altro processo che sposta HEAD durante l\'hook non fa risultare nostro il suo commit', async () => {
+    const repo = await fresh();
+    hook(repo, 'pre-commit', 'echo avviato >&2; sleep 2');
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    let moved = false;
+    const lines = await run(repo, { op: 'commit', message: 'nostro', amend: false }, (line) => {
+      if (line.type === 'output' && line.text.includes('avviato') && !moved) {
+        moved = true;
+        repo.git('update-ref', 'HEAD', commitOf(repo, 'altrui'));
+      }
+    });
+    const end = last(lines);
+    expect(end).toMatchObject({ ok: false, code: 'stale' });
+    expect(end.message).toMatch(/altro programma/);
+    expect(repo.git('log', '-1', '--format=%s').trim()).toBe('altrui');
+    expect(staged(repo)).toEqual(['a.txt']);
+  });
+
+  it.skipIf(IS_WINDOWS)('un hook che fa un commit per conto suo e poi fallisce non dà un esito positivo', async () => {
+    const repo = await fresh();
+    hook(repo, 'pre-commit', 'C=$(git commit-tree "$(git rev-parse \'HEAD^{tree}\')" -p HEAD -m dalhook) && git update-ref HEAD "$C"; exit 1');
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    const end = last(await run(repo, { op: 'commit', message: 'nostro', amend: false }));
+    expect(end).toMatchObject({ ok: false, code: 'stale' });
+    expect(repo.git('log', '-1', '--format=%s').trim()).toBe('dalhook');
+    expect(staged(repo)).toEqual(['a.txt']);
+  });
+
+  it.skipIf(IS_WINDOWS)('cancel durante un hook finale dopo la conclusione di un merge: il commit è nostro', async () => {
+    const repo = await fresh();
+    repo.git('checkout', '-q', '-b', 'altro');
+    repo.commit('altro', { 'o.txt': 'o\n' });
+    repo.git('checkout', '-q', 'main');
+    repo.commit('principale', { 'p.txt': 'p\n' });
+    repo.git('merge', '--no-commit', '--no-ff', 'altro');
+    hook(repo, 'post-commit', 'echo finale >&2; sleep 5');
+    let job = '';
+    const end = last(await run(repo, { op: 'commit', message: 'concludi', amend: false }, (line) => {
+      if (line.type === 'start') job = line.job;
+      if (line.type === 'output' && line.text.includes('finale')) void client.post('/api/cancel', { job });
+    }));
+    expect(end).toMatchObject({ ok: true });
+    expect(repo.git('rev-list', '--parents', '-n1', 'HEAD').trim().split(' ')).toHaveLength(3);
+  });
+
+  it.skipIf(IS_WINDOWS)('una firma SSH senza user.signingkey dà "auth"', async () => {
+    const repo = await fresh();
+    repo.git('config', 'gpg.format', 'ssh');
+    repo.git('config', 'commit.gpgsign', 'true');
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    const before = snapshot(repo);
+    expect(last(await run(repo, { op: 'commit', message: 'x', amend: false }))).toMatchObject({ ok: false, code: 'auth' });
+    expect(snapshot(repo)).toEqual(before);
+  });
+
+  it.skipIf(IS_WINDOWS)('un repository con un apostrofo nel percorso: l\'index bloccato dà "locked"', async () => {
+    const dir = join(base, "l'apostrofo");
+    mkdirSync(dir);
+    extraPaths.push(dir);
+    const g = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+    g('init', '-q', '--initial-branch', 'main');
+    g('config', 'user.name', 'Prova');
+    g('config', 'user.email', 'prova@example.com');
+    g('config', 'commit.gpgsign', 'false');
+    writeFileSync(join(dir, 'a.txt'), 'a\n');
+    g('add', 'a.txt');
+    repos.push({ path: dir } as TestRepo);
+    await publish();
+    const lock = join(dir, '.git', 'index.lock');
+    writeFileSync(lock, '');
+    try {
+      expect(last(await run(dir, { op: 'commit', message: 'x', amend: false }))).toMatchObject({ ok: false, code: 'locked' });
+      expect(last(await run(dir, { op: 'stage', paths: ['a.txt'] }))).toMatchObject({ ok: false, code: 'locked' });
+    } finally { rmSync(lock, { force: true }); }
+  });
+
+  it('togliere dallo stage migliaia di percorsi non dipende dal limite degli argomenti', async () => {
+    const repo = await fresh();
+    repo.write('vero.txt', 'v\n');
+    repo.git('add', 'vero.txt');
+    const paths = Array.from({ length: 2600 }, (_, i) => `cartella-con-un-nome-molto-lungo-${'x'.repeat(250)}/file-${i}.txt`);
+    expect(last(await run(repo, { op: 'unstage', paths: [...paths, 'vero.txt'] }))).toMatchObject({ ok: true });
+    expect(staged(repo)).toEqual([]);
+  });
+
+  it('unstage di una cartella che contiene un file in conflitto dà "invalid"', async () => {
+    const repo = await fresh();
+    repo.commit('base', { 'dir/conflitto.txt': 'base\n' });
+    repo.git('checkout', '-q', '-b', 'altro');
+    repo.commit('altro', { 'dir/conflitto.txt': 'altro\n' });
+    repo.git('checkout', '-q', 'main');
+    repo.commit('principale', { 'dir/conflitto.txt': 'principale\n' });
+    try { repo.git('merge', 'altro'); } catch { /* il conflitto è voluto */ }
+    const before = snapshot(repo);
+    for (const path of ['dir', 'dir/']) {
+      expect(last(await run(repo, { op: 'unstage', paths: [path] }))).toMatchObject({ ok: false, code: 'invalid' });
+    }
+    expect(last(await run(repo, { op: 'unstage', paths: ['README.md'] }))).toMatchObject({ ok: true });
+    expect(snapshot(repo)).toEqual(before);
+  });
+});
+
 function hook(repo: TestRepo, name: string, body: string): void {
   const dir = join(repo.path, '.git', 'hooks');
   mkdirSync(dir, { recursive: true });
@@ -829,6 +940,6 @@ describe('chiusura', () => {
     await new Promise((r) => setTimeout(r, 600));
     expect(own.jobs()).toBe(0);
     expect(repo.git('rev-parse', 'HEAD').trim()).toBe(afterClose);
-    expect([head, afterClose]).toContain(afterClose);
+    expect(repo.git('log', '-1', '--format=%s').trim()).toBe(afterClose === head ? 'iniziale' : 'tardivo');
   });
 });
