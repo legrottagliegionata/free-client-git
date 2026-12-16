@@ -1,2 +1,6 @@
+# Solo esbuild ha bisogno del proprio script di installazione; gli altri sono acceleratori facoltativi della build di Angular.
 allowBuilds:
   esbuild: true
+  '@parcel/watcher': false
+  lmdb: false
+  msgpackr-extract: false

@@ -1,0 +1,107 @@
+import { FakeApi, repo, workspace } from '../testing/fake-api';
+import { cleanup, render, textOf } from '../testing/render';
+import { Shell } from './shell';
+
+describe('Shell', () => {
+  let api: FakeApi;
+  beforeEach(() => {
+    api = new FakeApi();
+    api.add(workspace('w1'), [repo('a'), repo('b')]);
+    api.add(workspace('w2'), [repo('x')]);
+    api.saved = { workspaces: { w1: { tabs: ['a', 'b'], active: 'b' } } };
+  });
+  afterEach(cleanup);
+
+  it('Cmd+W e Option+W chiudono la tab attiva e annullano l\'azione del browser; sulla Panoramica la annullano soltanto', async () => {
+    const page = await render(Shell, api);
+    // Con Option il carattere è un altro: conta il tasto fisico.
+    expect((await page.key(document.body, { code: 'KeyW', key: 'w', metaKey: true })).defaultPrevented).toBe(true);
+    expect(page.store.tabs()).toEqual(['a']);
+    expect((await page.key(document.body, { code: 'KeyW', key: '∑', altKey: true })).defaultPrevented).toBe(true);
+    expect([page.store.tabs(), page.store.activeTab()]).toEqual([[], 'overview']);
+    expect((await page.key(document.body, { code: 'KeyW', key: 'w', metaKey: true })).defaultPrevented).toBe(true);
+    expect((await page.key(document.body, { code: 'KeyW', key: 'w', ctrlKey: true })).defaultPrevented).toBe(true);
+    expect(page.store.activeTab()).toBe('overview');
+  });
+
+  it('tenere premuto Cmd+W chiude una tab sola', async () => {
+    const page = await render(Shell, api);
+    await page.key(document.body, { code: 'KeyW', metaKey: true });
+    expect((await page.key(document.body, { code: 'KeyW', metaKey: true, repeat: true })).defaultPrevented).toBe(true);
+    expect(page.store.tabs()).toEqual(['a']);
+  });
+
+  it('Cmd+numero e Option+numero cambiano workspace; Option+frecce cambiano tab', async () => {
+    const page = await render(Shell, api);
+    await page.key(document.body, { code: 'Digit2', metaKey: true });
+    expect(page.store.active()?.id).toBe('w2');
+    await page.key(document.body, { code: 'Digit1', altKey: true });
+    expect(page.store.active()?.id).toBe('w1');
+    await page.key(document.body, { code: 'ArrowRight', altKey: true });
+    expect(page.store.activeTab()).toBe('overview');
+    await page.key(document.body, { code: 'ArrowLeft', altKey: true });
+    expect(page.store.activeTab()).toBe('b');
+    await page.key(document.body, { code: 'ArrowLeft', altKey: true, shiftKey: true });
+    expect(page.store.tabs()).toEqual(['b', 'a']);
+  });
+
+  it('mentre si scrive, Option resta al testo', async () => {
+    const page = await render(Shell, api);
+    const search = page.all('input[type=search]')[0]!;
+    for (const code of ['ArrowLeft', 'Digit2']) expect((await page.key(search, { code, altKey: true })).defaultPrevented).toBe(false);
+    expect([page.store.active()?.id, page.store.activeTab()]).toEqual(['w1', 'b']);
+  });
+
+  it('Cmd+T porta alla ricerca, anche con la barra laterale chiusa', async () => {
+    const page = await render(Shell, api);
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyT', metaKey: true, bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(page.all('input[type=search]')[0]);
+    page.store.setSidebar(false);
+    await page.settle();
+    expect(page.all('input[type=search]').length).toBe(0);
+    expect((await page.key(document.body, { code: 'KeyT', metaKey: true })).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(page.all('input[type=search]')[0]);
+  });
+
+  it('con un dialogo aperto le scorciatoie non agiscono sotto, ma la finestra non si chiude', async () => {
+    const page = await render(Shell, api);
+    await page.click(page.byText('button', 'Impostazioni'));
+    expect(page.all('[role=dialog]').length).toBe(1);
+    expect((await page.key(page.all('[role=dialog]')[0]!, { code: 'KeyW', metaKey: true })).defaultPrevented).toBe(true);
+    expect(page.store.tabs()).toEqual(['a', 'b']);
+  });
+
+  it('con la sessione scaduta dice di riaprire GitWorkspaces dalla sua icona', async () => {
+    const page = await render(Shell, api);
+    api.expired.set(true);
+    await page.settle();
+    expect(textOf(page.el)).toContain('Riapri GitWorkspaces dalla sua icona');
+    expect(page.all('[role=tab]').length).toBe(0);
+  });
+
+  it('senza workspace parte dalla configurazione guidata', async () => {
+    api.list = [];
+    const page = await render(Shell, api);
+    expect(page.all('input[name=folder]').length).toBe(1);
+    expect(page.all('[role=tablist]').length).toBe(0);
+  });
+
+  it('il server che non risponde si segnala con un avviso', async () => {
+    const page = await render(Shell, api);
+    expect(textOf(page.el)).not.toContain('Server non raggiungibile');
+    api.down = true;
+    api.drop();
+    await page.settle();
+    expect(textOf(page.all('[role=status]').find((e) => textOf(e).includes('Server non raggiungibile')))).toBeTruthy();
+    expect(page.all('[role=tab]').length).toBeGreaterThan(0);
+  });
+
+  it('se l\'avvio non riesce mostra il motivo e permette di riprovare', async () => {
+    api.down = true;
+    const page = await render(Shell, api);
+    expect(textOf(page.el)).toContain('non risponde');
+    api.down = false;
+    await page.click(page.byText('button', 'Riprova'));
+    expect(page.all('[role=tab]').length).toBeGreaterThan(0);
+  });
+});

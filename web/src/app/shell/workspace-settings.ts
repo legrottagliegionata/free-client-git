@@ -1,0 +1,347 @@
+import { LiveAnnouncer } from '@angular/cdk/a11y';
+import { DialogRef } from '@angular/cdk/dialog';
+import { CdkDrag, CdkDragHandle, CdkDropList, moveItemInArray, type CdkDragDrop } from '@angular/cdk/drag-drop';
+import { afterNextRender, Component, computed, ElementRef, inject, Injector, signal } from '@angular/core';
+import type { RepoInfo, Workspace } from '../../../../shared/api';
+import { Api, ApiError } from '../core/api';
+import { placesOf } from '../core/repos';
+import { Store } from '../core/store';
+import { applyEdit, EditConflict, isAbsolutePath, type EditField, type WorkspaceEdit } from '../core/workspace-edit';
+
+const REMOTES = 'refs/remotes/';
+const MAX_MINUTES = 1440;
+const DEFAULT_MINUTES = 15;
+
+type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${string}`;
+
+/**
+ * Impostazioni del workspace attivo. Si tiene solo ciò che l'utente ha cambiato e al salvataggio lo si riporta
+ * sulla configurazione appena riletta: così i campi non mostrati e le modifiche di un'altra finestra restano.
+ */
+@Component({
+  selector: 'app-workspace-settings',
+  imports: [CdkDrag, CdkDragHandle, CdkDropList],
+  template: `
+    <h1 id="settings-title">Impostazioni di {{ base().name }}</h1>
+    <form (submit)="$event.preventDefault(); save()">
+      <div class="pair">
+        <label>Nome
+          <input class="field" name="name" [value]="value('name')" [attr.aria-invalid]="problems().has('name') ? true : null" #name (input)="set('name', name.value)">
+          @if (problems().get('name'); as text) { <span class="error">{{ text }}</span> }
+        </label>
+        @if (count() > 1) {
+          <label class="position">Posizione
+            <select class="select" name="position" #place (change)="position.set(+place.value)">
+              @for (n of places(); track n) { <option [value]="n" [selected]="n === (position() ?? index())">{{ n + 1 }} di {{ count() }}</option> }
+            </select>
+          </label>
+        }
+      </div>
+
+      <fieldset>
+        <legend>Cartelle in cui cercare i repository</legend>
+        <ul>
+          @for (root of value('roots'); track root) {
+            <li><span class="path">{{ root }}</span> <button type="button" class="button" [attr.aria-label]="'Togli la cartella ' + root" (click)="removeRoot(root)">Togli</button></li>
+          }
+        </ul>
+        <div class="add">
+          <input class="field" name="root" aria-label="Percorso di una cartella da aggiungere" placeholder="Percorso completo di una cartella" autocomplete="off" spellcheck="false"
+            #root (keydown.enter)="$event.preventDefault(); addRoot(root)">
+          <button type="button" class="button" (click)="addRoot(root)">Aggiungi cartella</button>
+        </div>
+        @if (problems().get('roots'); as text) { <p class="error" role="status">{{ text }}</p> }
+      </fieldset>
+
+      <fieldset>
+        <legend>Repository</legend>
+        <p class="muted">L’ordine vale per la barra laterale e per i ticket: metti prima i repository da cui gli altri dipendono. Il branch di integrazione si scrive solo se quello automatico non va bene.</p>
+        <ul class="repos" cdkDropList (cdkDropListDropped)="drop($event)">
+          @for (repo of units(); track repo.id; let first = $first; let last = $last) {
+            <li cdkDrag cdkDragLockAxis="y">
+              <span class="handle" cdkDragHandle aria-hidden="true">⠿</span>
+              <span class="what"><span class="name" [title]="repo.path">{{ repo.name }}</span> <span class="muted">{{ distinct().get(repo.id) }}</span></span>
+              <input class="field" name="integration" autocomplete="off" spellcheck="false" [value]="integration(repo)" [placeholder]="automatic(repo)"
+                [attr.aria-label]="'Branch di integrazione di ' + repo.name" [attr.aria-invalid]="problem(repo) ? true : null" #ref (input)="setIntegration(repo, ref.value)">
+              <button type="button" class="icon" data-move="up" [attr.aria-label]="'Sposta in su ' + repo.name" [attr.aria-disabled]="first ? true : null" (click)="move(repo, -1, $event)">↑</button>
+              <button type="button" class="icon" data-move="down" [attr.aria-label]="'Sposta in giù ' + repo.name" [attr.aria-disabled]="last ? true : null" (click)="move(repo, 1, $event)">↓</button>
+              <button type="button" class="button" [attr.aria-label]="'Escludi ' + repo.name" (click)="exclude(repo)">Escludi</button>
+              @if (problem(repo); as text) { <span class="error wide">{{ text }}</span> }
+            </li>
+          }
+        </ul>
+        @if (value('excluded').length) {
+          <h2>Esclusi</h2>
+          <ul>
+            @for (path of value('excluded'); track path) {
+              <li><span class="path">{{ path }}</span> <button type="button" class="button" [attr.aria-label]="'Riprendi ' + path" (click)="include(path)">Riprendi</button></li>
+            }
+          </ul>
+        }
+      </fieldset>
+
+      <div class="pair">
+        <label>Espressione per riconoscere i ticket nei nomi dei branch
+          <input class="field mono" name="ticketPattern" autocomplete="off" spellcheck="false" [value]="value('ticketPattern')"
+            [attr.aria-invalid]="problems().has('ticketPattern') ? true : null" #pattern (input)="set('ticketPattern', pattern.value)">
+          @if (problems().get('ticketPattern'); as text) { <span class="error">{{ text }}</span> }
+        </label>
+      </div>
+
+      <div class="fetch">
+        <label class="check"><input type="checkbox" name="autoFetch" [checked]="value('autoFetchMinutes') !== null" #periodic (change)="set('autoFetchMinutes', periodic.checked ? defaultMinutes : null)"> Fetch periodico</label>
+        @if (value('autoFetchMinutes') !== null) {
+          <label class="check">ogni <input type="number" class="field" name="minutes" min="1" [max]="maxMinutes" [value]="value('autoFetchMinutes')"
+            [attr.aria-invalid]="problems().has('minutes') ? true : null" #minutes (input)="set('autoFetchMinutes', minutes.value === '' ? 0 : +minutes.value)"> minuti</label>
+        }
+        @if (problems().get('minutes'); as text) { <span class="error">{{ text }}</span> }
+      </div>
+    </form>
+
+    @if (conflict(); as found) {
+      <div class="bar" role="alert"><p>{{ found.message }}</p>
+        <button type="button" class="button" (click)="keepTheirs(found)">Tieni quelle</button>
+        <button type="button" class="button" (click)="keepMine(found)">Usa le mie</button></div>
+    } @else if (failure(); as text) {
+      <div class="bar" role="alert"><p>{{ text }}</p></div>
+    } @else if (leaving()) {
+      <div class="bar" role="alert"><p>Ci sono modifiche non salvate.</p>
+        <button type="button" class="button" (click)="dialog.close()">Scarta le modifiche</button></div>
+    }
+    <div class="actions">
+      <button type="button" class="button" (click)="cancel()">Annulla</button>
+      <button type="button" class="button primary" [disabled]="busy()" (click)="save()">Salva</button>
+    </div>
+  `,
+  styles: `
+    :host { display: flex; flex-direction: column; max-height: 88vh; }
+    h1 { padding: 16px 20px 10px; font-size: 17px; font-weight: 650; overflow-wrap: anywhere; }
+    h2 { margin-top: 12px; font-size: 12px; font-weight: 600; color: var(--muted); }
+    form { display: flex; flex: 1; flex-direction: column; gap: 18px; min-height: 0; overflow-y: auto; padding: 4px 20px 18px; }
+    fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+    legend, label { font-weight: 600; }
+    legend { padding: 0; margin-bottom: 4px; }
+    .pair { display: flex; gap: 14px; }
+    .pair label { display: flex; flex: 1; flex-direction: column; gap: 4px; }
+    .pair .position { flex: none; }
+    .field, .select, .error { font-weight: 400; }
+    .mono { font-family: var(--mono); font-size: 12px; }
+    li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); background: var(--bg); }
+    .path { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .add { display: flex; gap: 8px; margin-top: 8px; }
+    .add .field { flex: 1; min-width: 0; }
+    .repos { margin-top: 8px; border-top: 1px solid var(--line); }
+    .repos .field { width: 190px; }
+    .handle { width: 18px; text-align: center; color: var(--muted); cursor: grab; }
+    .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .name { margin-right: 6px; font-weight: 550; }
+    .wide { flex-basis: 100%; padding-left: 26px; }
+    .fetch { display: flex; align-items: center; gap: 12px; min-height: 30px; }
+    .check { display: flex; align-items: center; gap: 7px; }
+    .check .field { width: 76px; }
+    .bar { display: flex; align-items: center; gap: 8px; padding: 9px 20px; border-top: 1px solid var(--bad); background: var(--side); }
+    .bar p { flex: 1; color: var(--bad); overflow-wrap: anywhere; }
+    .actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); }
+  `,
+  host: { '(keydown.escape)': 'cancel()' },
+})
+export class WorkspaceSettings {
+  protected readonly dialog = inject(DialogRef);
+  private readonly store = inject(Store);
+  private readonly api = inject(Api);
+  private readonly announcer = inject(LiveAnnouncer);
+  private readonly injector = inject(Injector);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
+
+  /** Il workspace come l'utente lo ha visto: serve a riconoscere ciò che un'altra finestra ha cambiato. */
+  protected readonly base = signal<Workspace>(this.store.active()!);
+  private readonly edit = signal<WorkspaceEdit>({});
+  protected readonly position = signal<number | null>(null);
+  private readonly repos = computed(() => this.store.repos().filter((r) => r.main === null));
+
+  protected readonly count = computed(() => this.store.workspaces().length);
+  protected readonly places = computed(() => this.store.workspaces().map((_, n) => n));
+  protected readonly index = computed(() => this.store.workspaces().findIndex((w) => w.id === this.base().id));
+  protected readonly distinct = computed(() => placesOf(this.repos()));
+  /** Percorsi nell'ordine scelto qui; null finché l'utente non sposta nulla. Un repository arrivato dopo va in fondo. */
+  private readonly sequence = signal<readonly string[] | null>(null);
+  private readonly arranged = computed(() => {
+    const sequence = this.sequence();
+    if (!sequence) return this.repos();
+    const rank = new Map(sequence.map((path, n) => [path, n]));
+    return this.repos().toSorted((a, b) => (rank.get(a.path) ?? sequence.length) - (rank.get(b.path) ?? sequence.length));
+  });
+  protected readonly units = computed(() => this.arranged().filter((r) => !this.value('excluded').includes(r.path)));
+
+  protected readonly problems = signal<ReadonlyMap<Problem, string>>(new Map());
+  protected readonly conflict = signal<EditConflict | null>(null);
+  protected readonly failure = signal<string | null>(null);
+  protected readonly leaving = signal(false);
+  protected readonly busy = signal(false);
+  protected readonly defaultMinutes = DEFAULT_MINUTES;
+  protected readonly maxMinutes = MAX_MINUTES;
+
+  protected value<F extends Exclude<EditField, 'integration'>>(field: F): Workspace[F] {
+    const edit = this.edit();
+    return (field in edit ? edit[field] : this.base()[field]) as Workspace[F];
+  }
+
+  protected set<F extends EditField>(field: F, value: WorkspaceEdit[F]): void {
+    this.leaving.set(false);
+    this.edit.update(({ [field]: _, ...others }) => (
+      // Tornare al valore di partenza non è una modifica.
+      JSON.stringify(value) === JSON.stringify(this.base()[field]) ? others : { ...others, [field]: value }
+    ));
+  }
+
+  // --- Cartelle
+
+  protected removeRoot(root: string): void { this.set('roots', this.value('roots').filter((r) => r !== root)); }
+
+  protected async addRoot(field: HTMLInputElement): Promise<void> {
+    const root = field.value.trim();
+    if (!root) return;
+    const problem = (text: string | null) => this.note('roots', text);
+    if (!isAbsolutePath(root)) { problem('Scrivi il percorso completo della cartella, senza abbreviazioni come ~.'); return; }
+    // Una cartella sbagliata darebbe solo un elenco vuoto, senza dire perché.
+    try { await this.api.propose(root); } catch (error) { problem(error instanceof Error ? error.message : String(error)); return; }
+    problem(null);
+    if (!this.value('roots').includes(root)) this.set('roots', [...this.value('roots'), root]);
+    field.value = '';
+  }
+
+  // --- Repository
+
+  protected exclude(repo: RepoInfo): void { this.set('excluded', [...this.value('excluded'), repo.path]); }
+  protected include(path: string): void { this.set('excluded', this.value('excluded').filter((p) => p !== path)); }
+
+  protected drop(event: CdkDragDrop<unknown>): void { this.arrange(event.previousIndex, event.currentIndex); }
+
+  protected move(repo: RepoInfo, by: 1 | -1, event: Event): void {
+    const from = this.units().indexOf(repo);
+    const to = from + by;
+    if (to < 0 || to >= this.units().length) return;
+    this.arrange(from, to);
+    void this.announcer.announce(`${repo.name}, posizione ${to + 1} di ${this.units().length}`);
+    // Spostare la riga nella pagina fa perdere il fuoco al suo pulsante.
+    const button = event.currentTarget as HTMLElement;
+    afterNextRender({ write: () => button.focus() }, { injector: this.injector });
+  }
+
+  private arrange(from: number, to: number): void {
+    const units = [...this.units()];
+    moveItemInArray(units, from, to);
+    const hidden = this.arranged().filter((r) => !units.includes(r));
+    const paths = [...units, ...hidden].map((r) => r.path);
+    this.sequence.set(paths);
+    // I percorsi non presenti adesso (disco scollegato, repository esclusi) restano in fondo invece di sparire.
+    this.set('order', [...paths, ...this.base().order.filter((path) => !paths.includes(path))]);
+  }
+
+  protected integration(repo: RepoInfo): string {
+    const edited = this.edit().integration ?? {};
+    const ref = repo.path in edited ? edited[repo.path] : this.base().integration[repo.path];
+    return ref?.startsWith(REMOTES) ? ref.slice(REMOTES.length) : ref ?? '';
+  }
+
+  protected setIntegration(repo: RepoInfo, text: string): void {
+    this.note(`integration:${repo.path}`, null);
+    const { [repo.path]: _, ...others } = this.edit().integration ?? {};
+    const name = text.trim();
+    const ref = name === '' ? null : name.startsWith(REMOTES) ? name : `${REMOTES}${name}`;
+    const changed = ref === (this.base().integration[repo.path] ?? null) ? others : { ...others, [repo.path]: ref };
+    this.leaving.set(false);
+    this.edit.update(({ integration: __, ...rest }) => (Object.keys(changed).length ? { ...rest, integration: changed } : rest));
+  }
+
+  /** Il branch in uso adesso, che senza scelta manuale è quello automatico. */
+  protected automatic(repo: RepoInfo): string {
+    const ref = this.store.status().get(repo.id)?.integration;
+    return ref ? ref.slice(REMOTES.length) : 'nessuno';
+  }
+
+  protected problem(repo: RepoInfo): string | undefined { return this.problems().get(`integration:${repo.path}`); }
+
+  // --- Salvataggio
+
+  protected cancel(): void {
+    if (this.leaving() || (!Object.keys(this.edit()).length && this.position() === null)) this.dialog.close();
+    else this.leaving.set(true);
+  }
+
+  protected async save(): Promise<void> {
+    if (this.busy()) return;
+    this.busy.set(true);
+    this.leaving.set(false);
+    this.failure.set(null);
+    this.conflict.set(null);
+    try {
+      this.problems.set(await this.check());
+      if (this.problems().size) {
+        afterNextRender({ write: () => this.host.nativeElement.querySelector<HTMLElement>('[aria-invalid=true]')?.focus() }, { injector: this.injector });
+        return;
+      }
+      const base = this.base();
+      const [edit, position] = [this.tidy(), this.position()];
+      if (Object.keys(edit).length || position !== null) {
+        await this.store.updateWorkspaces((fresh) => {
+          const mine = fresh.find((w) => w.id === base.id);
+          if (!mine) throw new Error('Questo workspace non esiste più: è stato tolto da un’altra finestra.');
+          const next = applyEdit(mine, base, edit);
+          if (position === null) return fresh.map((w) => (w === mine ? next : w));
+          return fresh.filter((w) => w !== mine).toSpliced(position, 0, next);
+        });
+      }
+      this.dialog.close();
+    } catch (error) {
+      if (error instanceof EditConflict) this.conflict.set(error);
+      else this.failure.set(error instanceof Error ? error.message : String(error));
+    } finally { this.busy.set(false); }
+  }
+
+  private tidy(): WorkspaceEdit {
+    const edit = this.edit();
+    return edit.name === undefined ? edit : { ...edit, name: edit.name.trim() };
+  }
+
+  protected keepMine(conflict: EditConflict): Promise<void> {
+    this.base.set(conflict.fresh);
+    return this.save();
+  }
+
+  protected keepTheirs(conflict: EditConflict): void {
+    this.base.set(conflict.fresh);
+    this.conflict.set(null);
+    this.edit.update((edit) => Object.fromEntries(Object.entries(edit).filter(([field]) => !conflict.fields.includes(field as EditField))));
+    if (conflict.fields.includes('order')) this.sequence.set(conflict.fresh.order);
+  }
+
+  private async check(): Promise<Map<Problem, string>> {
+    const problems = new Map<Problem, string>();
+    if (!this.value('name').trim()) problems.set('name', 'Il nome serve a riconoscere il workspace.');
+    if (!this.value('roots').length && !this.base().extra.length) problems.set('roots', 'Serve almeno una cartella.');
+    try { new RegExp(this.value('ticketPattern')); } catch { problems.set('ticketPattern', 'L’espressione non è valida.'); }
+    const minutes = this.value('autoFetchMinutes');
+    if (minutes !== null && !(Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_MINUTES)) {
+      problems.set('minutes', `Scrivi un numero intero di minuti, da 1 a ${MAX_MINUTES}.`);
+    }
+    // Un branch che non esiste il server lo ignora in silenzio: qui lo si dice.
+    await Promise.all(Object.entries(this.edit().integration ?? {}).map(async ([path, ref]) => {
+      const repo = this.repos().find((r) => r.path === path);
+      if (ref === null || !repo) return;
+      try { await this.api.log(this.base().id, repo.id, { ref }); } catch (error) {
+        if (!(error instanceof ApiError && error.status === 400)) throw error;
+        problems.set(`integration:${path}`, `${repo.name} non ha un branch remoto ${ref.slice(REMOTES.length)}.`);
+      }
+    }));
+    return problems;
+  }
+
+  private note(problem: Problem, text: string | null): void {
+    this.problems.update((all) => {
+      const next = new Map(all);
+      if (text === null) next.delete(problem); else next.set(problem, text);
+      return next;
+    });
+  }
+}

@@ -1,0 +1,139 @@
+import { Service, signal } from '@angular/core';
+import type {
+  BranchInfo, Commit, DiffView, ErrorCode, GroupAction, GroupLine, GroupRow, GroupTarget, JobInfo, JobLine, Operation, Replaced,
+  RepoId, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace,
+} from '../../../../shared/api';
+
+const TOKEN_KEY = 'gitworkspaces-token';
+const TOKEN_HEADER = 'x-gitworkspaces-token';
+
+export interface LogPage { commits: Commit[]; more: boolean }
+export interface CommitDetail { body: string; files: { code: string; path: string; old?: string }[] }
+export type DiffSource = { sha: string } | { staged: boolean };
+
+/** status 0: il server non ha risposto. Il messaggio è pensato per l'utente. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: ErrorCode) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+interface Options {
+  query?: Record<string, string | number | null | undefined>;
+  body?: unknown;
+  signal?: AbortSignal;
+  keepalive?: boolean;
+}
+
+const unreachable = () => new ApiError('GitWorkspaces non risponde', 0);
+
+@Service()
+export class Api {
+  /** Il token manca o non vale più: si riapre GitWorkspaces dalla sua icona. */
+  readonly expired = signal(false);
+  private token: string | null = null;
+  private code: string | null = null;
+
+  /** Scambia il codice monouso dell'indirizzo con il token; senza codice usa il token già salvato. */
+  async openSession(): Promise<void> {
+    const code = new URLSearchParams(location.hash.slice(1)).get('c');
+    if (code !== null) {
+      history.replaceState(null, '', location.pathname + location.search);
+      this.code = code;
+    }
+    this.token = localStorage.getItem(TOKEN_KEY);
+    if (this.code) {
+      try {
+        const response = await this.send('POST', '/api/session', { body: { code: this.code } });
+        this.token = (await response.json() as { token: string }).token;
+        localStorage.setItem(TOKEN_KEY, this.token);
+      } catch (error) {
+        // Codice scaduto o già usato: può valere ancora il token salvato.
+        if (!(error instanceof ApiError && error.status === 401)) throw error;
+      }
+      this.code = null;
+    }
+    this.expired.set(this.token === null);
+  }
+
+  ping(): Promise<{ app: string }> { return this.json('GET', '/api/ping'); }
+
+  workspaces(): Promise<Workspace[]> { return this.json('GET', '/api/workspaces'); }
+  saveWorkspaces(list: Workspace[]): Promise<Workspace[]> { return this.json('PUT', '/api/workspaces', { body: list }); }
+  propose(folder: string, signal?: AbortSignal): Promise<Workspace[]> { return this.json('POST', '/api/workspaces/propose', { body: { folder }, signal }); }
+
+  repos(ws: string, signal?: AbortSignal): Promise<RepoInfo[]> { return this.json('GET', '/api/repos', { query: { ws }, signal }); }
+  status(ws: string, repo?: RepoId, signal?: AbortSignal): AsyncIterable<RepoStatus> { return this.lines('GET', '/api/status', { query: { ws, repo }, signal }); }
+  tickets(ws: string, signal?: AbortSignal): Promise<Ticket[]> { return this.json('GET', '/api/tickets', { query: { ws }, signal }); }
+  branches(ws: string, repo: RepoId, signal?: AbortSignal): Promise<BranchInfo[]> { return this.json('GET', '/api/branches', { query: { ws, repo }, signal }); }
+  log(ws: string, repo: RepoId, o: { ref?: string | null; skip?: number } = {}, signal?: AbortSignal): Promise<LogPage> {
+    return this.json('GET', '/api/log', { query: { ws, repo, ref: o.ref, skip: o.skip }, signal });
+  }
+  commit(ws: string, repo: RepoId, sha: string, signal?: AbortSignal): Promise<CommitDetail> { return this.json('GET', '/api/commit', { query: { ws, repo, sha }, signal }); }
+  diff(ws: string, repo: RepoId, file: { path: string; old?: string }, source: DiffSource, signal?: AbortSignal): Promise<DiffView> {
+    const from = 'sha' in source ? { sha: source.sha } : { staged: String(source.staged) };
+    return this.json('GET', '/api/diff', { query: { ws, repo, path: file.path, old: file.old, ...from }, signal });
+  }
+  replaced(ws: string, repo: RepoId, ref: string, signal?: AbortSignal): Promise<Replaced> { return this.json('GET', '/api/replaced', { query: { ws, repo, ref }, signal }); }
+
+  run(ws: string, repo: RepoId, operation: Operation): AsyncIterable<JobLine> { return this.lines('POST', '/api/run', { body: { ws, repo, operation } }); }
+  jobs(ws: string): Promise<JobInfo[]> { return this.json('GET', '/api/jobs', { query: { ws } }); }
+  cancel(job: string): Promise<{ cancelled: boolean }> { return this.json('POST', '/api/cancel', { body: { job } }); }
+  groupPreview(ws: string, action: GroupAction, targets: GroupTarget[], signal?: AbortSignal): Promise<GroupRow[]> {
+    return this.json('POST', '/api/group/preview', { body: { ws, action, targets }, signal });
+  }
+  groupRun(ws: string, action: GroupAction, targets: GroupTarget[]): AsyncIterable<GroupLine> { return this.lines('POST', '/api/group/run', { body: { ws, action, targets } }); }
+
+  ui(): Promise<Record<string, unknown>> { return this.json('GET', '/api/ui'); }
+  /** keepalive: la richiesta arriva al server anche se la finestra si sta chiudendo. */
+  saveUi(state: Record<string, unknown>, keepalive = false): Promise<unknown> { return this.json('PUT', '/api/ui', { body: state, keepalive }); }
+  events(signal: AbortSignal): AsyncIterable<ServerEvent> { return this.lines('GET', '/api/events', { signal }); }
+
+  /** Risposta a righe NDJSON: un valore per riga, appena arriva. Chi smette di leggere chiude la connessione. */
+  async *lines<T>(method: 'GET' | 'POST', path: string, options: Options = {}): AsyncGenerator<T, void, undefined> {
+    const response = await this.send(method, path, options);
+    if (!response.body) return;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let rest = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read().catch((error: unknown) => {
+          throw options.signal?.aborted ? error : unreachable();
+        });
+        if (done) break;
+        const parts = (rest + decoder.decode(value, { stream: true })).split('\n');
+        rest = parts.pop() ?? '';
+        for (const part of parts) if (part) yield JSON.parse(part) as T;
+      }
+      // Ogni riga finisce con un a capo: un resto vuol dire che il server si è interrotto a metà.
+      if (rest) throw unreachable();
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+  }
+
+  private async json<T>(method: string, path: string, options: Options = {}): Promise<T> {
+    return await (await this.send(method, path, options)).json() as T;
+  }
+
+  private async send(method: string, path: string, { query = {}, body, signal, keepalive }: Options): Promise<Response> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) if (value !== undefined && value !== null) params.set(key, String(value));
+    const headers: Record<string, string> = {};
+    if (this.token !== null) headers[TOKEN_HEADER] = this.token;
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    const address = params.size ? `${path}?${params}` : path;
+    let response: Response;
+    try {
+      response = await fetch(address, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal, keepalive });
+    } catch (error) {
+      throw signal?.aborted ? error : unreachable();
+    }
+    if (response.ok) return response;
+    const detail = await response.json().catch(() => null) as { error?: string; code?: ErrorCode } | null;
+    if (response.status === 401 && path !== '/api/session') this.expired.set(true);
+    throw new ApiError(detail?.error ?? `Errore ${response.status}`, response.status, detail?.code);
+  }
+}

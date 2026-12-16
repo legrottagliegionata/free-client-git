@@ -52,7 +52,7 @@ beforeAll(async () => {
   base = realpathSync(mkdtempSync(join(tmpdir(), 'gitworkspaces-http-')));
   webDir = join(base, 'web');
   mkdirSync(webDir);
-  writeFileSync(join(webDir, 'index.html'), '<!doctype html><title>prova</title>');
+  writeFileSync(join(webDir, 'index.html'), '<!doctype html><title>prova</title><app-root ngCspNonce="CSP_NONCE"></app-root>');
   writeFileSync(join(webDir, 'app.js'), 'console.log(1)');
   writeFileSync(join(base, 'segreto.txt'), 'SEGRETO');
   ws = workspace([repoA, repoB]);
@@ -86,6 +86,24 @@ describe('protezione', () => {
     expect((await client.raw({ path: '/api/ping', headers: { origin: `http://127.0.0.1:${server.port}` } })).status).toBe(200);
     // localhost può risolvere anche su ::1, dove un altro utente potrebbe avere un proprio server sulla stessa porta.
     expect((await client.raw({ path: '/api/ping', headers: { origin: `http://localhost:${server.port}` } })).status).toBe(403);
+  });
+
+  it('la pagina porta un nonce diverso a ogni risposta, uguale nel corpo e nella CSP; le altre risposte non ne hanno', async () => {
+    const page = async (path: string) => {
+      const reply = await client.raw({ path, token: false });
+      const csp = String(reply.headers['content-security-policy']);
+      const nonce = /style-src 'self' 'nonce-([A-Za-z0-9+/=_-]{22,})'/.exec(csp)?.[1];
+      expect(nonce, path).toBeDefined();
+      expect(reply.body).toContain(`ngCspNonce="${nonce}"`);
+      expect(reply.body).not.toContain('CSP_NONCE');
+      expect(csp).not.toContain('unsafe');
+      return nonce;
+    };
+    const nonces = [await page('/'), await page('/'), await page('/index.html'), await page('/pagina')];
+    expect(new Set(nonces).size).toBe(nonces.length);
+    for (const reply of [await client.raw({ path: '/app.js', token: false }), await client.get('/api/ping'), await client.raw({ path: '/assente.js', token: false })]) {
+      expect(reply.headers['content-security-policy']).toContain("style-src 'self';");
+    }
   });
 
   it('un Host estraneo dà 403, anche sui file statici', async () => {

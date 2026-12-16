@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { posix, relative, resolve, sep } from 'node:path';
@@ -13,8 +14,14 @@ const ALIVE_MS = 20_000;
 // Dopo una risposta anticipata (413) si scarta il resto del corpo, ma non all'infinito.
 const MAX_DISCARD = 64 * 1024 * 1024;
 
+const PAGE = '/index.html';
+/** Segnaposto in web/src/index.html, sostituito a ogni risposta. */
+const NONCE_MARK = 'CSP_NONCE';
+
+const csp = (styles = "'self'") => `default-src 'none'; script-src 'self'; style-src ${styles}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; font-src 'self'; manifest-src 'self'; form-action 'none'; frame-ancestors 'none'`;
+
 const HEADERS = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; font-src 'self'; manifest-src 'self'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': csp(),
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Resource-Policy': 'same-origin',
@@ -124,9 +131,9 @@ export async function startServer(o: { port: number; webDir: string }): Promise<
   let hosts = new Set<string>();
 
   async function serveStatic(pathname: string, res: ServerResponse): Promise<void> {
-    let file = files.get(pathname === '/' ? '/index.html' : pathname);
+    let file = files.get(pathname === '/' ? PAGE : pathname);
     // Un percorso senza estensione è una pagina dell'interfaccia: la gestisce il router di Angular.
-    if (!file && !posix.basename(pathname).includes('.')) file = files.get('/index.html');
+    if (!file && !posix.basename(pathname).includes('.')) file = files.get(PAGE);
     if (!file) {
       if (pathname === '/') {
         res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
@@ -134,6 +141,14 @@ export async function startServer(o: { port: number; webDir: string }): Promise<
         return;
       }
       throw new HttpError(404, 'Non trovato');
+    }
+    if (file === files.get(PAGE)) {
+      // Angular e CDK aggiungono i propri stili mentre la pagina è aperta: li riconosce questo valore, che vale per una sola risposta.
+      const nonce = randomBytes(16).toString('hex');
+      const page = (await readFile(file, 'utf8')).replaceAll(NONCE_MARK, nonce);
+      res.writeHead(200, { ...HEADERS, 'Content-Security-Policy': csp(`'self' 'nonce-${nonce}'`), 'Content-Type': TYPES['.html'] });
+      res.end(page);
+      return;
     }
     const body = await readFile(file);
     res.writeHead(200, { ...HEADERS, 'Content-Type': TYPES[posix.extname(file).toLowerCase()] ?? 'application/octet-stream' });

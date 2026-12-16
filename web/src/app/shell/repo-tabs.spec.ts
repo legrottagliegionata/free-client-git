@@ -1,0 +1,46 @@
+import { FakeApi, repo, status, workspace } from '../testing/fake-api';
+import { cleanup, render, textOf } from '../testing/render';
+import { RepoTabs } from './repo-tabs';
+
+describe('RepoTabs', () => {
+  let api: FakeApi;
+  beforeEach(() => {
+    api = new FakeApi();
+    api.add(workspace('w1'), [
+      repo('core'),
+      repo('core-wt', { main: 'core' }),
+      repo('p1', { name: 'portal', folder: 'portal', path: '/progetti/s2/portal' }),
+      repo('p2', { name: 'portal', folder: 'smi/portal', path: '/progetti/s2/smi/portal' }),
+    ], [status('core', { ahead: 1 }), status('core-wt', { branch: 'feature/S3-704-cache' }), status('p1'), status('p2')]);
+    api.saved = { workspaces: { w1: { tabs: ['core', 'core-wt', 'p1', 'p2'], active: 'core' } } };
+  });
+  afterEach(cleanup);
+
+  it('la Panoramica è sempre la prima e non si chiude; un worktree si riconosce dal branch', async () => {
+    const page = await render(RepoTabs, api);
+    expect(page.all('[role=tab]').map(textOf)).toEqual(['Panoramica', 'core ↑1', 'core feature/S3-704-cache', 'portal s2', 'portal smi']);
+    expect(page.all('button[aria-label^=Chiudi]').length).toBe(4);
+    expect(page.all('[role=tab] button').length).toBe(0);
+  });
+
+  it('il pulsante di chiusura e Canc chiudono la tab e il fuoco resta tra le tab', async () => {
+    const page = await render(RepoTabs, api);
+    await page.click(page.all('button[aria-label^=Chiudi]')[0]!);
+    expect(page.store.tabs()).toEqual(['core-wt', 'p1', 'p2']);
+    const active = page.all('[role=tab][aria-selected=true]')[0]!;
+    expect(textOf(active)).toContain('S3-704');
+    active.focus();
+    await page.key(active, { key: 'Delete' });
+    expect(page.store.tabs()).toEqual(['p1', 'p2']);
+    expect(document.activeElement).toBe(page.all('[role=tab][aria-selected=true]')[0]);
+  });
+
+  it('la barra laterale si chiude e si riapre', async () => {
+    const page = await render(RepoTabs, api);
+    const toggle = page.all('button[aria-expanded]')[0]!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    await page.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(page.store.sidebar()).toBe(false);
+  });
+});

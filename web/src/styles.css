@@ -1,0 +1,56 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#fbfcfa, #161a18);
+  --side: light-dark(#f0f3ef, #1c211e);
+  --line: light-dark(#dbe1da, #2d3530);
+  --edge: light-dark(#7c8882, #68756d);
+  --text: light-dark(#1d2520, #e3e9e4);
+  --muted: light-dark(#5b675f, #98a59c);
+  --accent: light-dark(#17694a, #6fcfa2);
+  --select: light-dark(#dcebe2, #24382e);
+  --warn: light-dark(#8f4b00, #f0b060);
+  --bad: light-dark(#ad2b2b, #f28b82);
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; overflow: hidden; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, sans-serif; }
+h1, h2, h3, p, ul, ol { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+button, input, select { font: inherit; color: inherit; accent-color: var(--accent); }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Su ciò che è già del colore d'accento il contorno si vede solo fuori e di un altro colore. */
+.button.primary:focus-visible, [aria-pressed=true]:not(.icon):focus-visible, .tab[aria-selected=true]:focus-visible { outline-color: var(--text); outline-offset: 1px; }
+
+.button, .field, .select {
+  min-height: 28px; padding: 4px 10px; border: 1px solid var(--edge); border-radius: 6px; background: var(--bg); color: var(--text);
+}
+.button { white-space: nowrap; }
+.button:hover { background: var(--select); }
+.button.primary { border-color: var(--accent); background: var(--accent); color: var(--bg); font-weight: 600; }
+.button.primary:hover { background: color-mix(in srgb, var(--accent) 88%, var(--text)); }
+.button[aria-disabled=true], .button:disabled { border-color: var(--line); background: none; color: var(--muted); cursor: default; }
+.icon { display: inline-grid; flex: none; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--muted); font-size: 15px; line-height: 1; }
+.icon:hover { background: var(--select); color: var(--text); }
+.icon[aria-disabled=true] { color: var(--line); cursor: default; }
+.icon[aria-disabled=true]:hover { background: none; }
+.field[aria-invalid=true] { border-color: var(--bad); }
+.field::placeholder { color: var(--muted); opacity: 1; }
+.muted { color: var(--muted); }
+.error { color: var(--bad); }
+
+.marks { display: inline-flex; flex: none; gap: 7px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
+.marks .push, .marks .other { color: var(--accent); font-weight: 650; }
+.marks .dirty { color: var(--warn); font-weight: 650; }
+.marks .op { color: var(--bad); font-weight: 650; }
+
+.dialog { display: flex; flex-direction: column; max-height: 88vh; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); box-shadow: 0 12px 40px rgb(0 0 0 / .3); }
+.menu { display: flex; flex-direction: column; min-width: 180px; max-height: 60vh; overflow-y: auto; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); box-shadow: 0 6px 24px rgb(0 0 0 / .25); }
+.menu button { display: flex; justify-content: space-between; gap: 16px; padding: 6px 10px; border: 0; border-radius: 5px; background: none; text-align: left; }
+.menu button:hover, .menu button:focus-visible { background: var(--select); }
+.cdk-drag-preview { box-shadow: 0 4px 16px rgb(0 0 0 / .25); }
+.cdk-drag-placeholder { opacity: .35; }
+@media (prefers-reduced-motion: no-preference) {
+  .cdk-drop-list-dragging .cdk-drag:not(.cdk-drag-placeholder), .cdk-drag-animating { transition: transform 150ms ease; }
+}
