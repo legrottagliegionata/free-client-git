@@ -32,7 +32,7 @@ async function exists(path: string): Promise<boolean> {
 }
 
 // -z (git 2.36) rende sicuri i percorsi con a capo; i record sono separati da una riga vuota in entrambe le forme.
-async function worktreeList(cwd: string): Promise<string[]> {
+export async function worktreeList(cwd: string): Promise<string[]> {
   try {
     return (await git(cwd, ['worktree', 'list', '--porcelain', '-z'])).split('\0');
   } catch {

@@ -1,0 +1,322 @@
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { BranchInfo, RepoStatus, Workspace } from '../shared/api';
+import { completeStatus, integrationRef, isProtected, readBranches } from '../server/git/branches';
+import { git } from '../server/git/run';
+import { configDir } from '../server/workspace/config';
+import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
+
+vi.mock('../server/git/run', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../server/git/run')>();
+  return { ...original, git: vi.fn(original.git) };
+});
+
+beforeAll(async () => { await makeRepo(); }); // prepara l'ambiente isolato
+afterAll(() => cleanupFixtures());
+
+function workspace(over: Partial<Workspace> = {}): Workspace {
+  return {
+    id: 'w1', name: 'prova', roots: [], excluded: [], extra: [], order: [], favorites: [],
+    ticketPattern: '[A-Z][A-Z0-9]+-\\d+', integration: {}, done: {}, autoFetchMinutes: null, ...over,
+  };
+}
+
+const develop = () => makeRepo({ remote: true, branch: 'develop' });
+const head = (r: TestRepo, ref = 'HEAD') => r.git('rev-parse', ref).trim();
+
+async function branch(r: TestRepo, name: string, ws = workspace()): Promise<BranchInfo> {
+  const found = (await readBranches(r.path, ws)).find((b) => b.ref === `refs/heads/${name}`);
+  if (!found) throw new Error(`branch ${name} non trovato`);
+  return found;
+}
+
+// Un branch di lavoro con i commit dati, lasciando il repository su develop.
+function work(r: TestRepo, name: string, commits: number, from = 'develop') {
+  r.git('switch', '-c', name, from);
+  for (let i = 0; i < commits; i++) r.commit(`${name} ${i}`);
+}
+
+describe('integrationRef', () => {
+  it('preferisce la scelta manuale se il riferimento esiste', async () => {
+    const r = await develop();
+    r.git('push', 'origin', 'develop:release');
+    r.git('fetch');
+    expect(await integrationRef(r.path, workspace({ integration: { [r.path]: 'refs/remotes/origin/release' } }))).toBe('refs/remotes/origin/release');
+  });
+  it('ignora una scelta manuale che non esiste più', async () => {
+    const r = await develop();
+    expect(await integrationRef(r.path, workspace({ integration: { [r.path]: 'refs/remotes/origin/sparito' } }))).toBe('refs/remotes/origin/develop');
+  });
+  it('usa origin/develop', async () => {
+    expect(await integrationRef((await develop()).path, workspace())).toBe('refs/remotes/origin/develop');
+  });
+  it('altrimenti segue origin/HEAD', async () => {
+    const r = await makeRepo({ remote: true, branch: 'main' });
+    r.git('remote', 'set-head', 'origin', 'main');
+    expect(await integrationRef(r.path, workspace())).toBe('refs/remotes/origin/main');
+  });
+  it('senza nulla di tutto ciò dà null', async () => {
+    expect(await integrationRef((await makeRepo({ remote: true })).path, workspace())).toBeNull();
+    expect(await integrationRef((await makeRepo()).path, workspace())).toBeNull();
+  });
+});
+
+describe('isProtected', () => {
+  it('protegge integrazione, develop, master e main con qualunque forma del nome', () => {
+    const integration = 'refs/remotes/origin/release/2';
+    expect(isProtected('refs/remotes/origin/release/2', integration)).toBe(true);
+    expect(isProtected('refs/heads/release/2', integration)).toBe(true);
+    for (const name of ['develop', 'master', 'main']) {
+      expect(isProtected(`refs/heads/${name}`, null)).toBe(true);
+      expect(isProtected(`refs/remotes/origin/${name}`, null)).toBe(true);
+      expect(isProtected(name, null)).toBe(true);
+    }
+    expect(isProtected('refs/heads/feature/S3-1', integration)).toBe(false);
+    expect(isProtected('refs/heads/develop2', null)).toBe(false);
+  });
+});
+
+describe('stato dei branch', () => {
+  it('mai inviato e senza commit propri è new', async () => {
+    const r = await develop();
+    work(r, 'feature/n', 0);
+    expect(await branch(r, 'feature/n')).toMatchObject({ state: 'new', upstream: null, missing: 0, late: 0 });
+  });
+  it('mai inviato con un commit è unpublished', async () => {
+    const r = await develop();
+    work(r, 'feature/u', 1);
+    expect(await branch(r, 'feature/u')).toMatchObject({ state: 'unpublished', missing: 1 });
+  });
+  it('seguire il branch di integrazione con un altro nome non vuol dire essere inviato', async () => {
+    const r = await develop();
+    r.git('switch', '-c', 'feature/x', 'origin/develop');
+    r.commit('uno');
+    expect(r.git('rev-parse', '--abbrev-ref', 'feature/x@{upstream}').trim()).toBe('origin/develop');
+    expect(await branch(r, 'feature/x')).toMatchObject({ state: 'unpublished', upstream: null, ahead: 0, behind: 0 });
+  });
+  it('un commit avanti e uno indietro è diverged', async () => {
+    const r = await develop();
+    work(r, 'feature/d', 1);
+    r.git('push', '-u', 'origin', 'feature/d');
+    r.commit('due');
+    r.git('push');
+    r.git('reset', '--hard', 'HEAD~1');
+    r.commit('tre');
+    expect(await branch(r, 'feature/d')).toMatchObject({ state: 'diverged', ahead: 1, behind: 1 });
+  });
+  it('due commit avanti è ahead', async () => {
+    const r = await develop();
+    work(r, 'feature/a', 1);
+    r.git('push', '-u', 'origin', 'feature/a');
+    r.commit('due'); r.commit('tre');
+    expect(await branch(r, 'feature/a')).toMatchObject({ state: 'ahead', ahead: 2, behind: 0 });
+  });
+  it('un commit indietro è behind', async () => {
+    const r = await develop();
+    work(r, 'feature/b', 2);
+    r.git('push', '-u', 'origin', 'feature/b');
+    r.git('reset', '--hard', 'HEAD~1');
+    expect(await branch(r, 'feature/b')).toMatchObject({ state: 'behind', ahead: 0, behind: 1 });
+  });
+  it('inviato e poi portato in develop con merge è done', async () => {
+    const r = await develop();
+    work(r, 'feature/m', 1);
+    r.git('push', '-u', 'origin', 'feature/m');
+    r.git('switch', 'develop');
+    r.git('merge', '--no-ff', '-m', 'merge', 'feature/m');
+    r.git('push', 'origin', 'develop');
+    expect(await branch(r, 'feature/m')).toMatchObject({ state: 'done', missing: 0 });
+  });
+  it('inviato e poi portato in develop con cherry-pick (hash diverso) è done', async () => {
+    const r = await develop();
+    work(r, 'feature/c', 1);
+    const sha = head(r);
+    r.git('push', '-u', 'origin', 'feature/c');
+    r.git('switch', 'develop');
+    r.commit('altro');
+    r.git('cherry-pick', sha);
+    r.git('push', 'origin', 'develop');
+    expect(head(r)).not.toBe(sha);
+    expect(await branch(r, 'feature/c')).toMatchObject({ state: 'done', missing: 0 });
+  });
+  it('remoto eliminato con commit assenti da develop è check', async () => {
+    const r = await develop();
+    work(r, 'feature/k', 1);
+    r.git('push', '-u', 'origin', 'feature/k');
+    r.git('push', 'origin', '--delete', 'feature/k');
+    r.git('fetch', '--prune');
+    expect(await branch(r, 'feature/k')).toMatchObject({ state: 'check', gone: true, ahead: 0, behind: 0, missing: 1, hint: null });
+  });
+  it('uno squash con il nome del branch nel messaggio dà come hint il commit di squash', async () => {
+    const r = await develop();
+    work(r, 'feature/S3-5-q', 2);
+    r.git('push', '-u', 'origin', 'feature/S3-5-q');
+    r.git('switch', 'develop');
+    r.git('merge', '--squash', 'feature/S3-5-q');
+    r.git('commit', '-m', 'Merged in feature/S3-5-q (pull request #1)');
+    const squash = head(r);
+    r.commit('dopo');
+    r.git('push', 'origin', 'develop');
+    r.git('push', 'origin', '--delete', 'feature/S3-5-q');
+    r.git('fetch', '--prune');
+    expect(await branch(r, 'feature/S3-5-q')).toMatchObject({ state: 'check', hint: squash });
+  });
+  it('senza il nome nel messaggio l\'hint è il primo commit con lo stesso contenuto dell\'ultimo mancante', async () => {
+    const r = await develop();
+    work(r, 'feature/z', 2);
+    r.git('push', '-u', 'origin', 'feature/z');
+    r.git('switch', 'develop');
+    r.git('merge', '--squash', 'feature/z');
+    r.git('commit', '-m', 'una modifica qualunque');
+    const squash = head(r);
+    r.git('push', 'origin', 'develop');
+    r.git('push', 'origin', '--delete', 'feature/z');
+    r.git('fetch', '--prune');
+    expect(await branch(r, 'feature/z')).toMatchObject({ state: 'check', hint: squash });
+  });
+  it('un check segnato concluso è done e torna check se il branch si muove', async () => {
+    const r = await develop();
+    work(r, 'feature/w', 1);
+    r.git('push', '-u', 'origin', 'feature/w');
+    r.git('push', 'origin', '--delete', 'feature/w');
+    r.git('fetch', '--prune');
+    const ws = workspace({ done: { [r.path]: { 'refs/heads/feature/w': head(r) } } });
+    expect((await branch(r, 'feature/w', ws)).state).toBe('done');
+    r.commit('si muove');
+    expect((await branch(r, 'feature/w', ws)).state).toBe('check');
+  });
+  it('allineato al remoto con commit non in develop è pushed', async () => {
+    const r = await develop();
+    work(r, 'feature/p', 1);
+    r.git('push', '-u', 'origin', 'feature/p');
+    expect(await branch(r, 'feature/p')).toMatchObject({ state: 'pushed', missing: 1 });
+  });
+  it('conta i commit di integrazione che mancano al branch', async () => {
+    const r = await develop();
+    work(r, 'feature/l', 1);
+    r.git('push', '-u', 'origin', 'feature/l');
+    r.git('switch', 'develop');
+    r.commit('nuovo in develop');
+    r.git('push', 'origin', 'develop');
+    expect(await branch(r, 'feature/l')).toMatchObject({ late: 1, missing: 1 });
+  });
+  it('la copia locale del branch di integrazione dipende solo da avanti e indietro', async () => {
+    const r = await develop();
+    expect(await branch(r, 'develop')).toMatchObject({ state: 'pushed', missing: 0, late: 0, upstream: 'refs/remotes/origin/develop' });
+    r.commit('locale');
+    expect(await branch(r, 'develop')).toMatchObject({ state: 'ahead', ahead: 1, missing: 0, late: 0 });
+  });
+  it('senza branch di integrazione missing e late sono null e non esistono done e check', async () => {
+    const r = await makeRepo({ remote: true });
+    r.git('switch', '-c', 'feature/g');
+    r.commit('uno');
+    expect(await branch(r, 'feature/g')).toMatchObject({ state: 'unpublished', missing: null, late: null });
+    r.git('push', '-u', 'origin', 'feature/g');
+    expect((await branch(r, 'feature/g')).state).toBe('pushed');
+    // Senza fetch: un fetch di git recente crea origin/HEAD e darebbe un branch di integrazione.
+    r.git('push', 'origin', '--delete', 'feature/g');
+    r.git('update-ref', '-d', 'refs/remotes/origin/feature/g');
+    expect(await branch(r, 'feature/g')).toMatchObject({ state: 'pushed', gone: true });
+  });
+  it('indica il worktree in cui il branch è aperto', async () => {
+    const r = await develop();
+    work(r, 'feature/t', 1);
+    r.git('switch', 'develop');
+    const linked = join(r.path, '..', 'linked');
+    r.git('worktree', 'add', linked, 'feature/t');
+    const list = await readBranches(r.path, workspace());
+    expect(list.find((b) => b.ref === 'refs/heads/develop')!.worktree).toBe(r.path);
+    expect(list.find((b) => b.ref === 'refs/heads/feature/t')!.worktree).toBe(join(r.path, '..', 'linked'));
+    work(r, 'feature/libero', 0);
+    r.git('switch', 'develop');
+    expect((await readBranches(r.path, workspace())).find((b) => b.ref === 'refs/heads/feature/libero')!.worktree).toBeNull();
+  });
+  it('senza l\'atomo ahead-behind (git precedente alla 2.41) conta un branch alla volta', async () => {
+    const r = await develop();
+    work(r, 'feature/f', 2);
+    r.git('switch', 'develop');
+    r.commit('avanti');
+    r.git('push', 'origin', 'develop');
+    const expected = await branch(r, 'feature/f');
+    const original = vi.mocked(git).getMockImplementation()!;
+    vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) =>
+      args.some((a) => a.includes('ahead-behind')) ? Promise.reject(new Error('atomo sconosciuto')) : original(cwd, args, opts)) as typeof git);
+    try {
+      expect(await branch(r, 'feature/f')).toEqual(expected);
+      expect(expected).toMatchObject({ missing: 2, late: 1 });
+    } finally {
+      vi.mocked(git).mockImplementation(original);
+    }
+  });
+  it('elenca solo i branch locali', async () => {
+    const r = await develop();
+    work(r, 'feature/s', 1);
+    r.git('push', '-u', 'origin', 'feature/s');
+    r.git('tag', 'v1');
+    expect((await readBranches(r.path, workspace())).map((b) => b.ref).sort()).toEqual(['refs/heads/develop', 'refs/heads/feature/s']);
+  });
+});
+
+describe('cache dei commit mancanti', () => {
+  const cherryCalls = () => vi.mocked(git).mock.calls.filter(([, args]) => args[0] === 'cherry').length;
+  const cacheFile = () => join(configDir(), 'missing.json');
+
+  it('la seconda lettura a dati invariati non esegue git cherry', async () => {
+    const r = await develop();
+    work(r, 'feature/h', 2);
+    vi.mocked(git).mockClear();
+    const first = await readBranches(r.path, workspace());
+    expect(cherryCalls()).toBe(1);
+    vi.mocked(git).mockClear();
+    expect(await readBranches(r.path, workspace())).toEqual(first);
+    expect(cherryCalls()).toBe(0);
+  });
+  it('non esegue git cherry se non ci sono commit oltre l\'integrazione', async () => {
+    const r = await develop();
+    work(r, 'feature/e', 0);
+    vi.mocked(git).mockClear();
+    await readBranches(r.path, workspace());
+    expect(cherryCalls()).toBe(0);
+  });
+  it('un file di cache corrotto si ignora e si ricostruisce', async () => {
+    const r = await develop();
+    work(r, 'feature/o', 1);
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(cacheFile(), '{ non json');
+    expect((await branch(r, 'feature/o')).missing).toBe(1);
+    expect(JSON.parse(readFileSync(cacheFile(), 'utf8'))).toBeTypeOf('object');
+  });
+  it('conserva al massimo 5.000 voci eliminando le meno recenti', async () => {
+    const entries: Record<string, unknown> = {};
+    for (let i = 0; i < 5000; i++) entries[`vecchio:${i}`] = { m: 1, l: null, u: i + 1 };
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(cacheFile(), JSON.stringify({ version: 1, entries }));
+    const r = await develop();
+    work(r, 'feature/v', 1);
+    await readBranches(r.path, workspace());
+    const saved = JSON.parse(readFileSync(cacheFile(), 'utf8')).entries as Record<string, unknown>;
+    expect(Object.keys(saved)).toHaveLength(5000);
+    expect(saved['vecchio:0']).toBeUndefined();
+    expect(saved['vecchio:4999']).toBeDefined();
+  });
+});
+
+describe('completeStatus', () => {
+  const status = (over: Partial<RepoStatus> = {}): RepoStatus => ({
+    id: 'r', head: 'abc', branch: 'corrente', upstream: 'origin/corrente', ahead: 1, behind: 0, otherAhead: 0,
+    files: [], stash: 0, pending: null, lastFetch: null, hasRemote: true, integration: null, ...over,
+  });
+  const info = (ref: string, state: BranchInfo['state']): BranchInfo => ({
+    ref: `refs/heads/${ref}`, sha: 'x', upstream: null, gone: false, ahead: 0, behind: 0, missing: 0, late: 0, state, hint: null, worktree: null,
+  });
+  it('otherAhead conta gli altri branch da inviare', () => {
+    const done = completeStatus(status(), [
+      info('corrente', 'ahead'), info('a', 'ahead'), info('b', 'diverged'), info('c', 'unpublished'), info('d', 'pushed'),
+    ], 'refs/remotes/origin/develop');
+    expect(done).toMatchObject({ otherAhead: 2, integration: 'refs/remotes/origin/develop' });
+  });
+  it('con HEAD staccato conta tutti i branch da inviare', () => {
+    expect(completeStatus(status({ branch: null }), [info('a', 'ahead')], null)).toMatchObject({ otherAhead: 1, integration: null });
+  });
+});

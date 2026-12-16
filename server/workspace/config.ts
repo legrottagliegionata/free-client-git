@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Workspace } from '../../shared/api';
 
 export const DEFAULT_TICKET_PATTERN = '[A-Z][A-Z0-9]+-\\d+';
@@ -60,18 +60,20 @@ export async function loadWorkspaces(): Promise<Workspace[]> {
 let saving: Promise<void> = Promise.resolve();
 let tmpCounter = 0;
 
-async function write(json: string): Promise<void> {
-  const file = configFile();
-  await mkdir(configDir(), { recursive: true });
+/** Scrive in un file temporaneo e lo rinomina: il file di destinazione non è mai a metà. */
+export async function writeFileAtomic(file: string, text: string): Promise<void> {
+  await mkdir(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${++tmpCounter}.tmp`;
   try {
-    await writeFile(tmp, json);
+    await writeFile(tmp, text);
     await rename(tmp, file);
   } catch (error) {
     await rm(tmp, { force: true });
     throw error;
   }
 }
+
+const write = (json: string) => writeFileAtomic(configFile(), json);
 
 /** I salvataggi si accodano: l'ultimo vince e il file non è mai a metà. */
 export function saveWorkspaces(list: Workspace[]): Promise<void> {

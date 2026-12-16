@@ -1,0 +1,148 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { RepoInfo, Workspace } from '../shared/api';
+import { git, GitError } from '../server/git/run';
+import { buildTickets } from '../server/workspace/tickets';
+import { repoId } from '../server/workspace/discover';
+import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
+
+vi.mock('../server/git/run', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../server/git/run')>();
+  return { ...original, git: vi.fn(original.git) };
+});
+
+beforeAll(async () => { await makeRepo(); });
+afterAll(() => cleanupFixtures());
+
+function workspace(over: Partial<Workspace> = {}): Workspace {
+  return {
+    id: 'w1', name: 'prova', roots: [], excluded: [], extra: [], order: [], favorites: [],
+    ticketPattern: '[A-Z][A-Z0-9]+-\\d+', integration: {}, done: {}, autoFetchMinutes: null, ...over,
+  };
+}
+
+async function info(r: TestRepo, name = 'repo', main: string | null = null): Promise<RepoInfo> {
+  return { id: await repoId(r.path), name, folder: '.', path: r.path, main, favorite: false };
+}
+
+// Repository con develop e i branch dati, ciascuno con un commit, non ancora inviati.
+async function repoWith(...branches: string[]): Promise<TestRepo> {
+  const r = await makeRepo({ remote: true, branch: 'develop' });
+  for (const name of branches) {
+    r.git('switch', '-c', name, 'develop');
+    r.commit(name);
+  }
+  r.git('switch', 'develop');
+  return r;
+}
+
+const names = (t: { groups: { name: string }[] }) => t.groups.map((g) => g.name);
+
+describe('buildTickets', () => {
+  it('raggruppa per codice e poi per nome del branch', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const b = await repoWith('feature/S3-1-a', 'feature/S3-1-b');
+    const tickets = await buildTickets(workspace(), [await info(a, 'a'), await info(b, 'b')]);
+    expect(tickets).toHaveLength(1);
+    expect(tickets[0]!.code).toBe('S3-1');
+    expect(tickets[0]!.groups.map((g) => [g.name, g.branches.length])).toEqual([['feature/S3-1-a', 2], ['feature/S3-1-b', 1]]);
+    expect(tickets[0]!.groups[0]!.branches.map((x) => x.repo)).toEqual([(await info(a)).id, (await info(b)).id]);
+  });
+
+  it('segue l\'ordine del workspace', async () => {
+    const a = await repoWith('feature/S3-9-x');
+    const b = await repoWith('feature/S3-2-x');
+    const c = await repoWith('feature/S3-5-x');
+    const repos = [await info(c, 'c'), await info(a, 'a'), await info(b, 'b')];
+    expect((await buildTickets(workspace(), repos)).map((t) => t.code)).toEqual(['S3-5', 'S3-9', 'S3-2']);
+    expect((await buildTickets(workspace(), [...repos].reverse())).map((t) => t.code)).toEqual(['S3-2', 'S3-9', 'S3-5']);
+  });
+
+  it('aggiunge come remoteOnly lo stesso ticket presente solo sul remoto di un altro repository', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const b = await repoWith('feature/S3-1-a', 'feature/S3-1-c');
+    b.git('push', '-u', 'origin', 'feature/S3-1-a');
+    b.git('push', 'origin', 'feature/S3-1-c');
+    b.git('branch', '-D', 'feature/S3-1-a', 'feature/S3-1-c');
+    const ticket = (await buildTickets(workspace(), [await info(a, 'a'), await info(b, 'b')]))[0]!;
+    expect(names(ticket)).toEqual(['feature/S3-1-a', 'feature/S3-1-c']);
+    const remote = ticket.groups[0]!.branches[1]!;
+    expect(remote).toMatchObject({ repo: (await info(b)).id, remoteOnly: true });
+    expect(remote.branch).toMatchObject({ ref: 'refs/remotes/origin/feature/S3-1-a', upstream: 'refs/remotes/origin/feature/S3-1-a', state: 'pushed', missing: 1 });
+    expect(ticket.groups[0]!.branches[0]!.remoteOnly).toBe(false);
+  });
+
+  it('non elenca la copia remota di un branch che esiste anche in locale', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    a.git('push', '-u', 'origin', 'feature/S3-1-a');
+    const ticket = (await buildTickets(workspace(), [await info(a)]))[0]!;
+    expect(ticket.groups.flatMap((g) => g.branches)).toHaveLength(1);
+  });
+
+  it('non elenca ticket presenti solo sul remoto', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const b = await repoWith('feature/S3-7-z');
+    b.git('push', 'origin', 'feature/S3-7-z');
+    b.git('branch', '-D', 'feature/S3-7-z');
+    expect((await buildTickets(workspace(), [await info(a, 'a'), await info(b, 'b')])).map((t) => t.code)).toEqual(['S3-1']);
+  });
+
+  it('i branch senza codice stanno in code: null, i branch di integrazione non compaiono', async () => {
+    const a = await repoWith('feature/senza-codice', 'feature/S3-3-a');
+    const tickets = await buildTickets(workspace(), [await info(a)]);
+    expect(tickets.map((t) => t.code)).toEqual(['S3-3', null]);
+    expect(names(tickets[1]!)).toEqual(['feature/senza-codice']);
+    expect(tickets.flatMap((t) => names(t))).not.toContain('develop');
+  });
+
+  it('un ticket con soli branch done ha closed: true e sta in fondo', async () => {
+    const a = await repoWith('feature/S3-1-a', 'feature/S3-2-a');
+    a.git('push', '-u', 'origin', 'feature/S3-1-a');
+    a.git('merge', '--no-ff', '-m', 'merge', 'feature/S3-1-a');
+    a.git('push', 'origin', 'develop');
+    const tickets = await buildTickets(workspace(), [await info(a)]);
+    expect(tickets.map((t) => [t.code, t.closed])).toEqual([['S3-2', false], ['S3-1', true]]);
+  });
+
+  it('salta un repository che non risponde senza fermare gli altri', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const broken = { ...(await info(a, 'rotto')), id: 'x', path: '/percorso/che/non/esiste' };
+    expect((await buildTickets(workspace(), [broken, await info(a, 'a')])).map((t) => t.code)).toEqual(['S3-1']);
+  });
+
+  it('i worktree collegati non duplicano i branch del principale', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const wt = `${a.path}-wt`;
+    a.git('worktree', 'add', wt, 'feature/S3-1-a');
+    const main = await info(a, 'a');
+    const linked = { ...(await info(a, 'wt')), id: 'wt', path: wt, main: main.id };
+    const ticket = (await buildTickets(workspace(), [main, linked]))[0]!;
+    expect(ticket.groups.flatMap((g) => g.branches)).toHaveLength(1);
+  });
+
+  it('un\'espressione non valida dà errore "invalid" e non blocca gli altri workspace', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const repos = [await info(a)];
+    const error = await buildTickets(workspace({ ticketPattern: '([' }), repos).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(GitError);
+    expect((error as GitError).code).toBe('invalid');
+    expect((await buildTickets(workspace(), repos)).map((t) => t.code)).toEqual(['S3-1']);
+  });
+
+  it('usa la prima corrispondenza nel nome e distingue le maiuscole', async () => {
+    const a = await repoWith('feature/S3-1-vedi-S3-2', 'feature/s3-3-minuscolo');
+    const tickets = await buildTickets(workspace(), [await info(a)]);
+    expect(tickets.map((t) => t.code)).toEqual(['S3-1', null]);
+  });
+
+  it('la seconda chiamata a dati invariati non esegue git cherry', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const repos = [await info(a)];
+    const cherry = () => vi.mocked(git).mock.calls.filter(([, args]) => args[0] === 'cherry').length;
+    vi.mocked(git).mockClear();
+    const first = await buildTickets(workspace(), repos);
+    expect(cherry()).toBe(1);
+    vi.mocked(git).mockClear();
+    expect(await buildTickets(workspace(), repos)).toEqual(first);
+    expect(cherry()).toBe(0);
+  });
+});
