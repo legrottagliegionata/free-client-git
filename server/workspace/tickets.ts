@@ -27,15 +27,16 @@ export async function buildTickets(ws: Workspace, repos: RepoInfo[]): Promise<Ti
   const cache = await MissingCache.load();
 
   // Più worktree orfani dello stesso repository condividono i branch: se ne legge uno solo.
+  let incomplete = false;
   const owners = await Promise.all(repos.filter((r) => r.main === null).map(async (repo) => {
-    try { return { repo, common: (await repoPaths(repo.path)).commonDir }; } catch { return null; }
+    try { return { repo, common: (await repoPaths(repo.path)).commonDir }; } catch { incomplete = true; return null; }
   }));
   const seen = new Set<string>();
   const own = owners.filter((o): o is { repo: RepoInfo; common: string } => o !== null && !seen.has(o.common) && !!seen.add(o.common)).map((o) => o.repo);
 
   const scanned = (await Promise.all(own.map(async (repo): Promise<Scanned | null> => {
     // Un repository che non risponde non deve nascondere gli altri: il suo errore lo mostra già lo stato.
-    try { return { repo, scan: await scanRepo(repo.path, ws, cache) }; } catch { return null; }
+    try { return { repo, scan: await scanRepo(repo.path, ws, cache) }; } catch { incomplete = true; return null; }
   }))).filter((s): s is Scanned => s !== null);
 
   const drafts = new Map<string | null, Draft>();
@@ -52,7 +53,6 @@ export async function buildTickets(ws: Workspace, repos: RepoInfo[]): Promise<Ti
   }
   // Il remoto si guarda solo per i ticket che l'utente ha già in locale.
   const mine = new Set([...drafts.keys()].filter((c): c is string => c !== null));
-  let incomplete = false;
   const remote = await Promise.all(scanned.map(async ({ repo, scan }) => {
     try { return { repo, branches: await scan.remoteOnly((name) => mine.has(codeOf(name) ?? '')) }; } catch { incomplete = true; return { repo, branches: [] }; }
   }));

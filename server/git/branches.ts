@@ -2,11 +2,13 @@ import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { BranchInfo, BranchState, RepoStatus, Workspace } from '../../shared/api';
 import { configDir, writeFileAtomic } from '../workspace/config';
-import { repoPaths, worktreeList } from '../workspace/discover';
+import { real, repoPaths, worktreeList } from '../workspace/discover';
 import { readRefs } from './read';
 import { git } from './run';
 
 const MAX_CACHE_ENTRIES = 5000;
+// Cambia quando cambia il significato dei numeri conservati.
+const CACHE_VERSION = 2;
 // Una voce usata di recente non si riscrive a ogni lettura: si aggiorna solo quando è invecchiata.
 const TOUCH_AFTER_MS = 24 * 60 * 60 * 1000;
 const PROTECTED_NAMES = new Set(['develop', 'master', 'main']);
@@ -34,9 +36,19 @@ async function ownerKeys(path: string): Promise<string[]> {
   return [path];
 }
 
-async function integrationFor(path: string, ws: Workspace, keys: string[]): Promise<string | null> {
+/** Valori salvati sotto uno dei percorsi dati, confrontati per percorso reale: l'utente può averli scritti passando da un collegamento. */
+async function valuesFor<T>(record: Record<string, T>, keys: string[]): Promise<T[]> {
+  const entries = await Promise.all(Object.entries(record).map(async ([key, value]) => ({ real: await real(key), value })));
+  const result: T[] = [];
   for (const key of keys) {
-    const manual = ws.integration[key];
+    const wanted = await real(key);
+    for (const e of entries) if (e.real === wanted) result.push(e.value);
+  }
+  return result;
+}
+
+async function integrationFor(path: string, ws: Workspace, keys: string[]): Promise<string | null> {
+  for (const manual of await valuesFor(ws.integration, keys)) {
     if (manual && await resolves(path, manual)) return manual;
   }
   const conventional = 'refs/remotes/origin/develop';
@@ -74,7 +86,8 @@ export class MissingCache {
   static async load(): Promise<MissingCache> {
     const entries = new Map<string, CacheEntry>();
     try {
-      const parsed = JSON.parse(await readFile(join(configDir(), 'missing.json'), 'utf8')) as { entries?: Record<string, CacheEntry> };
+      const parsed = JSON.parse(await readFile(join(configDir(), 'missing.json'), 'utf8')) as { version?: number; entries?: Record<string, CacheEntry> };
+      if (parsed.version !== CACHE_VERSION) return new MissingCache(entries);
       for (const [key, e] of Object.entries(parsed.entries ?? {})) {
         if (e && typeof e.m === 'number' && typeof e.u === 'number' && (e.l === null || typeof e.l === 'string')) entries.set(key, e);
       }
@@ -104,7 +117,7 @@ export class MissingCache {
       for (const [key] of oldest) this.entries.delete(key);
     }
     try {
-      await writeFileAtomic(join(configDir(), 'missing.json'), JSON.stringify({ version: 1, entries: Object.fromEntries(this.entries) }));
+      await writeFileAtomic(join(configDir(), 'missing.json'), JSON.stringify({ version: CACHE_VERSION, entries: Object.fromEntries(this.entries) }));
       this.dirty = false;
     } catch { /* è solo una cache: non deve far fallire la lettura */ }
   }
@@ -115,34 +128,27 @@ interface Target { ref: string; sha: string }
 
 /**
  * Commit di ciascun riferimento assenti dall'integrazione (ahead) e viceversa (behind), con un solo processo.
- * Si lavora sugli hash già letti: se un riferimento si è mosso nel frattempo si fallisce, mai un conteggio di un altro stato.
+ * Si lavora sugli hash già letti: un riferimento mosso nel frattempo si conta con rev-list sul suo hash, mai su un altro stato.
  */
 async function countAgainst(path: string, integrationSha: string, targets: Target[]): Promise<Counts> {
   const counts: Counts = new Map();
   if (targets.length === 0) return counts;
-  let out: string | null = null;
   try {
     // L'atomo ahead-behind esiste da git 2.41.
-    out = await git(path, ['for-each-ref', `--format=%(refname)%00%(objectname)%00%(ahead-behind:${integrationSha})`, ...targets.map((t) => t.ref)]);
-  } catch { /* git più vecchio: si passa al conteggio per branch */ }
-  if (out !== null) {
+    const out = await git(path, ['for-each-ref', `--format=%(refname)%00%(objectname)%00%(ahead-behind:${integrationSha})`, ...targets.map((t) => t.ref)]);
     const expected = new Map(targets.map((t) => [t.ref, t.sha]));
     for (const line of out.split('\n')) {
       const [ref, sha, pair] = line.split('\0');
-      if (!ref) continue;
       const [ahead, behind] = (pair ?? '').split(' ').map(Number);
-      if (sha !== expected.get(ref) || ahead === undefined || behind === undefined || Number.isNaN(ahead + behind)) {
-        throw new Error(`Il riferimento ${ref} è cambiato durante la lettura`);
-      }
+      // Un riferimento mosso o sparito dopo la lettura non è un errore: lo si conta sul suo hash.
+      if (!ref || sha !== expected.get(ref) || ahead === undefined || behind === undefined || Number.isNaN(ahead + behind)) continue;
       counts.set(ref, { ahead, behind });
     }
-  } else {
-    await Promise.all(targets.map(async (t) => {
-      const [behind, ahead] = (await git(path, ['rev-list', '--left-right', '--count', `${integrationSha}...${t.sha}`])).trim().split(/\s+/).map(Number);
-      counts.set(t.ref, { ahead: ahead!, behind: behind! });
-    }));
-  }
-  if (targets.some((t) => !counts.has(t.ref))) throw new Error('Conteggio dei commit incompleto');
+  } catch { /* git più vecchio: si passa al conteggio per branch */ }
+  await Promise.all(targets.filter((t) => !counts.has(t.ref)).map(async (t) => {
+    const [behind, ahead] = (await git(path, ['rev-list', '--left-right', '--count', `${integrationSha}...${t.sha}`])).trim().split(/\s+/).map(Number);
+    counts.set(t.ref, { ahead: ahead!, behind: behind! });
+  }));
   return counts;
 }
 
@@ -177,11 +183,14 @@ async function missingOf(path: string, integrationSha: string, sha: string, ahea
     git(path, ['rev-list', '--merges', sha, `^${integrationSha}`]),
   ]);
   const plus = cherry.split('\n').filter((l) => l.startsWith('+ ')).map((l) => l.slice(2));
+  let uncertain = false;
   const withContent = (await Promise.all(merges.split('\n').filter(Boolean).map(async (merge) => {
-    // Se il controllo non riesce non si conclude che il merge sia vuoto.
-    try { return (await git(path, ['show', '--remerge-diff', '--no-ext-diff', '--no-textconv', '--format=', merge])).trim() !== '' ? merge : null; } catch { return merge; }
+    // Se il controllo non riesce non si conclude che il merge sia vuoto, e il risultato non si conserva.
+    try { return (await git(path, ['show', '--remerge-diff', '--no-ext-diff', '--no-textconv', '--format=', merge])).trim() !== '' ? merge : null; } catch { uncertain = true; return merge; }
   }))).filter((m): m is string => m !== null);
-  return { key, entry: cache.set(key, { m: plus.length + withContent.length, l: plus.at(-1) ?? withContent.at(-1) ?? null }) };
+  // rev-list elenca dal più recente: per l'hint conta il merge più recente.
+  const value = { m: plus.length + withContent.length, l: plus.at(-1) ?? withContent[0] ?? null };
+  return { key, entry: uncertain ? { ...value, u: 0 } : cache.set(key, value) };
 }
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -223,15 +232,17 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache)
   }
   const counts = integration === null ? new Map() as Counts : await countAgainst(path, integrationSha, locals);
   const countsOf = (ref: string) => counts.get(ref)!;
-  const marked = (ref: string, sha: string) => keys.some((k) => ws.done[k]?.[ref] === sha);
+  const doneMarks = await valuesFor(ws.done, keys);
+  const marked = (ref: string, sha: string) => doneMarks.some((d) => d[ref] === sha);
 
   const branches = await Promise.all(locals.map(async (l): Promise<BranchInfo> => {
     const base = { ref: l.ref, sha: l.sha, worktree: worktrees.get(l.ref) ?? null, hint: null };
     if (l.ref === counterpart) {
-      // Senza upstream si confronta con l'integrazione: un commit non inviato non è "inviato".
-      const c = l.upstream ? { ahead: l.ahead, behind: l.behind } : countsOf(l.ref);
+      // Senza un upstream remoto valido si confronta con l'integrazione: un commit non inviato non è "inviato".
+      const valid = l.upstream !== null && l.upstream.startsWith(REMOTES) && !l.gone;
+      const c = valid ? { ahead: l.ahead, behind: l.behind } : countsOf(l.ref);
       const state: BranchState = c.ahead && c.behind ? 'diverged' : c.ahead ? 'ahead' : c.behind ? 'behind' : 'pushed';
-      return { ...base, gone: l.upstream ? l.gone : false, upstream: l.upstream, ahead: c.ahead, behind: c.behind, missing: 0, late: 0, state };
+      return { ...base, gone: l.gone && l.upstream !== null && l.upstream.startsWith(REMOTES), upstream: l.upstream?.startsWith(REMOTES) ? l.upstream : null, ahead: c.ahead, behind: c.behind, missing: 0, late: 0, state };
     }
     // Conta solo un branch remoto: un branch locale o un branch protetto con altro nome (develop, main...) non vuol dire essere stato inviato.
     const sent = l.upstream !== null && l.upstream.startsWith(REMOTES) && !(isProtected(l.upstream, integration) && shortName(l.upstream) !== shortName(l.ref));

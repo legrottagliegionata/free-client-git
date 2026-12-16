@@ -10,7 +10,7 @@ const SKIPPED = new Set(['node_modules', 'target', 'build', 'dist']);
 
 const skipped = (name: string) => name.startsWith('.') || SKIPPED.has(name);
 
-async function real(path: string): Promise<string> {
+export async function real(path: string): Promise<string> {
   const absolute = resolve(path);
   try { return await realpath(absolute); } catch { return absolute; }
 }

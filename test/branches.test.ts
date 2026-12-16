@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { BranchInfo, RepoStatus, Workspace } from '../shared/api';
@@ -164,12 +164,14 @@ describe('stato dei branch', () => {
   });
   it('senza il nome nel messaggio l\'hint è il primo commit con lo stesso titolo dell\'ultimo mancante', async () => {
     const r = await develop();
-    work(r, 'feature/z', 2);
+    r.git('switch', '-c', 'feature/z', 'develop');
+    r.commit('prepara la cache');
+    r.commit('aggiunge la cache');
     r.git('push', '-u', 'origin', 'feature/z');
     r.git('switch', 'develop');
     r.commit('altro lavoro');
     r.git('merge', '--squash', 'feature/z');
-    r.git('commit', '-m', 'feature/z 1');
+    r.git('commit', '-m', 'aggiunge la cache');
     const squash = head(r);
     r.git('push', 'origin', 'develop');
     r.git('push', 'origin', '--delete', 'feature/z');
@@ -395,6 +397,132 @@ describe('upstream e scelte salvate', () => {
   });
 });
 
+describe('letture durante modifiche', () => {
+  it('un riferimento che si muove durante la lettura non fa salvare un risultato sbagliato', async () => {
+    const r = await develop();
+    work(r, 'feature/race', 1);
+    const old = head(r);
+    const original = vi.mocked(git).getMockImplementation()!;
+    let moved = false;
+    vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) => {
+      if (args[0] === 'cherry' && !moved) { moved = true; r.commit('si muove durante git cherry'); }
+      return original(cwd, args, opts);
+    }) as typeof git);
+    try {
+      expect(await branch(r, 'feature/race')).toMatchObject({ sha: old, missing: 1 });
+    } finally {
+      vi.mocked(git).mockImplementation(original);
+    }
+    expect(moved).toBe(true);
+    expect(await branch(r, 'feature/race')).toMatchObject({ sha: head(r), missing: 2 });
+    const entries = JSON.parse(readFileSync(join(configDir(), 'missing.json'), 'utf8')).entries as Record<string, { m: number }>;
+    const integration = r.git('rev-parse', 'origin/develop').trim();
+    expect(entries[`${integration}:${old}`]!.m).toBe(1);
+    expect(entries[`${integration}:${head(r)}`]!.m).toBe(2);
+  });
+  it('un riferimento mosso tra la lettura e il conteggio si conta sul suo hash', async () => {
+    const r = await develop();
+    work(r, 'feature/a', 1);
+    work(r, 'feature/b', 2, 'feature/a');
+    const old = head(r);
+    r.git('switch', 'develop');
+    const original = vi.mocked(git).getMockImplementation()!;
+    let moved = false;
+    vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) => {
+      if (args[0] === 'for-each-ref' && args.some((a) => a.includes('ahead-behind')) && !moved) { moved = true; r.git('branch', '-f', 'feature/b', 'develop'); }
+      return original(cwd, args, opts);
+    }) as typeof git);
+    try {
+      expect(await branch(r, 'feature/b')).toMatchObject({ sha: old, missing: 3, late: 0 });
+    } finally {
+      vi.mocked(git).mockImplementation(original);
+    }
+    expect(moved).toBe(true);
+  });
+  it('un controllo dei merge che fallisce non si conserva in cache', async () => {
+    const r = await develop();
+    work(r, 'feature/fm', 1);
+    r.git('push', '-u', 'origin', 'feature/fm');
+    r.git('switch', 'develop');
+    r.git('merge', '--no-ff', '-m', 'merge', 'feature/fm');
+    r.commit('altro');
+    r.git('push', 'origin', 'develop');
+    r.git('switch', 'feature/fm');
+    r.git('merge', '--no-ff', '-m', 'merge pulito', 'develop');
+    r.git('push');
+    const original = vi.mocked(git).getMockImplementation()!;
+    vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) =>
+      args[0] === 'show' && args.includes('--remerge-diff') ? Promise.reject(new Error('guasto')) : original(cwd, args, opts)) as typeof git);
+    try {
+      expect((await branch(r, 'feature/fm')).missing).toBe(1); // nel dubbio non si conclude 0
+    } finally {
+      vi.mocked(git).mockImplementation(original);
+    }
+    expect((await branch(r, 'feature/fm')).missing).toBe(0);
+  });
+  it('per l\'hint conta il merge più recente', async () => {
+    const r = await develop();
+    work(r, 'feature/hm', 1);
+    r.git('push', '-u', 'origin', 'feature/hm');
+    r.git('switch', 'develop');
+    r.git('merge', '--no-ff', '-m', 'merge', 'feature/hm');
+    r.commit('sviluppo uno');
+    r.git('push', 'origin', 'develop');
+    const mergeBack = (title: string, file: string) => {
+      r.git('switch', 'feature/hm');
+      r.git('merge', '--no-commit', '--no-ff', 'develop');
+      r.write(file, 'extra\n');
+      r.git('add', '-A');
+      r.git('commit', '-m', title);
+      r.git('switch', 'develop');
+    };
+    mergeBack('titolo vecchio', 'uno.txt');
+    r.commit('sviluppo due');
+    mergeBack('titolo recente', 'due.txt');
+    r.git('push', 'origin', 'develop');
+    r.git('push', 'origin', 'feature/hm');
+    r.git('push', 'origin', '--delete', 'feature/hm');
+    r.git('fetch', '--prune');
+    r.commit('titolo recente');
+    const found = head(r);
+    r.git('push', 'origin', 'develop');
+    expect(await branch(r, 'feature/hm')).toMatchObject({ state: 'check', hint: found });
+  });
+  it('un file di cache di un\'altra versione si ignora', async () => {
+    const r = await develop();
+    work(r, 'feature/ver', 1);
+    const key = `${r.git('rev-parse', 'origin/develop').trim()}:${head(r)}`;
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(join(configDir(), 'missing.json'), JSON.stringify({ version: 1, entries: { [key]: { m: 99, l: null, u: Date.now() } } }));
+    expect((await branch(r, 'feature/ver')).missing).toBe(1);
+  });
+  it('la copia locale di integrazione con upstream locale o scomparso confronta con l\'integrazione', async () => {
+    const r = await develop();
+    r.git('push', 'origin', 'develop:release', 'develop:vecchio');
+    r.git('fetch');
+    r.git('switch', '-c', 'release', 'origin/release');
+    r.git('branch', '-u', 'origin/vecchio', 'release');
+    r.git('push', 'origin', '--delete', 'vecchio');
+    r.git('fetch', '--prune');
+    r.commit('non inviato');
+    const ws = workspace({ integration: { [r.path]: 'refs/remotes/origin/release' } });
+    expect(await branch(r, 'release', ws)).toMatchObject({ state: 'ahead', ahead: 1 });
+    r.git('branch', '-u', 'develop', 'release');
+    expect(await branch(r, 'release', ws)).toMatchObject({ state: 'ahead', ahead: 1, upstream: null });
+  });
+  it('una scelta salvata con un percorso che passa da un collegamento simbolico vale anche per i worktree', async () => {
+    const r = await develop();
+    r.git('push', 'origin', 'develop:release');
+    r.git('fetch');
+    const link = join(r.path, '..', '..', `ln-${Date.now()}`);
+    symlinkSync(join(r.path, '..'), link);
+    const linked = join(r.path, '..', 'wt-link');
+    r.git('worktree', 'add', '--detach', linked);
+    const ws = workspace({ integration: { [join(link, 'work')]: 'refs/remotes/origin/release' } });
+    expect(await integrationRef(linked, ws)).toBe('refs/remotes/origin/release');
+  });
+});
+
 describe('cache dei commit mancanti', () => {
   const cherryCalls = () => vi.mocked(git).mock.calls.filter(([, args]) => args[0] === 'cherry').length;
   const cacheFile = () => join(configDir(), 'missing.json');
@@ -428,7 +556,7 @@ describe('cache dei commit mancanti', () => {
     const entries: Record<string, unknown> = {};
     for (let i = 0; i < 5000; i++) entries[`vecchio:${i}`] = { m: 1, l: null, u: i + 1 };
     mkdirSync(configDir(), { recursive: true });
-    writeFileSync(cacheFile(), JSON.stringify({ version: 1, entries }));
+    writeFileSync(cacheFile(), JSON.stringify({ version: 2, entries }));
     const r = await develop();
     work(r, 'feature/v', 1);
     await readBranches(r.path, workspace());

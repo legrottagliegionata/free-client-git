@@ -224,4 +224,58 @@ describe('buildTickets', () => {
       vi.mocked(git).mockImplementation(original);
     }
   });
+
+  async function doneA(): Promise<TestRepo> {
+    const a = await repoWith('feature/S3-1-a');
+    a.git('push', '-u', 'origin', 'feature/S3-1-a');
+    a.git('switch', 'develop');
+    a.git('merge', '--no-ff', '-m', 'merge', 'feature/S3-1-a');
+    a.git('push', 'origin', 'develop');
+    return a;
+  }
+
+  it('un riferimento mosso durante la lettura non fa perdere il repository né chiudere il ticket', async () => {
+    const a = await doneA();
+    const b = await repoWith('feature/S3-1-b', 'feature/S3-9-altro');
+    const old = b.git('rev-parse', 'feature/S3-9-altro').trim();
+    const original = vi.mocked(git).getMockImplementation()!;
+    let moved = false;
+    vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) => {
+      if (cwd === b.path && args[0] === 'for-each-ref' && args.some((x) => x.includes('ahead-behind')) && !moved) {
+        moved = true;
+        b.git('branch', '-f', 'feature/S3-9-altro', 'develop');
+      }
+      return original(cwd, args, opts);
+    }) as typeof git);
+    try {
+      const tickets = await buildTickets(workspace(), [await info(a, 'a'), await info(b, 'b')]);
+      expect(moved).toBe(true);
+      const s31 = tickets.find((t) => t.code === 'S3-1')!;
+      expect(s31.closed).toBe(false);
+      expect(s31.groups.flatMap((g) => g.branches.map((x) => x.repo))).toContain((await info(b)).id);
+      expect(tickets.find((t) => t.code === 'S3-9')!.groups[0]!.branches[0]!.branch.sha).toBe(old);
+    } finally {
+      vi.mocked(git).mockImplementation(original);
+    }
+  });
+
+  it('un repository che non si legge impedisce di chiudere i ticket (percorso inesistente)', async () => {
+    const a = await doneA();
+    const broken = { ...(await info(a, 'rotto')), id: 'x', path: '/percorso/che/non/esiste' };
+    const tickets = await buildTickets(workspace(), [await info(a, 'a'), broken]);
+    expect(tickets.map((t) => [t.code, t.closed])).toEqual([['S3-1', false]]);
+  });
+
+  it('un repository la cui scansione fallisce impedisce di chiudere i ticket', async () => {
+    const a = await doneA();
+    const b = await repoWith('feature/S3-1-b');
+    const original = vi.mocked(git).getMockImplementation()!;
+    vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) =>
+      cwd === b.path && args[0] === 'for-each-ref' ? Promise.reject(new Error('guasto')) : original(cwd, args, opts)) as typeof git);
+    try {
+      expect((await buildTickets(workspace(), [await info(a, 'a'), await info(b, 'b')]))[0]).toMatchObject({ code: 'S3-1', closed: false });
+    } finally {
+      vi.mocked(git).mockImplementation(original);
+    }
+  });
 });
