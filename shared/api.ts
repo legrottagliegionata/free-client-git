@@ -1,0 +1,56 @@
+export type RepoId = string; // primi 16 caratteri esadecimali di sha256(percorso assoluto)
+
+export interface Workspace {
+  id: string; name: string; roots: string[]; excluded: string[]; extra: string[];
+  order: string[]; favorites: string[];          // percorsi
+  ticketPattern: string;                         // predefinito '[A-Z][A-Z0-9]+-\\d+'
+  integration: Record<string, string>;           // percorso -> ref remoto completo
+  done: Record<string, Record<string, string>>;  // percorso -> ref -> hash segnato "concluso"
+  autoFetchMinutes: number | null;               // predefinito null
+}
+export interface RepoInfo {
+  id: RepoId; name: string; folder: string; path: string;
+  main: RepoId | null;                           // valorizzato per i worktree collegati
+  favorite: boolean;
+}
+export interface FileChange { path: string; old?: string; index: string; worktree: string } // codici di porcelain v2, '.' = invariato
+export type Pending = 'rebase' | 'merge' | 'cherry-pick' | 'revert' | null;
+export interface RepoStatus {
+  id: RepoId; error?: string; head: string | null; branch: string | null; // branch null = HEAD staccato
+  upstream: string | null; ahead: number; behind: number; otherAhead: number;
+  files: FileChange[]; stash: number; pending: Pending; lastFetch: number | null; hasRemote: boolean;
+  integration: string | null;
+}
+export type BranchState = 'new' | 'unpublished' | 'diverged' | 'ahead' | 'behind' | 'done' | 'check' | 'pushed';
+export interface BranchInfo {
+  ref: string; sha: string; upstream: string | null; gone: boolean; ahead: number; behind: number;
+  missing: number | null; late: number | null;   // non in integrazione / commit di integrazione che mancano al branch
+  state: BranchState; hint: string | null;       // hash trovato in integrazione, per lo stato 'check'
+  worktree: string | null;                       // percorso in cui è aperto
+}
+export interface TicketBranch { repo: RepoId; remoteOnly: boolean; branch: BranchInfo }
+export interface Ticket { code: string | null; closed: boolean; groups: { name: string; branches: TicketBranch[] }[] }
+export interface Commit { sha: string; parents: string[]; author: string; date: number; refs: string[]; subject: string }
+export interface DiffView { digest: string; binary: boolean; truncated: boolean; header: string; hunks: { header: string; lines: string[] }[] }
+export interface Replaced { remoteSha: string; commits: Commit[]; integrated: boolean }
+
+export type Operation =
+  | { op: 'stage' | 'unstage'; paths: string[] }
+  | { op: 'hunk'; path: string; staged: boolean; hunk: number; digest: string }
+  | { op: 'commit'; message: string; amend: boolean }
+  | { op: 'fetch' } | { op: 'pull' }
+  | { op: 'push'; ref: string; sha: string }
+  | { op: 'forcePush'; ref: string; sha: string; remoteSha: string }
+  | { op: 'createBranch'; name: string; from: string }
+  | { op: 'switch'; ref: string }
+  | { op: 'mergetool' };
+export type ErrorCode = 'locked' | 'stale' | 'rejected' | 'diverged' | 'protected' | 'dirty' | 'auth' | 'noRemote' | 'cancelled' | 'invalid' | 'failed';
+export type JobLine =
+  | { type: 'start'; job: string } | { type: 'output'; text: string }
+  | { type: 'end'; ok: boolean; code?: ErrorCode; message: string };
+
+export type GroupAction = 'fetch' | 'pull' | 'push';
+export interface GroupTarget { repo: RepoId; ref: string | null; sha: string | null }
+export interface GroupRow { target: GroupTarget; commits: number; selected: boolean; skip: string | null; warning: string | null }
+export interface GroupResult { target: GroupTarget; ok: boolean; code?: ErrorCode; message: string }
+export type ServerEvent = { type: 'changed'; repo: RepoId } | { type: 'workspaces' } | { type: 'alive' };

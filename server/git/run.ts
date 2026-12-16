@@ -1,0 +1,148 @@
+import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
+import type { ErrorCode } from '../../shared/api';
+
+export interface GitOptions {
+  mode?: 'read' | 'write';
+  input?: string;
+  signal?: AbortSignal;
+  onOutput?: (text: string) => void;
+  timeoutMs?: number;
+}
+
+export class GitError extends Error {
+  constructor(public code: ErrorCode, message: string, public stderr = '') {
+    super(message);
+    this.name = 'GitError';
+  }
+}
+
+const MAX_PROCESSES = 8;
+const READ_TIMEOUT_MS = 30_000;
+const KILL_GRACE_MS = 3_000;
+const IS_WINDOWS = process.platform === 'win32';
+
+const STRIPPED_ENV = [
+  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
+  'GIT_NAMESPACE', 'GIT_PREFIX', 'GPG_TTY', 'LC_ALL',
+];
+
+let running = 0;
+const waiting: (() => void)[] = [];
+
+async function acquire(): Promise<void> {
+  if (running < MAX_PROCESSES) { running++; return; }
+  await new Promise<void>((resolve) => waiting.push(resolve));
+}
+
+function release(): void {
+  const next = waiting.shift();
+  if (next) next(); // il posto passa direttamente al successivo
+  else running--;
+}
+
+function buildEnv(mode: 'read' | 'write'): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const name of STRIPPED_ENV) delete env[name];
+  env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_EDITOR = 'true';
+  env.LC_MESSAGES = 'C';
+  if (mode === 'read') {
+    env.GIT_OPTIONAL_LOCKS = '0';
+    // In scrittura gli hook di commit (lint-staged e simili) devono ricevere i percorsi come li intendono loro.
+    env.GIT_LITERAL_PATHSPECS = '1';
+  }
+  return env;
+}
+
+function classify(stderr: string): ErrorCode {
+  if (/Unable to create '[^']*\.lock'/.test(stderr)) return 'locked';
+  if (/Permission denied|Authentication failed|could not read Username|gpg failed to sign/i.test(stderr)) return 'auth';
+  return 'failed';
+}
+
+function killTree(pid: number, force: boolean): void {
+  try {
+    if (IS_WINDOWS) spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' }).on('error', () => {});
+    else process.kill(-pid, force ? 'SIGKILL' : 'SIGTERM');
+  } catch { /* il gruppo è già terminato */ }
+}
+
+export async function git(cwd: string, args: string[], opts: GitOptions = {}): Promise<string> {
+  const mode = opts.mode ?? 'read';
+  const timeoutMs = opts.timeoutMs ?? (mode === 'read' ? READ_TIMEOUT_MS : undefined);
+  const fullArgs = mode === 'read' ? ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', ...args] : args;
+
+  if (opts.signal?.aborted) throw new GitError('cancelled', 'Operazione annullata');
+  await acquire();
+  try {
+    if (opts.signal?.aborted) throw new GitError('cancelled', 'Operazione annullata');
+    return await new Promise<string>((resolve, reject) => {
+      // Su macOS e Linux il gruppo di processi dedicato toglie il terminale a SSH e permette di chiudere anche gli hook.
+      const child = spawn('git', fullArgs, {
+        cwd,
+        env: buildEnv(mode),
+        detached: !IS_WINDOWS,
+        stdio: [opts.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const out = new StringDecoder('utf8');
+      const err = new StringDecoder('utf8');
+      let stdout = '';
+      let stderr = '';
+      let interrupted: GitError | null = null;
+      let timer: NodeJS.Timeout | undefined;
+      let escalation: NodeJS.Timeout | undefined;
+
+      const interrupt = (error: GitError) => {
+        if (interrupted || child.pid === undefined) return;
+        interrupted = error;
+        killTree(child.pid, IS_WINDOWS);
+        const pid = child.pid;
+        escalation = setTimeout(() => killTree(pid, true), KILL_GRACE_MS);
+      };
+      const onAbort = () => interrupt(new GitError('cancelled', 'Operazione annullata'));
+      const cleanup = () => {
+        clearTimeout(timer);
+        clearTimeout(escalation);
+        opts.signal?.removeEventListener('abort', onAbort);
+      };
+
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => interrupt(new GitError('failed', 'git ha superato il tempo massimo')), timeoutMs);
+      }
+
+      child.stdout!.on('data', (chunk: Buffer) => {
+        const text = out.write(chunk);
+        stdout += text;
+        if (text) opts.onOutput?.(text);
+      });
+      child.stderr!.on('data', (chunk: Buffer) => {
+        const text = err.write(chunk);
+        stderr += text;
+        if (text) opts.onOutput?.(text);
+      });
+      child.on('error', (error) => {
+        cleanup();
+        reject(new GitError('failed', `Impossibile avviare git: ${error.message}`));
+      });
+      child.on('close', (code) => {
+        cleanup();
+        stdout += out.end();
+        stderr += err.end();
+        if (interrupted) return reject(interrupted);
+        if (code === 0) return resolve(stdout);
+        const message = stderr.trim() || `git ${args[0] ?? ''} non è riuscito (codice ${code})`;
+        reject(new GitError(classify(stderr), message, stderr));
+      });
+
+      if (opts.input !== undefined) {
+        child.stdin!.on('error', () => {}); // git può chiudere l'input prima di leggerlo tutto
+        child.stdin!.end(opts.input);
+      }
+    });
+  } finally {
+    release();
+  }
+}
