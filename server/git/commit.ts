@@ -1,0 +1,240 @@
+import { readFile, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { Operation, RepoInfo } from '../../shared/api';
+import { repoPaths } from '../workspace/discover';
+import { readDiff } from './read';
+import { git, GitError, LOCK_MESSAGE } from './run';
+import type { Context } from './write';
+
+export const invalid = (message: string): never => { throw new GitError('invalid', message); };
+
+const exists = (path: string) => stat(path).then(() => true, () => false);
+
+// L'output di git è già stato mostrato: qui si dice solo cosa è successo e cosa fare.
+function explain(error: unknown, failed: string): never {
+  if (!(error instanceof GitError)) throw error;
+  const messages: Partial<Record<GitError['code'], string>> = {
+    locked: 'Un altro processo git sta usando il repository: attendi che finisca e riprova',
+    auth: 'La firma del commit non è riuscita: controlla la configurazione di GPG e riprova',
+    failed,
+  };
+  const message = messages[error.code];
+  if (message === undefined) throw error;
+  throw new GitError(error.code, message, error.stderr);
+}
+
+export async function pathspecOperation(ctx: Context, op: Extract<Operation, { op: 'stage' | 'unstage' }>): Promise<string> {
+  const staging = op.op === 'stage';
+  const args = staging ? ['add', '-A'] : ['reset', '-q'];
+  const input = `${op.paths.join('\0')}\0`;
+  const run = (extra: string[], onOutput?: (text: string) => void) =>
+    git(ctx.repo.path, ['--literal-pathspecs', ...args, ...extra, '--pathspec-from-file=-', '--pathspec-file-nul'], { mode: 'write', input, signal: ctx.signal, onOutput });
+  if (!staging) {
+    // Niente percorsi sulla riga di comando: i limiti degli argomenti (circa 32 000 caratteri su Windows) si superano con poche centinaia di file.
+    const names = unmergedNames(await git(ctx.repo.path, ['ls-files', '-u', '-z']))
+      .filter((name) => op.paths.some((p) => p === '.' || name === p || name.startsWith(`${p}/`)));
+    if (names.length) return invalid(`Il file è in conflitto (${names.join(', ')}): toglierlo dallo stage perderebbe il conflitto. Risolvilo e mettilo in stage, oppure annulla il merge`);
+  }
+  try {
+    if (staging) {
+      // git add aggiunge i file validi prima di accorgersi di un percorso ignorato: la prova a vuoto evita un risultato a metà.
+      try { await run(['--dry-run']); } catch (error) {
+        if (error instanceof GitError && error.stderr) ctx.onOutput(error.stderr);
+        throw error;
+      }
+    }
+    await run([], ctx.onOutput);
+  } catch (error) {
+    explain(error, staging ? 'Impossibile mettere in stage: controlla il percorso e leggi l\'output di git' : 'Impossibile togliere dallo stage: leggi l\'output di git');
+  }
+  const n = op.paths.length;
+  return staging ? (n === 1 ? 'File messo in stage' : `${n} file messi in stage`) : (n === 1 ? 'File tolto dallo stage' : `${n} file tolti dallo stage`);
+}
+
+interface Range { start: number; count: number; explicit: boolean }
+
+interface HunkHeader { old: Range; next: Range; rest: string }
+
+function parseHunkHeader(header: string): HunkHeader | null {
+  const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/s.exec(header);
+  if (!m) return null;
+  const range = (start: string, count: string | undefined): Range => ({ start: Number(start), count: count === undefined ? 1 : Number(count), explicit: count !== undefined });
+  return { old: range(m[1]!, m[2]), next: range(m[3]!, m[4]), rest: m[5]! };
+}
+
+// Con un conteggio zero la posizione indica la riga prima del punto d'inserimento.
+const firstLine = (r: Range) => (r.count === 0 ? r.start + 1 : r.start);
+const startFor = (line: number, count: number) => (count === 0 ? line - 1 : line);
+const show = (start: number, r: Range) => `${start}${r.explicit ? `,${r.count}` : ''}`;
+
+/**
+ * Un blocco applicato da solo non vede gli altri: git cerca il punto d'applicazione dal numero di riga dell'intestazione,
+ * che tiene conto dei blocchi precedenti. In stage conta l'index (lato vecchio), fuori dallo stage l'index è il lato nuovo.
+ */
+function rewriteHeader(header: string, staged: boolean): string {
+  const h = parseHunkHeader(header);
+  if (!h) return invalid('Un blocco ha un\'intestazione che non si può leggere: usa il file intero');
+  if (staged) {
+    const line = firstLine(h.next);
+    return `@@ -${show(startFor(line, h.old.count), h.old)} +${show(h.next.start, h.next)} @@${h.rest}`;
+  }
+  const line = firstLine(h.old);
+  return `@@ -${show(h.old.start, h.old)} +${show(startFor(line, h.next.count), h.next)} @@${h.rest}`;
+}
+
+export async function hunkOperation(ctx: Context, op: Extract<Operation, { op: 'hunk' }>): Promise<string> {
+  const view = await readDiff(ctx.repo.path, { staged: op.staged }, { path: op.path });
+  if (view.digest !== op.digest) throw new GitError('stale', 'Il file è cambiato nel frattempo: ricarica le differenze e riprova');
+  if (!view.hunkable) {
+    return invalid('Questo file non si può gestire a blocchi (binario, non UTF-8, collegamento simbolico o in conflitto): usa il file intero');
+  }
+  const chosen = view.hunks[op.hunk];
+  if (!chosen) return invalid('Il blocco indicato non esiste: ricarica le differenze');
+  if (!op.staged) {
+    const untracked = await git(ctx.repo.path, ['ls-files', '-z', '--others', '--exclude-standard', '--', op.path]);
+    // Un file non tracciato ha un solo blocco che copre tutto: lo si aggiunge con git add, che applica filtri e conversioni di fine riga.
+    if (untracked.split('\0').includes(op.path)) {
+      await pathspecOperation(ctx, { op: 'stage', paths: [op.path] });
+      return 'Blocco messo in stage';
+    }
+  }
+  // Il cambio di modo appartiene al file, non al blocco: non deve seguirlo nello stage.
+  const header = view.header.split('\n').filter((l) => !/^(?:old|new) mode /.test(l)).join('\n');
+  const patch = `${header}\n${rewriteHeader(chosen.header, op.staged)}\n${chosen.lines.join('\n')}\n`;
+  try {
+    await git(ctx.repo.path, ['apply', '--cached', ...(op.staged ? ['--reverse'] : []), '--whitespace=nowarn', '-'], {
+      mode: 'write', input: patch, signal: ctx.signal, onOutput: ctx.onOutput,
+    });
+  } catch (error) {
+    explain(error, 'Il blocco non si può applicare: ricarica le differenze e riprova');
+  }
+  return op.staged ? 'Blocco tolto dallo stage' : 'Blocco messo in stage';
+}
+
+export async function headOf(path: string): Promise<string | null> {
+  try { return (await git(path, ['rev-parse', '--verify', '--quiet', 'HEAD'])).trim(); } catch { return null; }
+}
+
+export function unmergedNames(output: string): string[] {
+  // ls-files -u: "modo hash fase<TAB>percorso", separati da NUL
+  return [...new Set(output.split('\0').filter(Boolean).map((entry) => entry.slice(entry.indexOf('\t') + 1)))];
+}
+
+/** Il messaggio di blocco potrebbe venire da un hook: conta solo se il file di blocco c'è davvero. */
+export async function lockFailure(stderr: string): Promise<GitError | null> {
+  const lock = LOCK_MESSAGE.exec(stderr)?.[1];
+  return lock && await exists(lock) ? new GitError('locked', 'Un altro processo git sta usando il repository: attendi che finisca e riprova', stderr) : null;
+}
+
+/** Solo ciò che git scrive di suo: l'output di un hook può contenere qualunque frase, quindi non decide nulla. */
+async function commitFailure(repo: RepoInfo, stderr: string): Promise<GitError> {
+  const locked = await lockFailure(stderr);
+  if (locked) return locked;
+  let signing = false;
+  try { signing = (await git(repo.path, ['config', '--type=bool', '--get', 'commit.gpgsign'])).trim() === 'true'; } catch { /* non impostato */ }
+  const failedToSign = /^fatal: failed to write commit object/m.test(stderr) && /^error: .*(?:sign|key|agent)/im.test(stderr);
+  const noSshKey = /^fatal: either user\.signingkey or gpg\.ssh\.defaultKeyCommand needs to be configured/m.test(stderr);
+  if (signing && (failedToSign || noSshKey)) {
+    return new GitError('auth', 'La firma del commit non è riuscita: controlla la chiave di firma (GPG o SSH) e riprova', stderr);
+  }
+  return new GitError('failed', 'Il commit non è riuscito: leggi l\'output di git qui sopra (un hook potrebbe averlo rifiutato)', stderr);
+}
+
+/** Hash abbreviato per i messaggi; se git non risponde resta quello intero. */
+export async function shortHash(path: string, sha: string): Promise<string> {
+  try { return (await git(path, ['rev-parse', '--short', sha])).trim(); } catch { return sha; }
+}
+
+export const words = (output: string) => output.trim().split(/\s+/).filter(Boolean);
+export const lines = (output: string) => output.split('\n').filter(Boolean);
+
+const MAX_SEARCH = 20;
+
+/** Tra HEAD e i suoi antenati in prima linea (fino al HEAD di prima) il commit con i genitori attesi: può stare sotto HEAD. */
+async function findCandidate(repo: RepoInfo, before: string | null, expectedParents: string[]): Promise<string | null> {
+  try {
+    const out = await git(repo.path, ['rev-list', '--first-parent', '--parents', `-n${MAX_SEARCH}`, 'HEAD']);
+    for (const line of out.split('\n').filter(Boolean)) {
+      const [sha, ...parents] = words(line);
+      if (sha === before) return null;
+      if (sha && parents.length === expectedParents.length && parents.every((p, i) => p === expectedParents[i])) return sha;
+    }
+  } catch { /* nessun candidato */ }
+  return null;
+}
+
+async function leftStaged(repo: RepoInfo): Promise<boolean> {
+  return (await git(repo.path, ['diff', '--cached', '--name-only', '--ignore-submodules=none', '-z', 'HEAD'])) !== '';
+}
+
+/**
+ * Git non ha dato esito positivo ma HEAD si è mosso. Si dice solo ciò che si è verificato:
+ * cosa è rimasto in stage e se un commit con i genitori attesi esiste.
+ */
+async function settleMovedHead(repo: RepoInfo, before: string | null, expectedParents: string[], message: string, stderr: string): Promise<string> {
+  const unclear = () => new GitError('stale', 'Il branch è cambiato nel frattempo: controlla gli ultimi commit prima di riprovare', stderr);
+  let staged: boolean;
+  try { staged = await leftStaged(repo); } catch { throw unclear(); }
+  if (staged) {
+    throw new GitError('stale', 'Nel frattempo il branch è cambiato e ci sono ancora modifiche in stage: controlla gli ultimi commit prima di riprovare.', stderr);
+  }
+  const candidate = await findCandidate(repo, before, expectedParents);
+  if (candidate === null) throw unclear();
+  const short = await shortHash(repo.path, candidate);
+  let same: boolean;
+  try {
+    const wanted = await git(repo.path, ['stripspace'], { input: message });
+    const actual = await git(repo.path, ['log', '-1', '--format=%B', '--encoding=UTF-8', candidate]);
+    same = actual.trimEnd() === wanted.trimEnd();
+  } catch {
+    return `${short}, ma non è stato possibile controllare il messaggio: verificalo`;
+  }
+  return same
+    ? `${short} (un hook finale è stato interrotto o è fallito: controlla l'output)`
+    : `${short}, ma il messaggio non è quello che hai scritto: un hook o un altro programma potrebbe averlo cambiato, controllalo`;
+}
+
+export async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commit' }>): Promise<string> {
+  const { repo } = ctx;
+  const merging = await exists(join((await repoPaths(repo.path)).gitDir, 'MERGE_HEAD'));
+  const conflicted = unmergedNames(await git(repo.path, ['ls-files', '-u', '-z']));
+  if (conflicted.length) return invalid(`Ci sono file in conflitto (${conflicted.join(', ')}): risolvili e mettili in stage prima del commit`);
+  const before = await headOf(repo.path);
+  let expectedParents: string[] = before === null ? [] : [before];
+  if (op.amend) {
+    if (before === null) return invalid('Non c\'è ancora nessun commit da correggere');
+    if (merging) return invalid('Durante un merge non si può correggere l\'ultimo commit: concludi prima il merge');
+    expectedParents = words(await git(repo.path, ['rev-list', '--parents', '-n1', before])).slice(1);
+  } else if (merging) {
+    const heads = await readFile(join((await repoPaths(repo.path)).gitDir, 'MERGE_HEAD'), 'utf8').catch(() => '');
+    expectedParents = [...expectedParents, ...words(heads)];
+  } else {
+    // Concludere un merge è lecito anche senza differenze; altrimenti serve almeno una modifica in stage.
+    const staged = await git(repo.path, ['diff', '--cached', '--name-only', '--ignore-submodules=none', '-z']);
+    if (staged === '') return invalid('Non c\'è nulla in stage');
+  }
+  try {
+    for (const name of op.amend ? ['GIT_COMMITTER_IDENT'] : ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) await git(repo.path, ['var', name]);
+  } catch {
+    return invalid('Git non sa chi sei: imposta user.name e user.email (git config --global user.name "Nome" e git config --global user.email "indirizzo"), poi riprova');
+  }
+  let outcome: string | null = null;
+  try {
+    await git(repo.path, ['commit', ...(op.amend ? ['--amend'] : []), '--cleanup=whitespace', '-F', '-'], {
+      mode: 'write', input: op.message, signal: ctx.signal, onOutput: ctx.onOutput,
+    });
+  } catch (error) {
+    if (!(error instanceof GitError)) throw error;
+    // Il commit può esistere già (un hook finale interrotto o fallito): conta ciò che c'è, non ciò che ha detto git.
+    const after = await headOf(repo.path);
+    if (after === null || after === before) {
+      throw error.code === 'cancelled' ? error : await commitFailure(repo, error.stderr);
+    }
+    outcome = await settleMovedHead(repo, before, expectedParents, op.message, error.stderr);
+  }
+  const label = op.amend ? 'Commit corretto' : 'Commit creato';
+  if (outcome !== null) return `${label}: ${outcome}`;
+  let short = '';
+  try { short = (await git(repo.path, ['rev-parse', '--short', 'HEAD'])).trim(); } catch { /* il commit è comunque riuscito */ }
+  return `${label}${short ? `: ${short}` : ''}`;
+}
