@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { STRIPPED_ENV } from '../server/git/run';
 
 export interface TestRepo {
   path: string;
@@ -43,7 +44,7 @@ export function cleanupFixtures(): void {
 
 function plainGit(cwd: string, args: string[]): string {
   const env = { ...process.env };
-  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name];
+  for (const name of STRIPPED_ENV) delete env[name];
   return execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 

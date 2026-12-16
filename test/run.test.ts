@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -81,5 +82,104 @@ describe('esecutore git', () => {
     const inizio = Date.now();
     await expect(git(repo.path, ['ls-remote', 'ssh://esempio.invalid/repo'])).rejects.toBeInstanceOf(GitError);
     expect(Date.now() - inizio).toBeLessThan(5000);
+  });
+
+  it('annulla subito una chiamata in coda senza aspettare un posto libero', async () => {
+    const occupati = Array.from({ length: 8 }, () => git(repo.path, ['-c', 'alias.d=!sleep 1', 'd']));
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 200);
+    const inizio = Date.now();
+    await expect(git(repo.path, ['status'], { signal: controller.signal })).rejects.toMatchObject({ code: 'cancelled' });
+    expect(Date.now() - inizio).toBeLessThan(700);
+    await Promise.all(occupati);
+    expect((await git(repo.path, ['rev-parse', 'HEAD'])).length).toBe(41); // i posti si liberano ancora
+  });
+
+  it('non resta in attesa dei processi in background di un hook dopo la fine di git', async () => {
+    const hook = join(repo.path, '.git/hooks/post-commit');
+    mkdirSync(join(repo.path, '.git/hooks'), { recursive: true });
+    writeFileSync(hook, '#!/bin/sh\nsleep 6 &\n');
+    chmodSync(hook, 0o755);
+    repo.write('f', '1'); repo.git('add', 'f');
+    const inizio = Date.now();
+    await git(repo.path, ['commit', '-m', 'x'], { mode: 'write' });
+    expect(Date.now() - inizio).toBeLessThan(3000);
+  });
+
+  it('se git ha già finito con successo, un annullamento tardivo non lo trasforma in errore', async () => {
+    const hook = join(repo.path, '.git/hooks/post-commit');
+    mkdirSync(join(repo.path, '.git/hooks'), { recursive: true });
+    writeFileSync(hook, '#!/bin/sh\necho pronto\nsleep 6 &\n');
+    chmodSync(hook, 0o755);
+    repo.write('f', '1'); repo.git('add', 'f');
+    const controller = new AbortController();
+    await git(repo.path, ['commit', '-m', 'tardivo'], {
+      mode: 'write', signal: controller.signal,
+      onOutput: (text) => { if (text.includes('pronto')) setTimeout(() => controller.abort(), 150); },
+    });
+    await sleep(300);
+    expect(repo.git('log', '-1', '--format=%s').trim()).toBe('tardivo');
+  });
+
+  it('dopo un annullamento non lascia vivi gli hook che ignorano SIGTERM', async () => {
+    const pidFile = join(repo.path, '..', 'ostinato.pid');
+    const hook = join(repo.path, '.git/hooks/pre-commit');
+    mkdirSync(join(repo.path, '.git/hooks'), { recursive: true });
+    writeFileSync(hook, `#!/bin/sh\ntrap '' TERM\nsleep 30 >/dev/null 2>&1 &\necho $! > '${pidFile}'\necho avviso >&2\nwait\n`);
+    chmodSync(hook, 0o755);
+    repo.write('f', '1'); repo.git('add', 'f');
+    const controller = new AbortController();
+    const result = git(repo.path, ['commit', '-m', 'x'], { mode: 'write', signal: controller.signal }).catch((e) => e);
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) await sleep(50);
+    await sleep(100);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    controller.abort();
+    const errore = await result;
+    expect(errore.code).toBe('cancelled');
+    expect(errore.stderr).toContain('avviso');
+    await sleep(200);
+    expect(alive(pid)).toBe(false);
+  });
+
+  it('riconosce index.lock anche con un apostrofo nel percorso', async () => {
+    const dir = join(repo.path, '..', "l'apostrofo");
+    mkdirSync(dir);
+    await git(dir, ['init']);
+    writeFileSync(join(dir, 'f'), '1'); writeFileSync(join(dir, '.git/index.lock'), '');
+    await expect(git(dir, ['add', 'f'], { mode: 'write' })).rejects.toMatchObject({ code: 'locked' });
+  });
+
+  it('non scambia un .git in sola lettura per un lock o per un errore di autenticazione', async () => {
+    repo.write('f', '1');
+    chmodSync(join(repo.path, '.git'), 0o555);
+    try {
+      const errore = await git(repo.path, ['add', 'f'], { mode: 'write' }).catch((e) => e);
+      expect(errore).toBeInstanceOf(GitError);
+      expect(errore.code).toBe('failed');
+    } finally {
+      chmodSync(join(repo.path, '.git'), 0o755);
+    }
+  });
+
+  it('un errore in onOutput non diventa un errore non gestito', async () => {
+    const testo = await git(repo.path, ['rev-parse', 'HEAD'], { onOutput: () => { throw new Error('boom'); } });
+    expect(testo.length).toBe(41);
+    await sleep(50);
+  });
+
+  it('rispetta il tempo massimo', async () => {
+    const inizio = Date.now();
+    await expect(git(repo.path, ['-c', 'alias.s=!sleep 5', 's'], { timeoutMs: 200 })).rejects.toMatchObject({ code: 'failed' });
+    expect(Date.now() - inizio).toBeLessThan(2000);
+  });
+
+  it('passa input allo standard input', async () => {
+    const atteso = createHash('sha1').update('blob 5\0ciao\n').digest('hex');
+    expect((await git(repo.path, ['hash-object', '--stdin'], { input: 'ciao\n' })).trim()).toBe(atteso);
+  });
+
+  it('decodifica i caratteri multibyte divisi tra più blocchi', async () => {
+    const testo = await git(repo.path, ['-c', 'alias.u=!printf "\\303"; sleep 0.3; printf "\\250"', 'u']);
+    expect(testo).toBe('è');
   });
 });

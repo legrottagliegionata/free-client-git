@@ -19,10 +19,12 @@ export class GitError extends Error {
 
 const MAX_PROCESSES = 8;
 const READ_TIMEOUT_MS = 30_000;
+// Dopo l'uscita di git, tempo concesso all'output rimasto nei tubi prima di chiuderli: gli hook possono lasciare processi in background.
+const OUTPUT_GRACE_MS = 500;
 const KILL_GRACE_MS = 3_000;
 const IS_WINDOWS = process.platform === 'win32';
 
-const STRIPPED_ENV = [
+export const STRIPPED_ENV = [
   'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
   'GIT_NAMESPACE', 'GIT_PREFIX', 'GPG_TTY', 'LC_ALL',
 ];
@@ -30,15 +32,30 @@ const STRIPPED_ENV = [
 let running = 0;
 const waiting: (() => void)[] = [];
 
-async function acquire(): Promise<void> {
-  if (running < MAX_PROCESSES) { running++; return; }
-  await new Promise<void>((resolve) => waiting.push(resolve));
+function cancelled(): GitError {
+  return new GitError('cancelled', 'Operazione annullata');
 }
 
-function release(): void {
-  const next = waiting.shift();
-  if (next) next(); // il posto passa direttamente al successivo
-  else running--;
+// Restituisce la funzione che libera il posto. Una chiamata in coda annullata esce subito, senza aspettare.
+function acquire(signal?: AbortSignal): Promise<() => void> {
+  const release = () => {
+    const next = waiting.shift();
+    if (next) next(); // il posto passa direttamente al successivo
+    else running--;
+  };
+  if (running < MAX_PROCESSES) { running++; return Promise.resolve(release); }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      waiting.splice(waiting.indexOf(grant), 1);
+      reject(cancelled());
+    };
+    const grant = () => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(release);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    waiting.push(grant);
+  });
 }
 
 function buildEnv(mode: 'read' | 'write'): NodeJS.ProcessEnv {
@@ -56,8 +73,8 @@ function buildEnv(mode: 'read' | 'write'): NodeJS.ProcessEnv {
 }
 
 function classify(stderr: string): ErrorCode {
-  if (/Unable to create '[^']*\.lock'/.test(stderr)) return 'locked';
-  if (/Permission denied|Authentication failed|could not read Username|gpg failed to sign/i.test(stderr)) return 'auth';
+  if (/Unable to create '.*\.lock': File exists/.test(stderr)) return 'locked';
+  if (/Permission denied \(|Authentication failed|could not read Username|gpg failed to sign/i.test(stderr)) return 'auth';
   return 'failed';
 }
 
@@ -73,10 +90,10 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
   const timeoutMs = opts.timeoutMs ?? (mode === 'read' ? READ_TIMEOUT_MS : undefined);
   const fullArgs = mode === 'read' ? ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', ...args] : args;
 
-  if (opts.signal?.aborted) throw new GitError('cancelled', 'Operazione annullata');
-  await acquire();
+  if (opts.signal?.aborted) throw cancelled();
+  const release = await acquire(opts.signal);
   try {
-    if (opts.signal?.aborted) throw new GitError('cancelled', 'Operazione annullata');
+    if (opts.signal?.aborted) throw cancelled();
     return await new Promise<string>((resolve, reject) => {
       // Su macOS e Linux il gruppo di processi dedicato toglie il terminale a SSH e permette di chiudere anche gli hook.
       const child = spawn('git', fullArgs, {
@@ -86,26 +103,47 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         stdio: [opts.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
+      const pid = child.pid;
       const out = new StringDecoder('utf8');
       const err = new StringDecoder('utf8');
       let stdout = '';
       let stderr = '';
       let interrupted: GitError | null = null;
+      let exited: { code: number | null } | null = null;
+      let settled = false;
       let timer: NodeJS.Timeout | undefined;
       let escalation: NodeJS.Timeout | undefined;
+      let grace: NodeJS.Timeout | undefined;
 
-      const interrupt = (error: GitError) => {
-        if (interrupted || child.pid === undefined) return;
-        interrupted = error;
-        killTree(child.pid, IS_WINDOWS);
-        const pid = child.pid;
-        escalation = setTimeout(() => killTree(pid, true), KILL_GRACE_MS);
+      const emit = (text: string) => {
+        if (!text) return;
+        try { opts.onOutput?.(text); } catch { /* un ascoltatore difettoso non deve far cadere il server */ }
       };
-      const onAbort = () => interrupt(new GitError('cancelled', 'Operazione annullata'));
-      const cleanup = () => {
+      const onAbort = () => interrupt(cancelled());
+      const settle = () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         clearTimeout(escalation);
+        clearTimeout(grace);
         opts.signal?.removeEventListener('abort', onAbort);
+        child.stdout!.destroy();
+        child.stderr!.destroy();
+        stdout += out.end();
+        stderr += err.end();
+        if (interrupted && exited?.code !== 0) {
+          interrupted.stderr = stderr;
+          return reject(interrupted);
+        }
+        if (exited?.code === 0) return resolve(stdout);
+        const message = stderr.trim() || `git ${args[0] ?? ''} non è riuscito (codice ${exited?.code ?? 'sconosciuto'})`;
+        reject(new GitError(classify(stderr), message, stderr));
+      };
+      const interrupt = (error: GitError) => {
+        if (interrupted || exited || pid === undefined) return;
+        interrupted = error;
+        killTree(pid, IS_WINDOWS);
+        escalation = setTimeout(() => killTree(pid, true), KILL_GRACE_MS);
       };
 
       opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -113,29 +151,21 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         timer = setTimeout(() => interrupt(new GitError('failed', 'git ha superato il tempo massimo')), timeoutMs);
       }
 
-      child.stdout!.on('data', (chunk: Buffer) => {
-        const text = out.write(chunk);
-        stdout += text;
-        if (text) opts.onOutput?.(text);
-      });
-      child.stderr!.on('data', (chunk: Buffer) => {
-        const text = err.write(chunk);
-        stderr += text;
-        if (text) opts.onOutput?.(text);
-      });
+      child.stdout!.on('data', (chunk: Buffer) => { const text = out.write(chunk); stdout += text; emit(text); });
+      child.stderr!.on('data', (chunk: Buffer) => { const text = err.write(chunk); stderr += text; emit(text); });
       child.on('error', (error) => {
-        cleanup();
-        reject(new GitError('failed', `Impossibile avviare git: ${error.message}`));
+        if (exited) return;
+        exited = { code: null };
+        stderr = `Impossibile avviare git: ${error.message}`;
+        settle();
       });
-      child.on('close', (code) => {
-        cleanup();
-        stdout += out.end();
-        stderr += err.end();
-        if (interrupted) return reject(interrupted);
-        if (code === 0) return resolve(stdout);
-        const message = stderr.trim() || `git ${args[0] ?? ''} non è riuscito (codice ${code})`;
-        reject(new GitError(classify(stderr), message, stderr));
+      child.on('exit', (code) => {
+        exited = { code };
+        // Dopo un'interruzione gli hook rimasti nel gruppo vanno chiusi subito, anche se ignorano SIGTERM.
+        if (interrupted && pid !== undefined) killTree(pid, true);
+        grace = setTimeout(settle, OUTPUT_GRACE_MS);
       });
+      child.on('close', settle);
 
       if (opts.input !== undefined) {
         child.stdin!.on('error', () => {}); // git può chiudere l'input prima di leggerlo tutto
