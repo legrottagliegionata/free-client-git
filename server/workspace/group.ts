@@ -196,28 +196,71 @@ function confirm(found: Assessed | undefined, seen: GroupTarget): void {
 
 const MAX_OUTPUT_BYTES = 8 * 1024;
 
-/** Conserva la fine dell'output di git: righe intere, senza i passaggi intermedi delle percentuali. */
+/**
+ * Conserva la fine dell'output di git: righe intere, senza i passaggi intermedi delle percentuali. Solo l'ultima riga può essere
+ * tagliata, se da sola supera il limite. Ogni pezzo si legge una volta e si tiene solo il necessario: una riga può essere enorme.
+ */
 export function outputTail(): { add(text: string): void; read(): string } {
-  let kept = '';
-  // Una riga di avanzamento si riscrive da capo dopo ogni \r: conta solo l'ultima versione.
-  const settled = (text: string) => text.replace(/\r\n/g, '\n').replace(/[^\n]*\r(?=[^\r\n])/g, '');
+  let lines: Buffer[] = [];
+  let size = 0;
+  let open = ''; // riga non ancora finita
+  let rewound = false; // l'ultimo carattere era \r: se la riga continua, ricomincia da capo
+  const keep = (text: string) => text.slice(-MAX_OUTPUT_BYTES); // un carattere occupa almeno un byte
+
+  /** Le righe dalla fine, finché stanno tutte nel limite. */
+  const fitting = (all: Buffer[]): Buffer[] => {
+    let total = -1; // l'ultima non ha l'a capo
+    let from = all.length;
+    while (from > 0 && total + all[from - 1]!.length + 1 <= MAX_OUTPUT_BYTES) total += all[--from]!.length + 1;
+    return all.slice(from);
+  };
+  const extend = (part: string) => {
+    let end = part.length;
+    while (end > 0 && part[end - 1] === '\r') end--;
+    const text = part.slice(0, end);
+    if (text !== '') {
+      const last = text.lastIndexOf('\r');
+      if (rewound || last !== -1) open = '';
+      open += keep(text.slice(last + 1));
+      if (open.length > 2 * MAX_OUTPUT_BYTES) open = keep(open);
+    }
+    if (part !== '') rewound = text !== part;
+  };
   return {
-    add(text) {
-      kept += text;
-      if (kept.length > 8 * MAX_OUTPUT_BYTES) kept = settled(kept).slice(-4 * MAX_OUTPUT_BYTES);
+    add(chunk) {
+      const parts = chunk.split('\n');
+      const rest = parts.pop()!;
+      for (const part of parts) {
+        extend(part);
+        const line = Buffer.from(open);
+        lines.push(line);
+        size += line.length + 1;
+        open = '';
+        rewound = false;
+        if (size > 4 * MAX_OUTPUT_BYTES) {
+          const last = lines.at(-1)!;
+          lines = fitting(lines);
+          if (lines.length === 0) lines = [last];
+          size = lines.reduce((n, l) => n + l.length + 1, 0);
+        }
+      }
+      extend(rest);
     },
     read() {
-      const lines = settled(kept).trimEnd().split('\n');
-      let size = 0;
-      let from = lines.length;
-      while (from > 0 && size + Buffer.byteLength(lines[from - 1]!) + 1 <= MAX_OUTPUT_BYTES) size += Buffer.byteLength(lines[--from]!) + 1;
-      return lines.slice(from).join('\n');
+      const all = [...lines, Buffer.from(open)];
+      while (all.length && all.at(-1)!.toString().trim() === '') all.pop();
+      const last = all.at(-1);
+      if (!last) return '';
+      if (last.length <= MAX_OUTPUT_BYTES) return Buffer.concat(fitting(all).flatMap((l, i) => (i ? [Buffer.from('\n'), l] : [l]))).toString().trimEnd();
+      let from = last.length - MAX_OUTPUT_BYTES;
+      while ((last[from]! & 0xc0) === 0x80) from++; // non a metà di un carattere
+      return last.subarray(from).toString().trimEnd();
     },
   };
 }
 
 /**
- * Esegue l'azione sui bersagli scelti, uno alla volta per repository. onResult riceve una riga per ogni bersaglio diverso;
+ * Esegue l'azione sui bersagli scelti. onResult riceve una riga per ogni bersaglio diverso;
  * quelli che indicano lo stesso lavoro (lo stesso fetch, lo stesso branch da due worktree) condividono una sola esecuzione.
  */
 export async function runGroup(
@@ -228,15 +271,13 @@ export async function runGroup(
   const cache = await MissingCache.load();
 
   interface Work { place: Place; targets: GroupTarget[] }
-  const chains = new Map<string, Map<string, Work>>(); // repository -> lavori diversi
+  const works = new Map<string, Work>();
   for (const target of uniqueBy(targets, (t) => JSON.stringify(t))) {
     const place = places.get(target.repo)!;
-    const chain = chains.get(keyOf(place)) ?? new Map<string, Work>();
-    chains.set(keyOf(place), chain);
     const { repo, ...rest } = target;
-    const key = action === 'fetch' ? '' : JSON.stringify(action === 'pull' ? target : rest);
-    const work = chain.get(key) ?? { place, targets: [] };
-    chain.set(key, work);
+    const key = `${keyOf(place)}\0${action === 'fetch' ? '' : JSON.stringify(action === 'pull' ? target : rest)}`;
+    const work = works.get(key) ?? { place, targets: [] };
+    works.set(key, work);
     work.targets.push(target);
   }
 
@@ -247,12 +288,10 @@ export async function runGroup(
     const scan = (p: Place) => scanRepo(p.repo.path, ws, cache);
     return run(place.repo, { op: 'push', ref, sha }, async () => confirm((await pushRows(place, scan, ref))[0], first!));
   };
-  // Tutti in coda subito: quanti lavorano insieme lo decidono i posti di rete, che si prendono solo al proprio turno.
-  await Promise.all([...chains.values()].map(async (chain) => {
-    for (const work of chain.values()) {
-      const outcome = await perform(work);
-      for (const target of work.targets) onResult({ target, ...outcome });
-    }
+  // Tutti in attesa subito: quanti lavorano insieme, e mai due sullo stesso repository, lo decide la coda.
+  await Promise.all([...works.values()].map(async (work) => {
+    const outcome = await perform(work);
+    for (const target of work.targets) onResult({ target, ...outcome });
   }));
   await cache.save();
 }

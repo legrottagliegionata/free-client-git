@@ -46,12 +46,12 @@ export const STRIPPED_ENV = [
   'GIT_NAMESPACE', 'GIT_PREFIX', 'GPG_TTY', 'LC_ALL',
 ];
 
-function cancelled(): GitError {
+export function cancelled(): GitError {
   return new GitError('cancelled', 'Operazione annullata');
 }
 
 /** Limite di lavori contemporanei. La funzione restituita dà un posto, nell'ordine d'arrivo: si libera chiamando il risultato. */
-export function createLimit(max: number): (signal?: AbortSignal) => Promise<() => void> {
+function createLimit(max: number): (signal?: AbortSignal) => Promise<() => void> {
   let running = 0;
   const waiting: (() => void)[] = [];
   const release = () => {

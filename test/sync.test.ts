@@ -166,6 +166,31 @@ describe('fetch', () => {
     expect(sha(repo, 'refs/heads/solo-mio')).toBe(sha(repo));
   });
 
+  it.skipIf(IS_WINDOWS)('non scende nei submodule, qualunque sia la configurazione', async () => {
+    const lib = await makeRepo({ remote: true });
+    const repo = await fresh();
+    repo.git('-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', lib.remote!, 'lib');
+    repo.commit('con submodule');
+    repo.git('push', '-q');
+    const note = join(base, 'submodule-contattato');
+    repo.git('-C', 'lib', 'config', 'remote.origin.uploadpack', join(base, 'upload-submodule'));
+    script(join(base, 'upload-submodule'), `echo x >> '${note}'\nexec git-upload-pack "$@"`);
+    // Un collega porta avanti il submodule: è il caso in cui git, da sé, lo scaricherebbe.
+    const tip = lib.commit('avanti');
+    lib.git('push', '-q');
+    const tree = repo.git('ls-tree', 'HEAD').replace(/(160000 commit )[0-9a-f]+/, `$1${tip}`);
+    const made = execFileSync('git', ['mktree', '--missing'], { cwd: repo.path, input: tree, encoding: 'utf8' }).trim();
+    const theirs = repo.git('commit-tree', made, '-p', 'HEAD', '-m', 'loro').trim();
+    for (const value of [null, 'on-demand', 'true']) {
+      if (value) for (const key of ['fetch.recurseSubmodules', 'submodule.recurse']) if (key[0] === 'f' || value === 'true') repo.git('config', key, value);
+      repo.git('--git-dir', repo.remote!, 'fetch', '-q', repo.path, `+${theirs}:refs/heads/main`);
+      repo.git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+      expect(await result(repo, { op: 'fetch' }), String(value)).toMatchObject({ ok: true });
+      expect(sha(repo, 'origin/main')).toBe(theirs);
+      expect(existsSync(note), String(value)).toBe(false);
+    }
+  });
+
   it('una regola di fetch che scrive nei branch locali viene ignorata, e si dice', async () => {
     const repo = await fresh();
     colleague(repo, 'main');

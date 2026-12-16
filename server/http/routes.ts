@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { ErrorCode, GroupLine, GroupTarget, JobInfo, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
 import { readCommit, readDiff, readLog, readRefs, readReplaced, readStatus } from '../git/read';
-import { parallel, perform, type Outcome } from '../git/queue';
+import { parallel, perform, type Outcome, type Priority } from '../git/queue';
 import { GitError } from '../git/run';
 import { insideRepo, parseOperation, type Context } from '../git/write';
 import { watchRepos } from '../watch';
@@ -151,8 +151,8 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   const settling = new Set<Promise<unknown>>();
   let closing = false;
 
-  async function runOperation(ctx: Context, operation: Operation, check?: () => Promise<void>): Promise<Outcome> {
-    const { started, ...outcome } = await perform(ctx, operation, check);
+  async function runOperation(ctx: Context, operation: Operation, how?: { check?: () => Promise<void>; priority: Priority }): Promise<Outcome> {
+    const { started, ...outcome } = await perform(ctx, operation, how);
     // Subito, senza aspettare l'osservatore: chi ascolta rilegge lo stato.
     if (started) await announce(ctx.ws, ctx.repo).catch(() => {});
     return outcome;
@@ -385,7 +385,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
           const run: RunOperation = async (repo, operation, check) => {
             const tail = outputTail();
             let keep = false;
-            const outcome = await runOperation({ repo, ws, signal, onOutput: tail.add, keepOutput: () => { keep = true; } }, operation, check);
+            const outcome = await runOperation({ repo, ws, signal, onOutput: tail.add, keepOutput: () => { keep = true; } }, operation, { check, priority: 'group' });
             const output = outcome.ok && !keep ? '' : tail.read();
             return output ? { ...outcome, output } : outcome;
           };

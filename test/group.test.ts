@@ -1,11 +1,14 @@
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { GroupResult, GroupRow, GroupTarget, JobInfo, RepoStatus, Workspace } from '../shared/api';
+import { queueState } from '../server/git/queue';
 import { limits } from '../server/git/sync';
 import { startServer } from '../server/http/server';
+import { outputTail } from '../server/workspace/group';
 import { repoId } from '../server/workspace/discover';
 import { configDir, saveWorkspaces } from '../server/workspace/config';
 import { api, type Api } from './api';
@@ -727,6 +730,134 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
     } finally { writeFileSync(go, ''); }
   });
 
+  it('stage e commit su un repository che aspetta la rete, e nel suo worktree, rispondono subito', async () => {
+    const repos = await Promise.all(Array.from({ length: 10 }, develop));
+    const go = join(base, 'via-locali');
+    const notes = repos.slice(0, 8).map((repo) => spyFetch(repo, forever(go)));
+    const sane = repos[9]!;
+    const wt = join(dirname(sane.path), 'collegato');
+    sane.git('worktree', 'add', '-q', wt, '-b', 'altro');
+    await use(repos);
+    const group = run('fetch', await Promise.all(repos.map((repo) => target(repo))));
+    try {
+      await until(() => notes.reduce((n, note) => n + count(note), 0) === 4, 5000);
+      await new Promise((r) => setTimeout(r, 300)); // anche gli altri sono in attesa
+      for (const [path, name] of [[sane.path, 'develop'], [wt, 'altro']] as const) {
+        const before = sha(sane, name);
+        writeFileSync(join(path, 'x.txt'), name);
+        const asked = performance.now();
+        const { repo: id } = await target(path);
+        for (const operation of [{ op: 'stage', paths: ['x.txt'] }, { op: 'commit', message: 'locale', amend: false }]) {
+          const done = client.lines('/api/run', { ws: 'w1', repo: id, operation });
+          const late = new Promise<never>((_, ko) => setTimeout(() => ko(new Error(`${operation.op} in ${name} aspetta la rete`)), 4000));
+          expect((await Promise.race([done, late])).at(-1)).toMatchObject({ ok: true });
+        }
+        expect(performance.now() - asked).toBeLessThan(3000);
+        expect(sha(sane, name)).not.toBe(before);
+      }
+      expect(server.jobs()).toBe(1);
+    } finally { writeFileSync(go, ''); }
+    expect((await group).every((r) => r!.ok)).toBe(true);
+  });
+
+  it('un\'azione singola passa davanti alle righe di un gruppo che aspettano, e si può annullare chi aspetta', async () => {
+    const repos = await Promise.all(Array.from({ length: 10 }, develop));
+    const order = join(base, 'ordine-avvio');
+    const go = (i: number | string) => join(base, `via-avvio-${i}`);
+    for (const [i, repo] of repos.entries()) spyFetch(repo, `echo ${i} >> '${order}'\nwhile [ ! -e '${go(i)}' ] && [ ! -e '${go('tutti')}' ]; do sleep 0.05; done`);
+    await use(repos);
+    const ids = await Promise.all(repos.map((repo) => target(repo)));
+    const single = (i: number, onLine?: (line: any) => void) => client.lines('/api/run', { ws: 'w1', repo: ids[i]!.repo, operation: { op: 'fetch' } }, onLine);
+    const group = run('fetch', ids.slice(0, 8));
+    try {
+      await until(() => count(order) === 4);
+      await new Promise((r) => setTimeout(r, 300));
+      let job = '';
+      const dropped = single(9, (line) => { if (line.type === 'start') job = line.job; });
+      const first = single(8);
+      await until(() => server.jobs() === 3);
+      await new Promise((r) => setTimeout(r, 300));
+      await client.post('/api/cancel', { job });
+      expect((await dropped).at(-1)).toMatchObject({ ok: false, code: 'cancelled', message: 'Operazione annullata' });
+      const running = readFileSync(order, 'utf8').trim().split('\n');
+      writeFileSync(go(running[0]!), '');
+      await until(() => count(order) === 5, 5000);
+      expect(readFileSync(order, 'utf8').trim().split('\n')[4]).toBe('8');
+      writeFileSync(go('tutti'), '');
+      expect((await first).at(-1)).toMatchObject({ ok: true });
+    } finally { writeFileSync(go('tutti'), ''); }
+    expect((await group).every((r) => r!.ok)).toBe(true);
+    expect(readFileSync(order, 'utf8')).not.toContain('9');
+  });
+
+  it('un trasferimento lento con pochi oggetti non sembra un remoto che non risponde', async () => {
+    limits.silentMs = 2000;
+    const repo = await develop();
+    const dir = join(base, 'collega-lento');
+    execFileSync('git', ['clone', '-q', repo.remote!, dir], { stdio: 'ignore' });
+    writeFileSync(join(dir, 'grande.bin'), randomBytes(1_000_000));
+    for (const args of [['add', '-A'], ['-c', 'user.name=Collega', '-c', 'user.email=c@example.com', 'commit', '-q', '-m', 'un file grande'], ['push', '-q']]) execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+    const slow = join(repo.path, '.git', 'lento.cjs');
+    writeFileSync(slow, `
+      const step = () => { const part = process.stdin.read(20_000) ?? process.stdin.read(); if (part) process.stdout.write(part); };
+      process.stdin.on('end', () => process.exit(0));
+      setInterval(step, 100);
+    `);
+    repo.git('config', 'remote.origin.uploadpack', script(join(repo.path, '.git', 'upload-lento'), `git-upload-pack "$@" | '${process.execPath}' '${slow}'`));
+    await use([repo]);
+    const before = performance.now();
+    expect((await run('fetch', [await target(repo)]))[0]).toMatchObject({ ok: true });
+    expect(performance.now() - before).toBeGreaterThan(2 * limits.silentMs); // il trasferimento è stato davvero lento
+    expect(repo.git('cat-file', '-s', 'origin/develop:grande.bin').trim()).toBe('1000000');
+  });
+
+  it('dopo molte richieste a caso, con annullamenti, errori e chiusura, non resta occupato nulla', async () => {
+    let seed = 8;
+    const random = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };
+    const repos = await Promise.all(Array.from({ length: 6 }, develop));
+    const doubles = join(base, 'sovrapposti');
+    for (const [i, repo] of repos.entries()) {
+      const lock = join(base, `in-corso-${i}`);
+      const alone = (body: string) => `mkdir '${lock}' 2>/dev/null || echo x >> '${doubles}'\n${body}\nrmdir '${lock}' 2>/dev/null`;
+      hook(repo, 'pre-commit', alone('sleep 0.05'));
+      hook(repo, 'pre-push', alone('sleep 0.05'));
+      branch(repo, 'f', { push: true, more: 1 });
+      if (i === 5) repo.git('remote', 'set-url', 'origin', join(base, 'non-esiste.git'));
+      spyFetch(repo, 'sleep 0.05');
+    }
+    await use(repos);
+    const own = await start();
+    const mine = await api(own);
+    const ids = await Promise.all(repos.map((repo) => target(repo)));
+    const sent: Promise<any>[] = [];
+    const codes = new Set<string>();
+    const ask = (path: string, body: object) => {
+      const drop = random(4) === 0 ? random(150) : null;
+      sent.push(mine.lines(path, { ws: 'w1', ...body }, (line) => {
+        if (line.type === 'start' && drop !== null) setTimeout(() => void mine.post('/api/cancel', { job: line.job }).catch(() => {}), drop);
+        if ('ok' in line) codes.add(line.ok ? 'ok' : line.code);
+      }).catch(() => []));
+    };
+    for (let i = 0; i < 40; i++) {
+      const n = random(6);
+      writeFileSync(join(repos[n]!.path, `${i}.txt`), `${i}`);
+      const operations = [{ op: 'fetch' }, { op: 'stage', paths: ['.'] }, { op: 'commit', message: `n. ${i}`, amend: false }, { op: 'push', ref: heads('f'), sha: sha(repos[n]!, 'f') }];
+      if (random(4) === 0) ask('/api/group/run', { action: 'fetch', targets: ids });
+      else ask('/api/run', { repo: ids[n]!.repo, operation: operations[random(4)] });
+      if (random(3) === 0) await new Promise((r) => setTimeout(r, random(80)));
+    }
+    await Promise.all(sent);
+    expect([own.jobs(), queueState()]).toEqual([0, { running: 0, waiting: 0, slots: 0 }]);
+    for (const code of ['ok', 'cancelled', 'failed']) expect([...codes]).toContain(code);
+    expect(existsSync(doubles)).toBe(false);
+    // E di nuovo, con la chiusura del server nel mezzo.
+    for (let i = 0; i < 6; i++) ask('/api/group/run', { action: 'fetch', targets: ids });
+    await until(() => queueState().slots === 4);
+    await own.close();
+    await Promise.all(sent);
+    expect([own.jobs(), queueState()]).toEqual([0, { running: 0, waiting: 0, slots: 0 }]);
+  });
+
   it('ferma anche il fetch di un pull singolo', async () => {
     limits.silentMs = 500;
     const repo = await develop();
@@ -796,7 +927,7 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
     const group = run('push', targets.slice(0, 4));
     await until(() => count(started) === 4);
     const waiting = run('push', targets.slice(4));
-    await new Promise((r) => setTimeout(r, 1000)); // è il suo turno, ma i posti sono tutti presi
+    await new Promise((r) => setTimeout(r, 1000)); // il repository è libero, ma i posti sono tutti presi
     last.git('branch', '-q', '--set-upstream-to=fork/f');
     const before = refsOf(fork);
     writeFileSync(go, '');
@@ -826,6 +957,58 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
     expect((await group).every((r) => r!.ok)).toBe(true);
     await Promise.all(commits);
     expect(early).toBe(true);
+  });
+});
+
+describe('fine dell\'output', () => {
+  const HUGE = 5_000_000;
+  const tailOf = (text: string, chunk = 65_536) => {
+    const tail = outputTail();
+    for (let i = 0; i < text.length; i += chunk) tail.add(text.slice(i, i + chunk));
+    return tail.read();
+  };
+
+  it('una riga sola di 5 MB non blocca il server, qualunque sia la dimensione dei pezzi', () => {
+    for (const chunk of [100, 65_536, HUGE]) {
+      const start = performance.now();
+      expect(tailOf('x'.repeat(HUGE), chunk)).toBe('x'.repeat(8192));
+      expect(tailOf(`${'a\r'.repeat(HUGE / 2)}fine\n`, chunk)).toBe('fine');
+      expect(tailOf(`${'\r'.repeat(HUGE)}fine`, chunk)).toBe('fine');
+      expect(tailOf('\n'.repeat(HUGE / 10) + 'fine', chunk).trim()).toBe('fine');
+      expect(performance.now() - start, String(chunk)).toBeLessThan(2000);
+    }
+  });
+
+  it('se l\'ultima riga da sola supera 8 KB se ne tiene la fine, senza spezzare un carattere', () => {
+    for (const [unit, bytes] of [['è', 2], ['€', 3], ['😀', 4]] as const) {
+      for (const lead of ['', 'a', 'ab', 'abc']) {
+        const text = tailOf(`prima riga\n${lead}${unit.repeat(9000)}${lead}\n`);
+        expect(text).toBe(unit.repeat(Math.floor((8192 - lead.length) / bytes)) + lead);
+      }
+    }
+  });
+
+  it('tiene solo righe intere, e di una riga riscritta solo l\'ultima versione', () => {
+    const chunked = (text: string) => [1, 2, 3, 7, 1000].map((n) => tailOf(text, n));
+    for (const text of chunked('uno\r\ndue\n10%\r50%\r100%, fatto.\ntre\r')) expect(text).toBe('uno\ndue\n100%, fatto.\ntre');
+    const long = 'y'.repeat(9000);
+    expect(tailOf(`persa\n${long}\nfine\n`)).toBe('fine');
+    expect(tailOf(`persa\n${'z'.repeat(8187)}\nfine\n`)).toBe(`${'z'.repeat(8187)}\nfine`);
+    expect(tailOf(`persa\n${'z'.repeat(8188)}\nfine\n`)).toBe('fine');
+    expect(tailOf('')).toBe('');
+  });
+
+  it.skipIf(IS_WINDOWS)('un hook che scrive una riga di 5 MB non ferma le altre richieste', async () => {
+    const repo = await develop();
+    branch(repo, 'f', { push: true, more: 1 });
+    hook(repo, 'pre-push', `head -c ${HUGE} /dev/zero | tr '\\0' x >&2; exit 1`);
+    await use([repo]);
+    const [row] = await preview('push');
+    const start = performance.now();
+    const [result] = await run('push', [row!.target]);
+    expect(performance.now() - start).toBeLessThan(5000);
+    expect(result).toMatchObject({ ok: false, code: 'failed' });
+    expect(Buffer.byteLength(result!.output!)).toBeLessThanOrEqual(8192);
   });
 });
 

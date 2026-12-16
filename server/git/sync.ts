@@ -86,10 +86,13 @@ async function fetchRemote(ctx: Context, remote: string): Promise<void> {
   try {
     for (const { flags, rules } of runs) {
       // --refmap vuoto: altrimenti git applica comunque le regole configurate, oltre a quelle indicate qui.
+      // I submodule no: uno lento verrebbe fermato con tutto il resto, e "git submodule update" scarica da sé ciò che gli serve.
       // --progress: senza un terminale un trasferimento lungo tacerebbe, e sembrerebbe un remoto che non risponde.
-      const args = ['fetch', '--progress', '--no-prune-tags', ...flags, ...(rules ? ['--refmap=', '--stdin'] : []), remote];
+      const args = ['fetch', '--progress', '--no-recurse-submodules', '--no-prune-tags', ...flags, ...(rules ? ['--refmap=', '--stdin'] : []), remote];
       await git(path, args, {
         mode: 'write', network: true, silentMs: limits.silentMs, unattended: ctx.unattended,
+        // Con meno di 100 oggetti git userebbe unpack-objects, che senza un terminale tace anche con --progress.
+        config: [['fetch.unpackLimit', '1'], ['transfer.unpackLimit', '1']],
         signal: ctx.signal, onOutput: ctx.onOutput, input: rules?.map((r) => `${r}\n`).join(''),
       });
     }

@@ -1,6 +1,6 @@
 import type { RepoInfo, Workspace } from '../../shared/api';
 import { lastFetch } from '../git/last-fetch';
-import { enqueueIdle, parallel, withNetwork } from '../git/queue';
+import { enqueueIdle, parallel } from '../git/queue';
 import { execute } from '../git/write';
 import { loadWorkspaces } from './config';
 import { repoPaths } from './discover';
@@ -8,7 +8,7 @@ import { repoPaths } from './discover';
 const MINUTE_MS = 60_000;
 export const MIN_MINUTES = 1;
 export const MAX_MINUTES = 24 * 60;
-// Metà dei posti di rete, e i workspace uno dopo l'altro: gli altri restano a ciò che chiede l'utente.
+// Pochi, e i workspace uno dopo l'altro: un fetch in corso su una rete ferma tiene il suo posto anche se l'utente ne aspetta uno.
 const PARALLEL = 2;
 // I timer di due workspace con lo stesso intervallo possono scattare con qualche millisecondo di differenza.
 const TOLERANCE_MS = 5_000;
@@ -81,19 +81,19 @@ export function createAutoFetch(deps: Deps): { refresh(): Promise<void>; close()
     const due = found.filter((f) => f !== null).sort((a, b) => (a.last ?? 0) - (b.last ?? 0));
     await parallel(due, PARALLEL, async ({ repo, paths }) => {
       const { commonDir } = paths;
+      let done = false;
       try {
-        const last = await lastFetch(paths); // il giro può durare: nel frattempo può averlo scaricato l'utente
-        if (stop.signal.aborted || fresh(commonDir, last)) return;
-        const work = enqueueIdle(commonDir, (yielded) => {
-          const signal = AbortSignal.any([stop.signal, yielded]);
-          return withNetwork(signal, async () => { await execute({ repo, ws, signal, onOutput: () => {}, unattended: true }, { op: 'fetch' }); });
+        await enqueueIdle(commonDir, stop.signal, async (signal) => {
+          // Al proprio turno: mentre aspettava può averlo scaricato l'utente, o un altro workspace.
+          const last = await lastFetch(paths);
+          if (fresh(commonDir, last)) return;
+          const attempt = { tick, left: last };
+          attempts.set(commonDir, attempt);
+          await execute({ repo, ws, signal, onOutput: () => {}, unattended: true }, { op: 'fetch' });
+          attempt.left = await lastFetch(paths);
+          done = true;
         });
-        if (work === null) return;
-        const attempt = { tick, left: last };
-        attempts.set(commonDir, attempt);
-        await work;
-        attempt.left = await lastFetch(paths);
-        await deps.fetched(ws, repo);
+        if (done) await deps.fetched(ws, repo);
       } catch { /* rete assente o credenziali mancanti: si riprova al prossimo giro */ }
     });
   }
