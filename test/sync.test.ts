@@ -619,6 +619,50 @@ describe('push', () => {
     expect(refsOf(repo.remote!)['refs/heads/main']).toBe(theirs);
   });
 
+  describe('push normale dopo aver riscritto commit già inviati', () => {
+    const FORCE = /ha ancora la versione precedente dei tuoi commit: un push forzato la sostituisce/;
+    /** Branch già inviato il cui ultimo commit è stato poi corretto in locale. */
+    async function amended(branch: string, opts: { follow: boolean }): Promise<{ repo: TestRepo; old: string }> {
+      const repo = await withDevelop();
+      if (branch !== 'develop') repo.git('switch', '-q', '-c', branch);
+      const old = repo.commit('mio');
+      repo.git('push', '-q', ...(opts.follow ? ['-u'] : []), 'origin', branch);
+      repo.git('commit', '-q', '--amend', '-m', 'mio corretto');
+      return { repo, old };
+    }
+
+    it('spiega che il remoto ha la versione precedente e che serve il push forzato', async () => {
+      const { repo, old } = await amended('feature/S3-1-a', { follow: true });
+      const end = await push(repo, 'feature/S3-1-a');
+      expect(end).toMatchObject({ ok: false, code: 'rejected' });
+      expect(end.message).toMatch(FORCE);
+      expect(end.message).not.toMatch(/integrali/);
+      expect(refsOf(repo.remote!)['refs/heads/feature/S3-1-a']).toBe(old);
+      expect(await forcePush(repo, 'feature/S3-1-a', old)).toMatchObject({ ok: true });
+    });
+
+    it('non lo propone se il remoto ha un commit mai passato dal branch, anche se già scaricato', async () => {
+      const { repo } = await amended('feature/S3-1-b', { follow: true });
+      colleague(repo, 'feature/S3-1-b');
+      for (let i = 0; i < 2; i++) {
+        const end = await push(repo, 'feature/S3-1-b');
+        expect(end).toMatchObject({ ok: false, code: 'rejected' });
+        expect(end.message).toMatch(/contiene commit che qui mancano/);
+        expect(end.message).not.toMatch(/forzato/);
+        repo.git('fetch', '-q');
+      }
+    });
+
+    it('non lo propone su un branch protetto, né dove il push forzato sarebbe rifiutato', async () => {
+      for (const [branch, follow] of [['develop', true], ['feature/S3-1-c', false]] as const) {
+        const { repo } = await amended(branch, { follow }); // senza branch seguito il push forzato non è ammesso
+        const end = await push(repo, branch);
+        expect(end, branch).toMatchObject({ ok: false, code: 'rejected' });
+        expect(end.message, branch).not.toMatch(/forzato/);
+      }
+    });
+  });
+
   it.skipIf(IS_WINDOWS)('push rifiutato da un hook del remoto dà "rejected" e non imposta il branch seguito', async () => {
     const repo = await fresh();
     serverHook(repo, 'pre-receive', 'echo "non si può" >&2; exit 1');

@@ -5,7 +5,7 @@ import type { ErrorCode, Operation } from '../../shared/api';
 import { configValues, currentRef, moveHead, remoteNames, requireIdle, SHA, shaOf } from './branch-ops';
 import { HEADS, integrationRef, isProtected, REMOTES, sentUpstream, shortName, type RefRow } from './branches';
 import { headOf, invalid, lines, lockFailure, shortHash, words } from './commit';
-import { readRefs } from './read';
+import { readRefs, wasTipOf } from './read';
 import { git, GitError } from './run';
 import type { Context } from './write';
 
@@ -185,7 +185,7 @@ async function isAncestor(path: string, older: string, newer: string): Promise<b
   try { await git(path, ['merge-base', '--is-ancestor', older, newer]); return true; } catch { return false; }
 }
 
-interface Push { op: Extract<Operation, { op: 'push' | 'forcePush' }>; target: PushTarget; refspec: string; urls: string[]; trace: string; }
+interface Push { op: Extract<Operation, { op: 'push' | 'forcePush' }>; target: PushTarget; refspec: string; urls: string[]; trace: string; /** Il branch accetta un push forzato. */ forceable: boolean; }
 
 /**
  * L'esito di un push che git non ha concluso con successo. Dipende solo dalla riga di git per il nostro refspec e da dove punta il
@@ -199,7 +199,7 @@ interface Push { op: Extract<Operation, { op: 'push' | 'forcePush' }>; target: P
  *
  * Con più indirizzi vale lo stesso, contando righe e indirizzi.
  */
-async function settlePush(ctx: Context, { op, target, refspec, urls, trace }: Push, error: GitError): Promise<void> {
+async function settlePush(ctx: Context, { op, target, refspec, urls, trace, forceable }: Push, error: GitError): Promise<void> {
   const { path } = ctx.repo;
   const name = `${target.remote}/${target.branch}`;
   const fail = (code: ErrorCode, message: string) => new GitError(code, message, error.stderr);
@@ -230,7 +230,11 @@ async function settlePush(ctx: Context, { op, target, refspec, urls, trace }: Pu
     const refused = `Il push su ${name} è stato rifiutato: leggi l'output di git. `;
     if (arrived || unread) throw fail('failed', refused + state);
     if (op.op === 'forcePush' && tip !== op.remoteSha) throw fail('rejected', `${refused}${name} non è più al commit mostrato: fai fetch e ricontrolla prima di sostituirlo`);
-    if (op.op === 'push' && tip && !await isAncestor(path, tip, op.sha)) throw fail('rejected', `${refused}${name} contiene commit che qui mancano: fai fetch e integrali prima di riprovare`);
+    if (op.op === 'push' && tip && !await isAncestor(path, tip, op.sha)) {
+      throw fail('rejected', refused + (forceable && await wasTipOf(path, op.ref, tip)
+        ? `${name} ha ancora la versione precedente dei tuoi commit: un push forzato la sostituisce`
+        : `${name} contiene commit che qui mancano: fai fetch e integrali prima di riprovare`));
+    }
     throw fail('rejected', refused + state);
   }
   if (accessDenied(error.stderr)) throw fail('auth', `Push su ${name} non riuscito: ${DENIED}. ${state}`);
@@ -254,13 +258,12 @@ export async function pushOperation(ctx: Context, op: Extract<Operation, { op: '
   if (!row) return invalid('Il branch da inviare non esiste');
   const integration = await integrationRef(path, ctx.ws);
   const tracked = await trackingOf(path, row);
+  const shielded = [row.ref, row.upstream, tracked && `${HEADS}${tracked.branch}`].some((ref) => ref && isProtected(ref, integration));
+  const followed = tracked !== null && !row.gone;
   if (op.op === 'forcePush') {
-    const names = [row.ref, row.upstream, tracked && `${HEADS}${tracked.branch}`];
-    if (names.some((ref) => ref && isProtected(ref, integration))) {
-      throw new GitError('protected', 'Il push forzato non è permesso sul branch di integrazione, né su develop, master e main');
-    }
+    if (shielded) throw new GitError('protected', 'Il push forzato non è permesso sul branch di integrazione, né su develop, master e main');
     if (!SHA.test(op.remoteSha) || /^0+$/.test(op.remoteSha)) return invalid('Il commit remoto da sostituire non è valido');
-    if (!tracked || row.gone) return invalid('Il branch non segue un branch remoto esistente: non c\'è nulla da sostituire');
+    if (!followed) return invalid('Il branch non segue un branch remoto esistente: non c\'è nulla da sostituire');
   }
   const target = await pushTarget(path, row, tracked, integration);
   const name = `${target.remote}/${target.branch}`;
@@ -292,7 +295,7 @@ export async function pushOperation(ctx: Context, op: Extract<Operation, { op: '
     upToDate = results.length === urls.length && results.every((r) => r.flag === '=');
   } catch (error) {
     if (!(error instanceof GitError)) throw error;
-    await settlePush(ctx, { op, target, refspec, urls, trace }, error);
+    await settlePush(ctx, { op, target, refspec, urls, trace, forceable: !shielded && followed }, error);
     note = ' (il remoto lo ha ricevuto, poi la connessione si è interrotta: controlla l\'output)';
   } finally {
     // L'esito del push è già deciso: una cartella temporanea rimasta non deve cambiarlo.

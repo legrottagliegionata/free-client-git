@@ -123,6 +123,11 @@ export async function readLog(path: string, q: { ref: string | null; skip: numbe
 
 const MAX_REPLACED = 100;
 
+/** Il commit è già stato la punta del branch locale. Senza reflog non si può dire: vale come mai passato. */
+export async function wasTipOf(path: string, ref: string, sha: string): Promise<boolean> {
+  try { return (await git(path, ['log', '-g', '--format=%H', '--end-of-options', ref, '--'])).split('\n').includes(sha); } catch { return false; }
+}
+
 /**
  * Commit che un push forzato del branch toglierebbe dal remoto, secondo l'ultimo fetch.
  * integrated: il commit remoto è già passato dal branch locale, quindi non si perde il lavoro di altri.
@@ -134,12 +139,7 @@ export async function readReplaced(path: string, ref: string): Promise<Replaced>
   const remote = local.upstream?.startsWith('refs/remotes/') ? refs.find((r) => r.ref === local.upstream) : undefined;
   if (!remote) throw new GitError('invalid', 'Il branch non segue un branch remoto esistente');
   const { commits } = await readLog(path, { ref: `${local.sha}..${remote.sha}`, skip: 0, limit: MAX_REPLACED });
-  let integrated = commits.length === 0;
-  if (!integrated) {
-    try {
-      integrated = (await git(path, ['log', '-g', '--format=%H', '--end-of-options', ref, '--'])).split('\n').includes(remote.sha);
-    } catch { /* senza reflog non si può dire: resta l'avviso */ }
-  }
+  const integrated = commits.length === 0 || await wasTipOf(path, ref, remote.sha);
   return { remoteSha: remote.sha, commits, integrated };
 }
 
