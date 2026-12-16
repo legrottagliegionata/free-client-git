@@ -211,6 +211,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
 |---|---|
 | mai inviato, nessun commit proprio | `new` |
 | mai inviato, 1 commit | `unpublished` |
+| `feature/x` creato da `origin/develop`, che quindi segue `origin/develop`, con 1 commit | `unpublished`, `upstream` `null`: seguire il branch di integrazione con un altro nome non vuol dire essere stato inviato |
 | 1 avanti, 1 indietro rispetto al remoto | `diverged` |
 | 2 avanti | `ahead` |
 | 1 indietro | `behind` |
@@ -306,6 +307,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `il primo push imposta il branch seguito`
   - `push invia il branch indicato, non quello corrente`
   - `push e forcePush vanno al branch seguito anche se ha un nome diverso`: locale `lavoro`, remoto `feature/S3-9-x` → cambia solo `refs/heads/feature/S3-9-x`
+  - `push di un branch che segue develop con un altro nome crea origin/<nome del branch> e lo segue; develop sul remoto resta invariato`
   - `un branch locale che segue develop con un altro nome è protetto dal push forzato`
   - `push dà "stale" se il branch non è più a sha`
   - `push rifiutato dal remoto dà "rejected"`
