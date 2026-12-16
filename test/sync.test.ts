@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { JobLine, Replaced, Workspace } from '../shared/api';
 import { startServer } from '../server/http/server';
@@ -198,6 +199,30 @@ describe('fetch', () => {
     const output = lines.map((l) => (l.type === 'output' ? l.text : '')).join('');
     expect(output).toContain('+refs/notes/*:refs/notes/*');
     expect(output).not.toMatch(/branch locali/);
+  });
+
+  it('le destinazioni scritte in forma breve valgono come le intende git', async () => {
+    const repo = await fresh();
+    const specs = ['+refs/heads/main:remotes/origin/abbrev', '+refs/heads/main:tags/punta', '+refs/heads/main:heads/copia', '+refs/heads/main:copia-2'];
+    for (const spec of specs) repo.git('config', '--add', 'remote.origin.fetch', spec);
+    repo.git('tag', 'solo-mio');
+    const tip = sha(repo);
+    let output = '';
+    for (let i = 0; i < 2; i++) {
+      const lines = await run(repo, { op: 'fetch' });
+      expect(last(lines)).toMatchObject({ ok: true });
+      output += lines.map((l) => (l.type === 'output' ? l.text : '')).join('');
+    }
+    expect(sha(repo, 'refs/remotes/origin/abbrev')).toBe(tip);
+    expect(sha(repo, 'refs/tags/punta')).toBe(tip);
+    expect(sha(repo, 'refs/tags/solo-mio')).toBe(tip);
+    expect(repo.git('for-each-ref', '--format=%(refname)', 'refs/heads').trim()).toBe('refs/heads/main');
+    expect(output).not.toMatch(/\[deleted\]/);
+    const ignored = output.split('\n').find((l) => l.includes('ignorate'))!;
+    expect(ignored).toContain(specs[2]);
+    expect(ignored).toContain(specs[3]);
+    expect(ignored).not.toContain('abbrev');
+    expect(ignored).not.toContain('punta');
   });
 
   it('una regola di fetch per i tag non elimina quelli solo locali, ma i branch spariti si tolgono', async () => {
@@ -613,8 +638,6 @@ describe('push', () => {
   });
 
   describe('dopo un push non riuscito si dice solo ciò che il remoto conferma', () => {
-    const NOTHING = /[Nn]ulla è stato inviato/;
-
     it.skipIf(IS_WINDOWS)('se l\'hook pre-push invia per conto suo e poi fallisce, il remoto ha già il commit', async () => {
       const repo = await fresh();
       repo.git('switch', '-q', '-c', 'nuovo');
@@ -623,7 +646,6 @@ describe('push', () => {
       const end = await push(repo, 'nuovo');
       expect(refsOf(repo.remote!)['refs/heads/nuovo']).toBe(mine);
       expect(end).toMatchObject({ ok: false, code: 'failed' });
-      expect(end.message).not.toMatch(NOTHING);
       expect(end.message).toMatch(/hook/);
       expect(end.message).toMatch(/ha già questo commit/);
       expect(end.message).toMatch(/fetch/);
@@ -640,30 +662,74 @@ describe('push', () => {
       expect(end.message).toMatch(/ha già questo commit/);
     });
 
-    it.skipIf(IS_WINDOWS)('"nulla è stato inviato" solo se il remoto è rimasto com\'era', async () => {
-      const repo = await fresh();
-      repo.commit('mio');
-      hook(repo, 'pre-push', 'exit 1');
-      const still = await push(repo, 'main');
-      expect(still).toMatchObject({ ok: false, code: 'failed' });
-      expect(still.message).toMatch(NOTHING);
+    /** Un clone superficiale: segue solo main, quindi per gli altri branch non c'è alcun riferimento remoto locale. */
+    async function shallow(repo: TestRepo): Promise<TestRepo> {
+      const path = join(dirname(repo.path), 'superficiale');
+      repo.git('clone', '-q', '--depth', '1', pathToFileURL(repo.remote!).href, path);
+      const clone: TestRepo = { ...repo, path, git: (...args) => repo.git('-C', path, '-c', 'user.name=Prova', '-c', 'user.email=p@example.com', ...args) };
+      await publish(clone);
+      return clone;
+    }
 
-      colleague(repo, 'main');
-      const moved = await push(repo, 'main');
-      expect(moved).toMatchObject({ ok: false, code: 'failed' });
-      expect(moved.message).not.toMatch(NOTHING);
-      expect(moved.message).toMatch(/origin\/main è cambiato/);
-      expect(moved.message).toMatch(/fetch/);
-    });
+    /** origin si legge da un indirizzo e riceve i push su un altro. */
+    function forked(repo: TestRepo): string {
+      const fork = addRemote(repo, 'fork');
+      repo.git('push', '-q', fork, 'main');
+      repo.git('remote', 'set-url', '--push', 'origin', fork);
+      return fork;
+    }
 
-    it.skipIf(IS_WINDOWS)('se il remoto non si può leggere il testo resta neutro', async () => {
-      const repo = await fresh();
-      repo.commit('mio');
-      hook(repo, 'pre-push', `mv '${repo.remote}' '${repo.remote}.via'\nexit 1`);
-      const end = await push(repo, 'main');
-      expect(end).toMatchObject({ ok: false, code: 'failed' });
-      expect(end.message).not.toMatch(NOTHING);
-      expect(end.message).toMatch(/fetch per controllare/);
+    const commit = (repo: TestRepo) => { repo.git('commit', '-q', '--allow-empty', '-m', 'mio'); return repo; };
+    const NOT_THERE = /origin\/\S+ non è a questo commit/;
+    const PENDING = /potrebbe ancora completarsi: fai fetch per controllare/;
+    interface Case { what: string; code?: string; setup(repo: TestRepo): TestRepo | Promise<TestRepo>; says: RegExp[]; pending?: boolean }
+    const cases: Case[] = [
+      { what: 'un hook ferma il push', setup: (r) => { hook(r, 'pre-push', 'exit 1'); return commit(r); }, says: [/hook/, NOT_THERE] },
+      { what: 'un hook ferma il push dopo che un collega ha inviato', setup: (r) => { colleague(r, 'main'); hook(r, 'pre-push', 'exit 1'); return commit(r); }, says: [/hook/, NOT_THERE] },
+      {
+        what: 'un hook ferma il secondo push da un clone superficiale',
+        async setup(r) {
+          const clone = await shallow(r);
+          clone.git('switch', '-q', '-c', 'nuovo');
+          commit(clone);
+          expect(await push(clone, 'nuovo')).toMatchObject({ ok: true });
+          hook(clone, 'pre-push', 'exit 1');
+          return commit(clone);
+        },
+        says: [/hook/, /origin\/nuovo non è a questo commit/],
+      },
+      { what: 'i push vanno a un altro indirizzo e un hook li ferma', setup: (r) => { forked(r); hook(r, 'pre-push', 'exit 1'); return commit(r); }, says: [/hook/, NOT_THERE] },
+      {
+        what: 'i push vanno a un altro indirizzo, un hook lo sposta altrove e si ferma',
+        setup(r) {
+          const fork = forked(r);
+          hook(r, 'pre-push', `git push -q --no-verify '${fork}' "$(git commit-tree 'HEAD^{tree}' -p HEAD~1 -m altro)":refs/heads/main\nexit 1`);
+          return commit(r);
+        },
+        says: [/hook/, NOT_THERE],
+      },
+      {
+        what: 'i push vanno a un altro indirizzo, un hook ci invia il commit e si ferma',
+        setup(r) { const fork = forked(r); hook(r, 'pre-push', `git push -q --no-verify '${fork}' HEAD:refs/heads/main\nexit 1`); return commit(r); },
+        says: [/hook/, /origin\/main ha già questo commit/, /fetch/],
+      },
+      { what: 'il branch non esiste ancora sul remoto', setup: (r) => { r.git('switch', '-q', '-c', 'nuovo'); hook(r, 'pre-push', 'exit 1'); return commit(r); }, says: [/origin\/nuovo non è a questo commit/] },
+      { what: 'il remoto muore prima di accettare', setup: (r) => { serverHook(r, 'pre-receive', 'kill -9 $PPID'); return commit(r); }, says: [NOT_THERE], pending: true },
+      { what: 'il remoto rifiuta', code: 'rejected', setup: (r) => { serverHook(r, 'pre-receive', 'exit 1'); return commit(r); }, says: [/rifiutato/, NOT_THERE] },
+      {
+        what: 'il remoto non si può più leggere',
+        setup(r) { hook(r, 'pre-push', `mv '${r.remote}' '${r.remote}.via'\nexit 1`); return commit(r); },
+        says: [/hook/, /[Nn]on è stato possibile controllare origin\/main/],
+      },
+    ];
+
+    it.skipIf(IS_WINDOWS).each(cases)('$what', async ({ code = 'failed', setup, says, pending = false }) => {
+      const repo = await setup(await fresh());
+      const end = await push(repo, current(repo).replace('refs/heads/', ''));
+      expect(end).toMatchObject({ ok: false, code });
+      for (const text of says) expect(end.message).toMatch(text);
+      if (pending) expect(end.message).toMatch(PENDING); else expect(end.message).not.toMatch(/potrebbe/);
+      expect(end.message).not.toMatch(/nulla è stato inviato|è cambiato|invariato/i);
     });
 
     /** Un remoto che accetta i push ma non risponde alle letture. */
@@ -685,7 +751,7 @@ describe('push', () => {
       expect(existsSync(asked)).toBe(true);
       expect(Date.now() - start).toBeLessThan(14_000);
       expect(end).toMatchObject({ ok: false, code: 'failed' });
-      expect(end.message).not.toMatch(NOTHING);
+      expect(end.message).toMatch(/[Nn]on è stato possibile controllare origin\/main/);
     }, 40_000);
 
     it.skipIf(IS_WINDOWS)('il controllo del remoto si può annullare', async () => {
@@ -845,7 +911,7 @@ describe('push forzato', () => {
     const { repo, branch, old } = await amended();
     const theirs = colleague(repo, branch);
     repo.git('config', 'push.useForceIfIncludes', 'true');
-    expect(await forcePush(repo, branch, old)).toMatchObject({ ok: false, code: 'rejected' });
+    expect(await forcePush(repo, branch, old)).toMatchObject({ ok: false, code: 'rejected', message: expect.stringMatching(/non è più al commit mostrato/) });
     repo.git('fetch', '-q'); // il riferimento remoto locale è aggiornato, ma l'utente ha visto il commit di prima
     expect(await forcePush(repo, branch, old)).toMatchObject({ ok: false, code: 'rejected' });
     expect(refsOf(repo.remote!)[`refs/heads/${branch}`]).toBe(theirs);
@@ -994,6 +1060,53 @@ describe('creare e cambiare branch', () => {
       expect(await result(repo, { op: 'createBranch', name, from: 'refs/heads/main' }), name).toMatchObject({ ok: false, code: 'invalid' });
     }
     expect(snapshot(repo)).toEqual(before);
+  });
+
+  it('un nome che differisce solo per le maiuscole da un branch esistente dà "invalid"', async () => {
+    const repo = await fresh();
+    repo.git('branch', 'feature/Uno');
+    repo.git('update-ref', 'refs/remotes/origin/FEATURE/uno', 'HEAD');
+    const before = snapshot(repo);
+    for (const [op, existing] of [
+      [{ op: 'createBranch', name: 'MAIN', from: 'refs/heads/main' }, 'main'],
+      [{ op: 'createBranch', name: 'Feature/uno', from: 'refs/heads/main' }, 'feature/Uno'],
+      [{ op: 'switch', ref: 'refs/remotes/origin/FEATURE/uno' }, 'feature/Uno'],
+    ] as const) {
+      const end = await result(repo, op);
+      expect(end, JSON.stringify(op)).toMatchObject({ ok: false, code: 'invalid' });
+      expect(end.message).toContain(`"${existing}"`);
+      expect(end.message).not.toMatch(/creato/);
+      expect(snapshot(repo)).toEqual(before);
+    }
+  });
+
+  it.skipIf(IS_WINDOWS)('non dice di aver creato un branch che non c\'è', async () => {
+    const repo = await fresh();
+    hook(repo, 'post-checkout', 'git update-ref -d refs/heads/sparito');
+    const end = await result(repo, { op: 'createBranch', name: 'sparito', from: 'refs/heads/main' });
+    expect(repo.git('for-each-ref', 'refs/heads/sparito')).toBe('');
+    expect(end).toMatchObject({ ok: false, code: 'failed' });
+    expect(end.message).not.toMatch(/creato/i);
+  });
+
+  it('il nome del branch corrente senza commit è già in uso; passare a quello remoto invece si può', async () => {
+    const full = await fresh();
+    const repo = await fresh({ empty: true });
+    repo.git('remote', 'add', 'origin', full.remote!);
+    repo.git('fetch', '-q');
+    repo.git('config', 'branch.main.remote', 'origin');
+    repo.git('config', 'branch.main.merge', 'refs/heads/altro');
+    const config = () => readFileSync(join(repo.path, '.git', 'config'), 'utf8');
+    const before = config();
+    for (const name of ['main', 'Main']) {
+      const end = await result(repo, { op: 'createBranch', name, from: 'refs/remotes/origin/main' });
+      expect(end, name).toMatchObject({ ok: false, code: 'invalid' });
+      expect(end.message).toContain('"main"');
+      expect(config()).toBe(before);
+    }
+    expect(await result(repo, { op: 'switch', ref: 'refs/remotes/origin/main' })).toMatchObject({ ok: true });
+    expect(upstreamOf(repo, 'main')).toBe('refs/remotes/origin/main');
+    expect(sha(repo)).toBe(sha(full));
   });
 
   it('switch su un branch solo remoto crea quello locale che lo segue', async () => {

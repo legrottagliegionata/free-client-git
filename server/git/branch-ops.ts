@@ -72,22 +72,24 @@ export async function moveHead(ctx: Context, move: Move): Promise<string> {
     if (!(error instanceof GitError)) throw error;
     failure = error;
   }
-  if (await move.arrived()) return failure ? ' (un hook finale è stato interrotto o è fallito: controlla l\'output)' : '';
+  // L'elenco, non la ricerca per nome: dove il disco non distingue le maiuscole troverebbe anche un altro branch.
+  const created = move.creates !== undefined && (await readRefs(path)).some((r) => r.ref === `${HEADS}${move.creates}`);
+  if (await move.arrived() && (created || move.creates === undefined)) return failure ? ' (un hook finale è stato interrotto o è fallito: controlla l\'output)' : '';
   if (!failure) throw new GitError('failed', 'Git non ha segnalato errori ma il branch non è quello atteso: controlla lo stato del repository');
-  const created = move.creates !== undefined && await shaOf(path, `${HEADS}${move.creates}`) !== null;
   const reason = await moveFailure(failure, !created && before !== null && before === await treeState(path));
   if (created) reason.message += `. Il branch "${move.creates}" è stato creato`;
   throw reason;
 }
 
-/** Un nome accettato da git e libero: "x" e "x/y" non possono esistere insieme. */
+/** Un nome accettato da git e libero: "x" e "x/y" non possono esistere insieme, e "X" e "x" non convivono su ogni disco. */
 async function requireFreeName(path: string, name: string, refs: RefRow[]): Promise<void> {
   if (name.startsWith('-') || name === 'HEAD') invalid('Il nome del branch non è valido');
   // Con il riferimento intero git non espande espressioni come @{-1}.
   try { await git(path, ['check-ref-format', `${HEADS}${name}`]); } catch { invalid('Il nome del branch non è valido'); }
   const ref = `${HEADS}${name}`;
-  const taken = refs.find((r) => r.ref === ref || r.ref.startsWith(`${ref}/`) || (r.ref.startsWith(HEADS) && ref.startsWith(`${r.ref}/`)));
-  if (taken) invalid(taken.ref === ref ? `Esiste già un branch "${name}"` : `Il nome è incompatibile con il branch "${shortName(taken.ref)}"`);
+  const same = (r: RefRow) => r.ref.toLowerCase() === ref.toLowerCase();
+  const taken = refs.find((r) => same(r) || r.ref.startsWith(`${ref}/`) || (r.ref.startsWith(HEADS) && ref.startsWith(`${r.ref}/`)));
+  if (taken) invalid(same(taken) ? `Esiste già un branch "${shortName(taken.ref)}"` : `Il nome è incompatibile con il branch "${shortName(taken.ref)}"`);
 }
 
 /**
@@ -108,6 +110,9 @@ export async function createBranchOperation(ctx: Context, op: Extract<Operation,
   await requireIdle(path);
   const refs = await readRefs(path);
   await requireFreeName(path, op.name, refs);
+  // Un branch senza commit non è tra i riferimenti, ma il nome è in uso.
+  const branch = await currentRef(path);
+  if (branch?.toLowerCase() === `${HEADS}${op.name}`.toLowerCase()) return invalid(`"${shortName(branch)}" è il branch corrente, che non ha ancora commit: scegli un altro nome`);
   if (SHA.test(op.from)) {
     try { await git(path, ['cat-file', '-e', `${op.from}^{commit}`]); } catch { return invalid('Il commit di partenza non esiste'); }
   } else if (!refs.some((r) => r.ref === op.from)) return invalid('Il punto di partenza non esiste: indica un branch, un tag o un commit');
