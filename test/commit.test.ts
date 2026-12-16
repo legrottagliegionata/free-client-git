@@ -664,7 +664,7 @@ describe('commit, di chi è davvero', () => {
     });
     const end = last(lines);
     expect(end).toMatchObject({ ok: false, code: 'stale' });
-    expect(end.message).toMatch(/altro programma/);
+    expect(end.message).toMatch(/altro commit/);
     expect(repo.git('log', '-1', '--format=%s').trim()).toBe('altrui');
     expect(staged(repo)).toEqual(['a.txt']);
   });
@@ -752,6 +752,171 @@ describe('commit, di chi è davvero', () => {
     }
     expect(last(await run(repo, { op: 'unstage', paths: ['README.md'] }))).toMatchObject({ ok: true });
     expect(snapshot(repo)).toEqual(before);
+  });
+});
+
+
+describe('commit, esito dedotto da ciò che è rimasto in stage', () => {
+  // Lo stesso hook gira anche per il commit dell'altro processo: dorme solo la prima volta.
+  const ONCE = 'if [ ! -e .git/gia ]; then : > .git/gia; echo avviato >&2; sleep 2; fi';
+  const hookCommit = 'C=$(git commit-tree "$(git rev-parse \'HEAD^{tree}\')" -p HEAD -m sopra) && git update-ref HEAD "$C"';
+
+  const prefix = 'printf \'PROJ-1 \' | cat - "$1" > "$1.nuovo" && mv "$1.nuovo" "$1"';
+  const changeId = 'printf "\\nChange-Id: I0123\\n" >> "$1"';
+  const cases = [
+    ['commit-msg', false], ['commit-msg', true], ['prepare-commit-msg', false], ['prepare-commit-msg', true],
+  ] as const;
+
+  it.skipIf(IS_WINDOWS).each(cases)('un hook %s cambia il messaggio e il post-commit viene annullato: esito positivo che lo dice (amend %s)', async (name, amend) => {
+    const body = name === 'commit-msg' ? changeId : prefix;
+    const repo = await fresh();
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    if (amend) { repo.git('commit', '-q', '-m', 'vecchio'); repo.write('b.txt', 'b\n'); repo.git('add', 'b.txt'); }
+    hook(repo, name, body);
+    hook(repo, 'post-commit', 'echo finale >&2; sleep 5');
+    let job = '';
+    const end = last(await run(repo, { op: 'commit', message: 'originale', amend }, (line) => {
+      if (line.type === 'start') job = line.job;
+      if (line.type === 'output' && line.text.includes('finale')) void client.post('/api/cancel', { job });
+    }));
+    expect(end).toMatchObject({ ok: true });
+    expect(end.message).toContain(repo.git('rev-parse', '--short', 'HEAD').trim());
+    expect(end.message).toMatch(/messaggio/);
+    expect(repo.git('log', '-1', '--format=%B')).not.toBe('originale\n');
+  });
+
+  it.skipIf(IS_WINDOWS)('un commit arrivato sopra il nostro durante il post-commit non cambia l\'esito', async () => {
+    const repo = await fresh();
+    hook(repo, 'post-commit', `${hookCommit}; echo finale >&2; sleep 5`);
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    let job = '';
+    const end = last(await run(repo, { op: 'commit', message: 'nostro', amend: false }, (line) => {
+      if (line.type === 'start') job = line.job;
+      if (line.type === 'output' && line.text.includes('finale')) void client.post('/api/cancel', { job });
+    }));
+    expect(end).toMatchObject({ ok: true });
+    expect(end.message).toContain(repo.git('rev-parse', '--short', 'HEAD~1').trim());
+    expect(end.message).not.toMatch(/messaggio/);
+    expect(repo.git('log', '-1', '--format=%s').trim()).toBe('sopra');
+  });
+
+  it.skipIf(IS_WINDOWS)('un altro processo che commette solo il proprio file lascia il nostro in stage: "stale"', async () => {
+    const repo = await fresh();
+    repo.commit('altro file', { 'altro.txt': 'uno\n' });
+    hook(repo, 'pre-commit', ONCE);
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    repo.write('altro.txt', 'due\n');
+    let moved = false;
+    const end = last(await run(repo, { op: 'commit', message: 'nostro', amend: false }, (line) => {
+      if (line.type === 'output' && line.text.includes('avviato') && !moved) {
+        moved = true;
+        repo.git('commit', '-q', '-m', 'altrui', '--only', 'altro.txt');
+      }
+    }));
+    expect(end).toMatchObject({ ok: false, code: 'stale' });
+    expect(end.message).toMatch(/in stage/);
+    expect(staged(repo)).toEqual(['a.txt']);
+  });
+
+  it.skipIf(IS_WINDOWS)('un altro processo che commette anche il nostro file: esito positivo con il messaggio da controllare', async () => {
+    const repo = await fresh();
+    hook(repo, 'pre-commit', ONCE);
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    let moved = false;
+    const end = last(await run(repo, { op: 'commit', message: 'nostro', amend: false }, (line) => {
+      if (line.type === 'output' && line.text.includes('avviato') && !moved) {
+        moved = true;
+        repo.git('commit', '-q', '-m', 'altrui');
+      }
+    }));
+    expect(end).toMatchObject({ ok: true });
+    expect(end.message).toContain(repo.git('rev-parse', '--short', 'HEAD').trim());
+    expect(end.message).toMatch(/messaggio/);
+    expect(staged(repo)).toEqual([]);
+  });
+
+  it.skipIf(IS_WINDOWS)('un altro processo che corregge con lo stesso messaggio e --only, con il nostro file ancora in stage: "stale"', async () => {
+    const repo = await fresh();
+    repo.commit('con altro', { 'altro.txt': 'uno\n' });
+    hook(repo, 'pre-commit', ONCE);
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    repo.write('altro.txt', 'due\n');
+    let moved = false;
+    const end = last(await run(repo, { op: 'commit', message: 'stesso', amend: true }, (line) => {
+      if (line.type === 'output' && line.text.includes('avviato') && !moved) {
+        moved = true;
+        repo.git('commit', '-q', '--amend', '--only', '-m', 'stesso', 'altro.txt');
+      }
+    }));
+    expect(end).toMatchObject({ ok: false, code: 'stale' });
+    expect(staged(repo)).toEqual(['a.txt']);
+  });
+
+  it.skipIf(IS_WINDOWS)('senza un commit riconoscibile e con nulla in stage dà "stale" senza dire che non è stato committato nulla', async () => {
+    const repo = await fresh();
+    hook(repo, 'pre-commit', ONCE);
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    let moved = false;
+    const end = last(await run(repo, { op: 'commit', message: 'nostro', amend: false }, (line) => {
+      if (line.type === 'output' && line.text.includes('avviato') && !moved) {
+        moved = true;
+        repo.git('update-ref', 'HEAD', repo.git('commit-tree', repo.git('write-tree').trim(), '-m', 'orfano').trim());
+      }
+    }));
+    expect(end).toMatchObject({ ok: false, code: 'stale' });
+    expect(end.message).toMatch(/ultimi commit/);
+    expect(end.message).not.toMatch(/nulla di ciò/);
+  });
+
+  it.skipIf(IS_WINDOWS)('un messaggio con accenti e i18n.logOutputEncoding=ISO-8859-1 è riconosciuto come il nostro', async () => {
+    const repo = await fresh();
+    repo.git('config', 'i18n.logOutputEncoding', 'ISO-8859-1');
+    hook(repo, 'post-commit', 'echo finale >&2; sleep 5');
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    let job = '';
+    const end = last(await run(repo, { op: 'commit', message: 'caffè più', amend: false }, (line) => {
+      if (line.type === 'start') job = line.job;
+      if (line.type === 'output' && line.text.includes('finale')) void client.post('/api/cancel', { job });
+    }));
+    expect(end).toMatchObject({ ok: true });
+    expect(end.message).not.toMatch(/messaggio/);
+  });
+});
+
+describe('percorsi normalizzati', () => {
+  async function conflicted(): Promise<TestRepo> {
+    const repo = await fresh();
+    repo.commit('base', { 'dir/conflitto.txt': 'base\n' });
+    repo.git('checkout', '-q', '-b', 'altro');
+    repo.commit('altro', { 'dir/conflitto.txt': 'altro\n' });
+    repo.git('checkout', '-q', 'main');
+    repo.commit('principale', { 'dir/conflitto.txt': 'principale\n' });
+    try { repo.git('merge', 'altro'); } catch { /* il conflitto è voluto */ }
+    return repo;
+  }
+
+  it.each(['.', './', './dir', 'dir/.', 'dir/./conflitto.txt', 'dir//conflitto.txt', './dir//', 'dir/'])('unstage di %j non perde il conflitto', async (path) => {
+    const repo = await conflicted();
+    const before = snapshot(repo);
+    expect(last(await run(repo, { op: 'unstage', paths: [path] }))).toMatchObject({ ok: false, code: 'invalid' });
+    expect(snapshot(repo)).toEqual(before);
+  });
+
+  it('stage di un percorso scritto in modo non canonico agisce sul file giusto', async () => {
+    const repo = await fresh();
+    repo.write('sub/uno.txt', '1\n');
+    repo.write('sub/due.txt', '2\n');
+    expect(last(await run(repo, { op: 'stage', paths: ['./sub//uno.txt'] }))).toMatchObject({ ok: true });
+    expect(staged(repo)).toEqual(['sub/uno.txt']);
+    expect(last(await run(repo, { op: 'stage', paths: ['.'] }))).toMatchObject({ ok: true });
+    expect(staged(repo)).toEqual(['sub/due.txt', 'sub/uno.txt']);
   });
 });
 

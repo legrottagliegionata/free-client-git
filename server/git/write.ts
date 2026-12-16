@@ -1,5 +1,5 @@
 import { readFile, stat } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, posix } from 'node:path';
 import type { Operation, RepoInfo, Workspace } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
 import { readDiff } from './read';
@@ -22,6 +22,13 @@ export function insideRepo(path: string): boolean {
   return !path.split(/[\\/]/).includes('..');
 }
 
+/** Forma canonica di un percorso del repository: "/" come separatore, senza "./", "//" o "/" finale; "." indica tutto. */
+function canonical(path: string): string | null {
+  if (!insideRepo(path)) return null;
+  const slashed = process.platform === 'win32' ? path.replace(/\\/g, '/') : path;
+  return posix.normalize(slashed).replace(/\/+$/, '') || '.';
+}
+
 function exact(value: Record<string, unknown>, keys: string[]): void {
   const extra = Object.keys(value).filter((k) => !keys.includes(k));
   if (extra.length) invalid(`Campo non previsto nell'operazione: ${extra.join(', ')}`);
@@ -41,15 +48,18 @@ export function parseOperation(value: unknown): Operation {
       exact(value, ['op', 'paths']);
       const paths = value.paths;
       if (!Array.isArray(paths) || paths.length === 0) return invalid('Indica almeno un file');
+      const normalized: string[] = [];
       for (const path of paths) {
-        if (typeof path !== 'string' || path === '' || !insideRepo(path)) return invalid('Un percorso non è valido: deve essere interno al repository');
+        const clean = typeof path === 'string' && path !== '' ? canonical(path) : null;
+        if (clean === null) return invalid('Un percorso non è valido: deve essere interno al repository');
+        normalized.push(clean);
       }
-      return { op: value.op, paths: paths as string[] };
+      return { op: value.op, paths: normalized };
     }
     case 'hunk': {
       exact(value, ['op', 'path', 'staged', 'hunk', 'digest']);
-      const path = text(value, 'path');
-      if (!insideRepo(path)) return invalid('Il percorso non è valido: deve essere interno al repository');
+      const path = canonical(text(value, 'path'));
+      if (path === null || path === '.') return invalid('Il percorso non è valido: deve indicare un file interno al repository');
       if (typeof value.staged !== 'boolean') return invalid('Il campo "staged" deve essere vero o falso');
       if (typeof value.hunk !== 'number' || !Number.isInteger(value.hunk) || value.hunk < 0) return invalid('Il numero del blocco non è valido');
       return { op: 'hunk', path, staged: value.staged, hunk: value.hunk, digest: text(value, 'digest') };
@@ -105,9 +115,8 @@ async function pathspecOperation(ctx: Context, op: Extract<Operation, { op: 'sta
     git(ctx.repo.path, ['--literal-pathspecs', ...args, ...extra, '--pathspec-from-file=-', '--pathspec-file-nul'], { mode: 'write', input, signal: ctx.signal, onOutput });
   if (!staging) {
     // Niente percorsi sulla riga di comando: i limiti degli argomenti (circa 32 000 caratteri su Windows) si superano con poche centinaia di file.
-    const asked = op.paths.map((p) => p.replace(/\/+$/, ''));
     const names = unmergedNames(await git(ctx.repo.path, ['ls-files', '-u', '-z']))
-      .filter((name) => asked.some((p) => name === p || name.startsWith(`${p}/`)));
+      .filter((name) => op.paths.some((p) => p === '.' || name === p || name.startsWith(`${p}/`)));
     if (names.length) return invalid(`Il file è in conflitto (${names.join(', ')}): toglierlo dallo stage perderebbe il conflitto. Risolvilo e mettilo in stage, oppure annulla il merge`);
   }
   try {
@@ -212,15 +221,49 @@ async function commitFailure(repo: RepoInfo, stderr: string): Promise<GitError> 
 
 const words = (output: string) => output.trim().split(/\s+/).filter(Boolean);
 
-/** Il commit in cima a HEAD è quello che abbiamo chiesto noi: stessi genitori e stesso messaggio dopo la pulizia. */
-async function isOurs(repo: RepoInfo, expectedParents: string[], message: string): Promise<boolean> {
+const MAX_SEARCH = 20;
+
+/** Tra HEAD e i suoi antenati in prima linea (fino al HEAD di prima) il commit con i genitori attesi: può stare sotto HEAD. */
+async function findCandidate(repo: RepoInfo, before: string | null, expectedParents: string[]): Promise<string | null> {
   try {
-    const [, ...parents] = words(await git(repo.path, ['rev-list', '--parents', '-n1', 'HEAD']));
-    if (parents.length !== expectedParents.length || parents.some((p, i) => p !== expectedParents[i])) return false;
+    const out = await git(repo.path, ['rev-list', '--first-parent', '--parents', `-n${MAX_SEARCH}`, 'HEAD']);
+    for (const line of out.split('\n').filter(Boolean)) {
+      const [sha, ...parents] = words(line);
+      if (sha === before) return null;
+      if (sha && parents.length === expectedParents.length && parents.every((p, i) => p === expectedParents[i])) return sha;
+    }
+  } catch { /* nessun candidato */ }
+  return null;
+}
+
+async function leftStaged(repo: RepoInfo): Promise<boolean> {
+  return (await git(repo.path, ['diff', '--cached', '--name-only', '--ignore-submodules=none', '-z', 'HEAD'])) !== '';
+}
+
+/**
+ * Git non ha dato esito positivo ma HEAD si è mosso. Si dice solo ciò che si è verificato:
+ * cosa è rimasto in stage e se un commit con i genitori attesi esiste.
+ */
+async function settleMovedHead(repo: RepoInfo, before: string | null, expectedParents: string[], message: string, stderr: string): Promise<string> {
+  let staged: boolean;
+  try { staged = await leftStaged(repo); } catch { staged = true; }
+  if (staged) {
+    throw new GitError('stale', 'Nel frattempo è stato creato un altro commit: le tue modifiche sono ancora in stage, riprova', stderr);
+  }
+  const candidate = await findCandidate(repo, before, expectedParents);
+  if (candidate === null) {
+    throw new GitError('stale', 'Il branch è cambiato nel frattempo: controlla gli ultimi commit prima di riprovare', stderr);
+  }
+  const short = (await git(repo.path, ['rev-parse', '--short', candidate])).trim();
+  let same = false;
+  try {
     const wanted = await git(repo.path, ['stripspace'], { input: message });
-    const actual = await git(repo.path, ['log', '-1', '--format=%B', 'HEAD']);
-    return actual.trimEnd() === wanted.trimEnd();
-  } catch { return false; }
+    const actual = await git(repo.path, ['log', '-1', '--format=%B', '--encoding=UTF-8', candidate]);
+    same = actual.trimEnd() === wanted.trimEnd();
+  } catch { /* si dice che il messaggio va controllato */ }
+  return same
+    ? `${short} (un hook finale è stato interrotto o è fallito: controlla l'output)`
+    : `${short}, ma il messaggio non è quello che hai scritto: un hook o un altro programma potrebbe averlo cambiato, controllalo`;
 }
 
 async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commit' }>): Promise<string> {
@@ -247,7 +290,7 @@ async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commi
   } catch {
     return invalid('Git non sa chi sei: imposta user.name e user.email (git config --global user.name "Nome" e git config --global user.email "indirizzo"), poi riprova');
   }
-  let interruptedHook = false;
+  let outcome: string | null = null;
   try {
     await git(repo.path, ['commit', ...(op.amend ? ['--amend'] : []), '--cleanup=whitespace', '-F', '-'], {
       mode: 'write', input: op.message, signal: ctx.signal, onOutput: ctx.onOutput,
@@ -259,15 +302,13 @@ async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commi
     if (after === null || after === before) {
       throw error.code === 'cancelled' ? error : await commitFailure(repo, error.stderr);
     }
-    if (!(await isOurs(repo, expectedParents, op.message))) {
-      throw new GitError('stale', 'Un altro programma ha creato un commit nel frattempo: nulla di ciò che hai preparato è stato committato. Ricarica lo stato e riprova', error.stderr);
-    }
-    interruptedHook = true;
+    outcome = await settleMovedHead(repo, before, expectedParents, op.message, error.stderr);
   }
+  const label = op.amend ? 'Commit corretto' : 'Commit creato';
+  if (outcome !== null) return `${label}: ${outcome}`;
   let short = '';
   try { short = (await git(repo.path, ['rev-parse', '--short', 'HEAD'])).trim(); } catch { /* il commit è comunque riuscito */ }
-  const done = `${op.amend ? 'Commit corretto' : 'Commit creato'}${short ? `: ${short}` : ''}`;
-  return interruptedHook ? `${done} (un hook finale è stato interrotto o è fallito: controlla l'output)` : done;
+  return `${label}${short ? `: ${short}` : ''}`;
 }
 
 /** Esegue un'operazione che scrive: restituisce il messaggio per l'utente, oppure lancia GitError. */
