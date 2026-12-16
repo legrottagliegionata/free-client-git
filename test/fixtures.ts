@@ -48,7 +48,7 @@ function plainGit(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-export async function makeRepo(opts: { remote?: boolean; branch?: string } = {}): Promise<TestRepo> {
+export async function makeRepo(opts: { remote?: boolean; branch?: string; empty?: boolean } = {}): Promise<TestRepo> {
   const base = ensureRoot();
   const branch = opts.branch ?? 'main';
   const dir = mkdtempSync(join(base, 'repo-'));
@@ -84,6 +84,7 @@ export async function makeRepo(opts: { remote?: boolean; branch?: string } = {})
     },
   };
 
+  if (opts.empty) return repo;
   repo.commit('iniziale', { 'README.md': 'prova\n' });
   if (remote) run('push', '-u', 'origin', branch);
   return repo;
