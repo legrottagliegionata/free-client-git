@@ -16,7 +16,7 @@ type Running = Awaited<ReturnType<typeof startServer>>;
 let base: string;
 let server: Running;
 let client: Api;
-const repos: TestRepo[] = [];
+let latest = ''; // repository della prova in corso
 const extraPaths: string[] = [];
 
 const until = async (check: () => boolean, ms = 8000) => {
@@ -29,14 +29,15 @@ const until = async (check: () => boolean, ms = 8000) => {
 
 async function fresh(opts: { empty?: boolean } = {}): Promise<TestRepo> {
   const repo = await makeRepo(opts);
-  repos.push(repo);
+  latest = repo.path;
   await publish();
   return repo;
 }
 
+/** Il workspace contiene solo il repository della prova in corso: con tutti i precedenti la scoperta rallenta a ogni prova. */
 async function publish(): Promise<void> {
   const ws: Workspace = {
-    id: 'w1', name: 'prova', roots: [], excluded: [], extra: repos.map((r) => r.path), order: [], favorites: [],
+    id: 'w1', name: 'prova', roots: [], excluded: [], extra: [latest], order: [], favorites: [],
     ticketPattern: '[A-Z][A-Z0-9]+-\\d+', integration: {}, done: {}, autoFetchMinutes: null,
   };
   await saveWorkspaces([ws]);
@@ -548,8 +549,8 @@ describe('commit, esiti veri', () => {
   });
 
   it('un sottomodulo in stage conta come modifica in stage', async () => {
-    const repo = await fresh();
     const lib = await fresh();
+    const repo = await fresh();
     repo.git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib.path, 'lib');
     repo.git('commit', '-q', '-m', 'sottomodulo');
     lib.commit('avanti', { 'nuovo.txt': 'n\n' });
@@ -710,7 +711,7 @@ describe('commit, di chi è davvero', () => {
     g('config', 'commit.gpgsign', 'false');
     writeFileSync(join(dir, 'a.txt'), 'a\n');
     g('add', 'a.txt');
-    repos.push({ path: dir } as TestRepo);
+    latest = dir;
     await publish();
     const lock = join(dir, '.git', 'index.lock');
     writeFileSync(lock, '');

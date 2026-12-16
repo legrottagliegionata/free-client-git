@@ -10,6 +10,10 @@ export interface GitOptions {
   timeoutMs?: number;
   /** Restituisce i byte esatti dell'output, senza decodifica. */
   raw?: boolean;
+  /** Configurazione valida solo per questo comando. Non si usa -c, che non accetta "=" nei nomi di branch e remoti. */
+  config?: [key: string, value: string][];
+  /** File in cui git registra ciò che fa (GIT_TRACE2_EVENT), separato da ciò che scrivono gli hook. */
+  trace?: string;
 }
 
 export class GitError extends Error {
@@ -60,7 +64,7 @@ function acquire(signal?: AbortSignal): Promise<() => void> {
   });
 }
 
-function buildEnv(mode: 'read' | 'write'): NodeJS.ProcessEnv {
+function buildEnv(mode: 'read' | 'write', opts: GitOptions): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const name of STRIPPED_ENV) delete env[name];
   env.GIT_TERMINAL_PROMPT = '0';
@@ -71,6 +75,16 @@ function buildEnv(mode: 'read' | 'write'): NodeJS.ProcessEnv {
     // In scrittura gli hook di commit (lint-staged e simili) devono ricevere i percorsi come li intendono loro.
     env.GIT_LITERAL_PATHSPECS = '1';
   }
+  if (opts.config) {
+    let count = Number(env.GIT_CONFIG_COUNT) || 0;
+    for (const [key, value] of opts.config) {
+      env[`GIT_CONFIG_KEY_${count}`] = key;
+      env[`GIT_CONFIG_VALUE_${count}`] = value;
+      count++;
+    }
+    env.GIT_CONFIG_COUNT = String(count);
+  }
+  if (opts.trace !== undefined) env.GIT_TRACE2_EVENT = opts.trace;
   return env;
 }
 
@@ -105,7 +119,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       // Su macOS e Linux il gruppo di processi dedicato toglie il terminale a SSH e permette di chiudere anche gli hook.
       const child = spawn('git', fullArgs, {
         cwd,
-        env: buildEnv(mode),
+        env: buildEnv(mode, opts),
         detached: !IS_WINDOWS,
         stdio: [opts.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         windowsHide: true,

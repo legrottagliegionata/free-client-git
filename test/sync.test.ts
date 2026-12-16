@@ -165,6 +165,42 @@ describe('fetch', () => {
     expect(sha(repo, 'refs/heads/solo-mio')).toBe(sha(repo));
   });
 
+  it('una regola di fetch che scrive nei branch locali viene ignorata, e si dice', async () => {
+    const repo = await fresh();
+    colleague(repo, 'main');
+    repo.git('config', '--unset-all', 'remote.origin.fetch');
+    repo.git('config', 'remote.origin.fetch', '+refs/heads/*:refs/heads/*');
+    const mine = repo.commit('mai inviato');
+    repo.git('branch', 'solo-mio');
+    repo.git('switch', '-q', '--detach');
+    repo.git('push', '-q', repo.remote!, 'HEAD~1:refs/heads/effimero');
+    const local = () => repo.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/tags');
+    const before = local();
+    const lines = await run(repo, { op: 'fetch' });
+    expect(last(lines)).toMatchObject({ ok: true });
+    expect(lines.map((l) => (l.type === 'output' ? l.text : '')).join('')).toMatch(/ignorat/);
+    expect(local()).toBe(before);
+    expect(sha(repo, 'main')).toBe(mine);
+    const remotes = refsOf(repo.remote!);
+    expect(sha(repo, 'refs/remotes/origin/main')).toBe(remotes['refs/heads/main']);
+    expect(sha(repo, 'refs/remotes/origin/effimero')).toBe(remotes['refs/heads/effimero']);
+    bare(repo.remote!, 'update-ref', '-d', 'refs/heads/effimero');
+    expect(await result(repo, { op: 'fetch' })).toMatchObject({ ok: true });
+    expect(repo.git('for-each-ref', 'refs/remotes/origin/effimero')).toBe('');
+    expect(local()).toBe(before);
+  });
+
+  it('una regola di fetch per i tag non elimina quelli solo locali, ma i branch spariti si tolgono', async () => {
+    const repo = await fresh();
+    repo.git('config', '--add', 'remote.origin.fetch', '+refs/tags/*:refs/tags/*');
+    repo.git('push', '-q', 'origin', 'main:effimero', 'main:refs/tags/loro');
+    bare(repo.remote!, 'update-ref', '-d', 'refs/heads/effimero');
+    repo.git('tag', 'solo-mio');
+    expect(await result(repo, { op: 'fetch' })).toMatchObject({ ok: true });
+    expect(repo.git('tag').trim().split('\n')).toEqual(['loro', 'solo-mio']);
+    expect(repo.git('for-each-ref', 'refs/remotes/origin/effimero')).toBe('');
+  });
+
   it.skipIf(IS_WINDOWS)('un accesso rifiutato dà "auth"', async () => {
     const repo = await fresh();
     const ssh = join(base, 'ssh-rifiutato');
@@ -230,6 +266,52 @@ describe('pull', () => {
     expect(end.message).toContain('README.md');
     expect(end.message).toContain('perché no.txt');
     expect(snapshot(repo)).toEqual(before);
+  });
+
+  it.each([
+    ['branch.main.mergeOptions', '-s ours'], ['branch.main.mergeOptions', '--no-ff'], ['pull.twohead', 'ours'],
+  ])('con %s = %s il pull resta un avanzamento diretto', async (key, value) => {
+    const repo = await fresh();
+    repo.git('config', key, value);
+    const arrived = colleague(repo, 'main', { 'README.md': 'del collega\n' });
+    expect(await result(repo, { op: 'pull' })).toMatchObject({ ok: true });
+    expect(sha(repo)).toBe(arrived);
+    expect(readFileSync(join(repo.path, 'README.md'), 'utf8')).toBe('del collega\n');
+  });
+
+  it('le opzioni di merge non contano neppure se il nome del branch contiene "="', async () => {
+    const repo = await fresh();
+    repo.git('switch', '-q', '-c', 'a=b');
+    repo.git('push', '-q', '-u', 'origin', 'a=b');
+    repo.git('config', 'branch.a=b.mergeOptions', '-s ours');
+    const arrived = colleague(repo, 'a=b');
+    expect(await result(repo, { op: 'pull' })).toMatchObject({ ok: true });
+    expect(sha(repo)).toBe(arrived);
+  });
+
+  it('un file ignorato che il pull sovrascriverebbe dà "dirty" e resta com\'è', async () => {
+    const repo = await fresh();
+    colleague(repo, 'main', { '.env': 'pubblico\n' });
+    writeFileSync(join(repo.path, '.git', 'info', 'exclude'), '.env\n');
+    repo.write('.env', 'SEGRETO\n');
+    const before = snapshot(repo);
+    const end = await result(repo, { op: 'pull' });
+    expect(end).toMatchObject({ ok: false, code: 'dirty' });
+    expect(end.message).toContain('.env');
+    expect(snapshot(repo)).toEqual(before);
+  });
+
+  it.skipIf(IS_WINDOWS)('un hook che ferma l\'avanzamento dopo l\'aggiornamento dei file non fa dire "dirty"', async () => {
+    const repo = await fresh();
+    colleague(repo, 'main', { 'README.md': 'suo\n' });
+    hook(repo, 'reference-transaction', `if [ "$1" = prepared ] && grep -q refs/heads/main; then printf 'error: Your local changes to the following files would be overwritten by merge:\\n\\tfinto.txt\\n' >&2; exit 1; fi`);
+    const before = sha(repo);
+    const end = await result(repo, { op: 'pull' });
+    expect(sha(repo)).toBe(before);
+    expect(readFileSync(join(repo.path, 'README.md'), 'utf8')).toBe('suo\n'); // i file sono già cambiati
+    expect(end).toMatchObject({ ok: false, code: 'failed' });
+    expect(end.message).not.toContain('finto.txt');
+    expect(end.message).toMatch(/alcuni file potrebbero/);
   });
 
   it('pull e push con HEAD staccato danno "invalid"', async () => {
@@ -465,7 +547,7 @@ describe('push', () => {
     const repo = await fresh();
     const mine = repo.commit('mio');
     const noise = [
-      'To /altrove', `printf '!\\trefs/heads/main:refs/heads/main\\t[rejected] (fetch first)\\n'`, 'echo "x: Permission denied (publickey)." >&2',
+      'To /altrove', `printf '!\\t${mine}:refs/heads/main\\t[rejected] (fetch first)\\n'`, 'echo "x: Permission denied (publickey)." >&2',
       'echo "fatal: Authentication failed for x" >&2', 'echo "fatal: Unable to create \'/x/index.lock\': File exists." >&2',
     ].map((l, i) => (i === 0 ? `echo "${l}"` : l)).join('\n');
     hook(repo, 'pre-push', `${noise}\nexit 1`);
@@ -479,6 +561,70 @@ describe('push', () => {
     expect(good).toMatchObject({ ok: true });
     expect(good.message).not.toMatch(/già aggiornato/);
     expect(refsOf(repo.remote!)['refs/heads/main']).toBe(mine);
+  });
+
+  const forged = {
+    '[rejected]': (line: string) => `printf 'To x\\n!\\t${line}\\t[rejected] (fetch first)\\nDone\\n'`,
+    '[remote rejected]': (line: string) => `printf 'To x\\n!\\t${line}\\t[remote rejected] (no)\\nDone\\n'`,
+    'un invio riuscito': (line: string) => `printf 'To x\\n \\t${line}\\taaa..bbb\\nDone\\n'`,
+    'nulla': () => ':',
+  };
+
+  it.skipIf(IS_WINDOWS).each(Object.entries(forged))('un hook pre-push che finge %s, sposta il riferimento remoto locale e fallisce: il push risulta fallito', async (_what, print) => {
+    const repo = await fresh();
+    const base = sha(repo);
+    for (const op of ['push', 'forcePush'] as const) {
+      const branch = op === 'push' ? 'main' : 'lavoro';
+      if (op === 'forcePush') {
+        rmSync(join(repo.path, '.git', 'hooks', 'pre-push'));
+        repo.git('switch', '-q', '-c', branch, base);
+        repo.git('push', '-q', '-u', 'origin', branch);
+      }
+      const mine = repo.commit('mio');
+      hook(repo, 'pre-push', `${print(`${mine}:refs/heads/${branch}`)}\ngit update-ref refs/remotes/origin/${branch} ${mine}\nexit 1`);
+      const before = refsOf(repo.remote!);
+      const end = op === 'push' ? await push(repo, branch) : await forcePush(repo, branch, base);
+      expect(end, op).toMatchObject({ ok: false, code: 'failed' });
+      expect(end.message).toMatch(/hook/);
+      expect(refsOf(repo.remote!)).toEqual(before);
+    }
+  });
+
+  it.skipIf(IS_WINDOWS).each(Object.entries(forged))('un hook pre-push che finge %s e lascia passare: se il remoto muore prima di accettare, il push risulta fallito', async (_what, print) => {
+    const repo = await fresh();
+    const mine = repo.commit('mio');
+    hook(repo, 'pre-push', `${print(`${mine}:refs/heads/main`)}\ngit update-ref refs/remotes/origin/main ${mine}`);
+    serverHook(repo, 'pre-receive', 'kill -9 $PPID');
+    const before = refsOf(repo.remote!);
+    const end = await push(repo, 'main');
+    expect(refsOf(repo.remote!)).toEqual(before);
+    expect(end).toMatchObject({ ok: false, code: 'failed' });
+    expect(end.message).toMatch(/fetch per controllare/);
+  });
+
+  it('con remote.origin.mirror=true si invia solo il nostro branch', async () => {
+    const repo = await fresh();
+    repo.git('push', '-q', 'origin', 'main:del-collega');
+    repo.git('config', 'remote.origin.mirror', 'true');
+    repo.git('branch', 'privato');
+    repo.git('tag', 'privato');
+    const mine = repo.commit('mio');
+    const before = refsOf(repo.remote!);
+    expect(await push(repo, 'main')).toMatchObject({ ok: true });
+    expect(refsOf(repo.remote!)).toEqual({ ...before, 'refs/heads/main': mine });
+  });
+
+  it('con più indirizzi di push non dice "già aggiornato" se uno dei due ha ricevuto qualcosa', async () => {
+    const repo = await fresh();
+    const second = addRemote(repo, 'secondo');
+    const mine = repo.commit('mio');
+    repo.git('push', '-q', repo.remote!, 'main');
+    for (const url of [second, repo.remote!]) repo.git('remote', 'set-url', '--add', '--push', 'origin', url);
+    const end = await push(repo, 'main');
+    expect(refsOf(second)).toEqual({ 'refs/heads/main': mine });
+    expect(end).toMatchObject({ ok: true });
+    expect(end.message).not.toMatch(/già aggiornato/);
+    expect((await push(repo, 'main')).message).toMatch(/già aggiornato/);
   });
 
   it('un remoto irraggiungibile dà "failed"', async () => {
@@ -755,6 +901,97 @@ describe('creare e cambiare branch', () => {
     }
   });
 
+  it('switch e createBranch non sovrascrivono i file ignorati', async () => {
+    const repo = await fresh();
+    repo.git('switch', '-q', '-c', 'vecchio');
+    repo.commit('una volta tracciati', { '.env': 'pubblico\n', cache: 'file\n' });
+    repo.git('push', '-q', 'origin', 'vecchio:solo-remoto');
+    repo.git('fetch', '-q');
+    repo.git('switch', '-q', 'main');
+    repo.commit('ignora', { '.gitignore': '.env\ncache/\n' });
+    repo.write('.env', 'PASSWORD\n');
+    repo.write('cache/dato.bin', 'prezioso\n');
+    const before = snapshot(repo);
+    for (const op of [{ op: 'switch', ref: 'refs/heads/vecchio' }, { op: 'switch', ref: 'refs/remotes/origin/solo-remoto' }, { op: 'createBranch', name: 'nuovo', from: 'refs/heads/vecchio' }]) {
+      const end = await result(repo, op);
+      expect(end, JSON.stringify(op)).toMatchObject({ ok: false, code: 'dirty' });
+      expect(end.message).toContain('.env');
+      expect(end.message).toContain('cache');
+      expect(snapshot(repo)).toEqual(before);
+    }
+  });
+
+  /** Un branch tolto senza git branch -d lascia la propria configurazione. */
+  function leftover(repo: TestRepo, name: string): void {
+    repo.git('branch', name);
+    for (const [key, value] of [['remote', 'origin'], ['merge', 'refs/heads/del-collega'], ['pushRemote', 'fork'], ['mergeOptions', '-s ours'], ['rebase', 'true']] as const) {
+      repo.git('config', `branch.${name}.${key}`, value);
+    }
+    repo.git('update-ref', '-d', `refs/heads/${name}`);
+  }
+  const branchConfig = (repo: TestRepo, name: string) => {
+    try { return repo.git('config', '--get-regexp', `^branch\\.${name}\\.`).trim().split('\n'); } catch { return []; }
+  };
+
+  it('la configurazione rimasta da un branch eliminato non passa a quello nuovo', async () => {
+    const repo = await fresh();
+    addRemote(repo, 'fork');
+    repo.git('push', '-q', 'origin', 'main:del-collega', 'main:remoto');
+    repo.git('fetch', '-q', 'origin');
+    leftover(repo, 'nuovo');
+    expect(await result(repo, { op: 'createBranch', name: 'nuovo', from: 'refs/heads/main' })).toMatchObject({ ok: true });
+    expect(branchConfig(repo, 'nuovo')).toEqual([]);
+    const before = refsOf(repo.remote!);
+    const mine = repo.commit('mio');
+    expect(await push(repo, 'nuovo')).toMatchObject({ ok: true });
+    expect(refsOf(repo.remote!)).toEqual({ ...before, 'refs/heads/nuovo': mine });
+
+    leftover(repo, 'remoto');
+    expect(await result(repo, { op: 'switch', ref: 'refs/remotes/origin/remoto' })).toMatchObject({ ok: true });
+    expect(branchConfig(repo, 'remoto')).toEqual(['branch.remoto.remote origin', 'branch.remoto.merge refs/heads/remoto']);
+  });
+
+  it('se la configurazione di quel nome non si può togliere il branch non si crea', async () => {
+    const repo = await fresh();
+    const global = process.env.GIT_CONFIG_GLOBAL!;
+    const saved = readFileSync(global, 'utf8');
+    writeFileSync(global, `${saved}\n[branch "altrove"]\n\tremote = origin\n\tmerge = refs/heads/main\n`);
+    try {
+      const before = snapshot(repo);
+      const end = await result(repo, { op: 'createBranch', name: 'altrove', from: 'refs/heads/main' });
+      expect(end).toMatchObject({ ok: false, code: 'invalid' });
+      expect(end.message).toContain('branch.altrove.');
+      expect(snapshot(repo)).toEqual(before);
+    } finally { writeFileSync(global, saved); }
+  });
+
+  it.each(['HEAD.lock', 'refs/heads/main.lock'])('con %s presente dice che alcuni file potrebbero essere già cambiati', async (lock) => {
+    const repo = await fresh();
+    const pulling = lock !== 'HEAD.lock';
+    if (pulling) colleague(repo, 'main', { 'README.md': 'nuovo\n' });
+    else {
+      repo.git('switch', '-q', '-c', 'altro');
+      repo.commit('altro', { 'README.md': 'nuovo\n' });
+      repo.git('switch', '-q', 'main');
+    }
+    const head = sha(repo);
+    writeFileSync(join(repo.path, '.git', lock), '');
+    const end = await result(repo, pulling ? { op: 'pull' } : { op: 'switch', ref: 'refs/heads/altro' });
+    expect(readFileSync(join(repo.path, 'README.md'), 'utf8')).toBe('nuovo\n');
+    expect(sha(repo)).toBe(head);
+    expect(end).toMatchObject({ ok: false, code: 'locked' });
+    expect(end.message).toMatch(/alcuni file potrebbero/);
+  });
+
+  it('se il nuovo branch nasce ma non ci si può spostare, lo si dice', async () => {
+    const repo = await fresh();
+    writeFileSync(join(repo.path, '.git', 'HEAD.lock'), '');
+    const end = await result(repo, { op: 'createBranch', name: 'a-meta', from: 'refs/heads/main' });
+    expect(end).toMatchObject({ ok: false, code: 'locked' });
+    expect(repo.git('branch', '--list', 'a-meta').trim()).toBe('a-meta');
+    expect(end.message).toMatch(/"a-meta" è stato creato/);
+  });
+
   it('switch su un branch aperto in un altro worktree dà "invalid" con il percorso', async () => {
     const repo = await fresh();
     const other = join(dirname(repo.path), 'altro worktree');
@@ -793,7 +1030,9 @@ describe('creare e cambiare branch', () => {
     const repo = await fresh();
     repo.git('branch', 'altro');
     writeFileSync(join(repo.path, '.git', 'index.lock'), '');
-    expect(await result(repo, { op: 'switch', ref: 'refs/heads/altro' })).toMatchObject({ ok: false, code: 'locked' });
+    const end = await result(repo, { op: 'switch', ref: 'refs/heads/altro' });
+    expect(end).toMatchObject({ ok: false, code: 'locked' });
+    expect(end.message).not.toMatch(/potrebbero/);
     expect(current(repo)).toBe('refs/heads/main');
   });
 });
@@ -846,6 +1085,16 @@ describe('strumento di merge esterno', () => {
     }));
     expect(end).toMatchObject({ ok: false, code: 'cancelled' });
     expect(repo.git('ls-files', '-u')).not.toBe('');
+  });
+
+  it.skipIf(IS_WINDOWS)('con il solo merge.guitool mergetool usa quello strumento', async () => {
+    const repo = await conflicted();
+    tool(repo, 'echo risolto > "$1"');
+    repo.git('config', '--unset', 'merge.tool');
+    repo.git('config', 'merge.guitool', 'prova');
+    expect(await result(repo, { op: 'mergetool' })).toMatchObject({ ok: true });
+    expect(readFileSync(join(repo.path, 'c.txt'), 'utf8')).toBe('risolto\n');
+    expect(repo.git('status', '--porcelain', '--untracked-files=all')).not.toContain('??');
   });
 
   it('mergetool senza conflitti, o senza uno strumento configurato, dà "invalid"', async () => {
