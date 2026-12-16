@@ -37,6 +37,12 @@ async function repoWith(...branches: string[]): Promise<TestRepo> {
 
 const names = (t: { groups: { name: string }[] }) => t.groups.map((g) => g.name);
 
+async function bare(dir: string): Promise<string> {
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('git', ['init', '-q', '--bare', dir]);
+  return dir;
+}
+
 describe('buildTickets', () => {
   it('raggruppa per codice e poi per nome del branch', async () => {
     const a = await repoWith('feature/S3-1-a');
@@ -144,5 +150,78 @@ describe('buildTickets', () => {
     vi.mocked(git).mockClear();
     expect(await buildTickets(workspace(), repos)).toEqual(first);
     expect(cherry()).toBe(0);
+  });
+
+  it('due worktree orfani dello stesso repository non duplicano i branch', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const w1 = `${a.path}-w1`;
+    const w2 = `${a.path}-w2`;
+    a.git('worktree', 'add', '--detach', w1);
+    a.git('worktree', 'add', '--detach', w2);
+    const repos = [{ ...(await info(a, 'w1')), id: 'w1', path: w1 }, { ...(await info(a, 'w2')), id: 'w2', path: w2 }];
+    const ticket = (await buildTickets(workspace(), repos))[0]!;
+    expect(ticket.groups.flatMap((g) => g.branches)).toHaveLength(1);
+  });
+
+  it('un branch remoto già in develop è remoteOnly done', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const b = await repoWith('feature/S3-1-a');
+    b.git('push', '-u', 'origin', 'feature/S3-1-a');
+    b.git('switch', 'develop');
+    b.git('merge', '--no-ff', '-m', 'merge', 'feature/S3-1-a');
+    b.git('push', 'origin', 'develop');
+    b.git('branch', '-D', 'feature/S3-1-a');
+    const ticket = (await buildTickets(workspace(), [await info(a, 'a'), await info(b, 'b')]))[0]!;
+    expect(ticket.groups[0]!.branches[1]).toMatchObject({ remoteOnly: true, branch: { state: 'done', missing: 0 } });
+    expect(ticket.closed).toBe(false);
+  });
+
+  it('considera tutti i remoti', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const b = await repoWith('feature/S3-1-b');
+    const other = await bare(`${b.path}-altro.git`);
+    b.git('remote', 'add', 'altro', other);
+    b.git('push', 'altro', 'feature/S3-1-b');
+    b.git('branch', '-D', 'feature/S3-1-b');
+    const ticket = (await buildTickets(workspace(), [await info(a, 'a'), await info(b, 'b')]))[0]!;
+    const remote = ticket.groups.find((g) => g.name === 'feature/S3-1-b')!.branches[0]!;
+    expect(remote).toMatchObject({ remoteOnly: true, branch: { ref: 'refs/remotes/altro/feature/S3-1-b', state: 'pushed' } });
+  });
+
+  it('senza branch di integrazione il remoto-only è pushed con missing null', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const b = await makeRepo({ remote: true });
+    b.git('switch', '-c', 'feature/S3-1-r');
+    b.commit('uno');
+    b.git('push', 'origin', 'feature/S3-1-r');
+    b.git('switch', 'main');
+    b.git('branch', '-D', 'feature/S3-1-r');
+    const ticket = (await buildTickets(workspace(), [await info(a, 'a'), await info(b, 'b')]))[0]!;
+    expect(ticket.groups.find((g) => g.name === 'feature/S3-1-r')!.branches[0]!.branch).toMatchObject({ state: 'pushed', missing: null, late: null });
+  });
+
+  it('se la lettura dei branch remoti fallisce il ticket non è chiuso', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    a.git('push', '-u', 'origin', 'feature/S3-1-a');
+    a.git('switch', 'develop');
+    a.git('merge', '--no-ff', '-m', 'merge', 'feature/S3-1-a');
+    a.git('push', 'origin', 'develop');
+    const b = await repoWith();
+    b.git('switch', '-c', 'feature/S3-1-r', 'develop');
+    b.commit('solo remoto');
+    b.git('push', 'origin', 'feature/S3-1-r');
+    b.git('switch', 'develop');
+    b.git('branch', '-D', 'feature/S3-1-r');
+    const repos = [await info(a, 'a'), await info(b, 'b')];
+    // Prima lettura con un'espressione che non vede il branch remoto: riempie la cache dei branch locali.
+    expect((await buildTickets(workspace({ ticketPattern: 'S3-1-a' }), repos))[0]).toMatchObject({ closed: true });
+    const original = vi.mocked(git).getMockImplementation()!;
+    vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) =>
+      args[0] === 'cherry' ? Promise.reject(new Error('guasto')) : original(cwd, args, opts)) as typeof git);
+    try {
+      expect((await buildTickets(workspace(), repos))[0]).toMatchObject({ code: 'S3-1', closed: false });
+    } finally {
+      vi.mocked(git).mockImplementation(original);
+    }
   });
 });

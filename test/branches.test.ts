@@ -162,18 +162,56 @@ describe('stato dei branch', () => {
     r.git('fetch', '--prune');
     expect(await branch(r, 'feature/S3-5-q')).toMatchObject({ state: 'check', hint: squash });
   });
-  it('senza il nome nel messaggio l\'hint è il primo commit con lo stesso contenuto dell\'ultimo mancante', async () => {
+  it('senza il nome nel messaggio l\'hint è il primo commit con lo stesso titolo dell\'ultimo mancante', async () => {
     const r = await develop();
     work(r, 'feature/z', 2);
     r.git('push', '-u', 'origin', 'feature/z');
     r.git('switch', 'develop');
+    r.commit('altro lavoro');
     r.git('merge', '--squash', 'feature/z');
-    r.git('commit', '-m', 'una modifica qualunque');
+    r.git('commit', '-m', 'feature/z 1');
     const squash = head(r);
     r.git('push', 'origin', 'develop');
     r.git('push', 'origin', '--delete', 'feature/z');
     r.git('fetch', '--prune');
     expect(await branch(r, 'feature/z')).toMatchObject({ state: 'check', hint: squash });
+  });
+  it('lo stesso contenuto con un titolo diverso non è un hint', async () => {
+    const r = await develop();
+    work(r, 'feature/y', 2);
+    r.git('push', '-u', 'origin', 'feature/y');
+    r.git('switch', 'develop');
+    r.git('merge', '--squash', 'feature/y');
+    r.git('commit', '-m', 'titolo diverso');
+    r.git('push', 'origin', 'develop');
+    r.git('push', 'origin', '--delete', 'feature/y');
+    r.git('fetch', '--prune');
+    expect(await branch(r, 'feature/y')).toMatchObject({ state: 'check', hint: null });
+  });
+  it('il nome del branch nel messaggio non può essere solo l\'inizio di un nome più lungo', async () => {
+    const r = await develop();
+    work(r, 'feature/S3-1', 1);
+    r.git('push', '-u', 'origin', 'feature/S3-1');
+    r.git('switch', 'develop');
+    r.commit('Merged in feature/S3-12 (pull request #2)');
+    r.git('push', 'origin', 'develop');
+    r.git('push', 'origin', '--delete', 'feature/S3-1');
+    r.git('fetch', '--prune');
+    expect(await branch(r, 'feature/S3-1')).toMatchObject({ state: 'check', hint: null });
+  });
+  it('l\'hint in cache non sopravvive a una rinomina del branch', async () => {
+    const r = await develop();
+    work(r, 'feature/S3-8-old', 1);
+    r.git('push', '-u', 'origin', 'feature/S3-8-old');
+    r.git('switch', 'develop');
+    r.commit('Merged in feature/S3-8-new (pull request #3)');
+    const found = head(r);
+    r.git('push', 'origin', 'develop');
+    r.git('push', 'origin', '--delete', 'feature/S3-8-old');
+    r.git('fetch', '--prune');
+    expect((await branch(r, 'feature/S3-8-old')).hint).toBeNull();
+    r.git('branch', '-m', 'feature/S3-8-old', 'feature/S3-8-new');
+    expect(await branch(r, 'feature/S3-8-new')).toMatchObject({ state: 'check', hint: found });
   });
   it('un check segnato concluso è done e torna check se il branch si muove', async () => {
     const r = await develop();
@@ -255,6 +293,105 @@ describe('stato dei branch', () => {
     r.git('push', '-u', 'origin', 'feature/s');
     r.git('tag', 'v1');
     expect((await readBranches(r.path, workspace())).map((b) => b.ref).sort()).toEqual(['refs/heads/develop', 'refs/heads/feature/s']);
+  });
+});
+
+describe('lavoro presente solo in un merge', () => {
+  function pushed(r: TestRepo, name: string) {
+    work(r, name, 1);
+    r.git('push', '-u', 'origin', name);
+  }
+  it('develop riportato nel branch con modifiche proprie nel merge non è done', async () => {
+    const r = await develop();
+    pushed(r, 'feature/mm');
+    r.git('switch', 'develop');
+    r.git('merge', '--no-ff', '-m', 'merge', 'feature/mm');
+    r.commit('altro in develop');
+    r.git('push', 'origin', 'develop');
+    r.git('switch', 'feature/mm');
+    r.git('merge', '--no-commit', '--no-ff', 'develop');
+    r.write('solo-nel-merge.txt', 'lavoro mio\n');
+    r.git('add', '-A');
+    r.git('commit', '-m', 'merge di develop con extra');
+    r.git('push');
+    r.git('switch', 'develop');
+    expect(await branch(r, 'feature/mm')).toMatchObject({ state: 'pushed', missing: 1 });
+  });
+  it('un merge con una risoluzione propria conta anche se il commit semplice è in develop', async () => {
+    const r = await develop();
+    pushed(r, 'feature/mr');
+    const sha = head(r);
+    r.git('switch', 'develop');
+    r.commit('altro in develop');
+    r.git('push', 'origin', 'develop');
+    r.git('switch', 'feature/mr');
+    r.git('merge', '--no-commit', '--no-ff', 'develop');
+    r.write('risoluzione.txt', 'mia\n');
+    r.git('add', '-A');
+    r.git('commit', '-m', 'merge con risoluzione');
+    r.git('push');
+    r.git('switch', 'develop');
+    r.git('cherry-pick', sha);
+    r.git('push', 'origin', 'develop');
+    expect(await branch(r, 'feature/mr')).toMatchObject({ state: 'pushed', missing: 1 });
+  });
+  it('un merge pulito di develop non conta e il branch è done', async () => {
+    const r = await develop();
+    pushed(r, 'feature/mc');
+    r.git('switch', 'develop');
+    r.git('merge', '--no-ff', '-m', 'merge', 'feature/mc');
+    r.commit('altro in develop');
+    r.git('push', 'origin', 'develop');
+    r.git('switch', 'feature/mc');
+    r.git('merge', '--no-ff', '-m', 'merge pulito', 'develop');
+    r.git('push');
+    r.git('switch', 'develop');
+    expect(await branch(r, 'feature/mc')).toMatchObject({ state: 'done', missing: 0 });
+  });
+});
+
+describe('upstream e scelte salvate', () => {
+  it.each([0, 1])('un branch creato da origin/main con %i commit non risulta inviato', async (commits) => {
+    const r = await develop();
+    r.git('push', 'origin', 'develop:main');
+    r.git('fetch');
+    r.git('switch', '-c', 'hotfix/S3-7', 'origin/main');
+    for (let i = 0; i < commits; i++) r.commit('fix');
+    expect(await branch(r, 'hotfix/S3-7')).toMatchObject({ upstream: null, gone: false, state: commits ? 'unpublished' : 'new' });
+  });
+  it.each([0, 1])('un branch con upstream locale (%i commit) non risulta inviato', async (commits) => {
+    const r = await develop();
+    r.git('switch', '-c', 'feature/l', '--track', 'develop');
+    for (let i = 0; i < commits; i++) r.commit('uno');
+    expect(await branch(r, 'feature/l')).toMatchObject({ upstream: null, state: commits ? 'unpublished' : 'new' });
+  });
+  it('un branch protetto con lo stesso nome del suo remoto resta tracciato', async () => {
+    const r = await makeRepo({ remote: true });
+    expect(await branch(r, 'main')).toMatchObject({ upstream: 'refs/remotes/origin/main', state: 'pushed' });
+  });
+  it('la copia locale di integrazione senza upstream confronta con l\'integrazione', async () => {
+    const r = await develop();
+    r.git('branch', '--unset-upstream', 'develop');
+    expect((await branch(r, 'develop')).state).toBe('pushed');
+    r.commit('non inviato');
+    expect(await branch(r, 'develop')).toMatchObject({ state: 'ahead', ahead: 1, upstream: null });
+  });
+  it('le scelte salvate sotto il repository principale valgono per i suoi worktree', async () => {
+    const r = await develop();
+    r.git('push', 'origin', 'develop:release');
+    r.git('fetch');
+    work(r, 'feature/wk', 1);
+    r.git('push', '-u', 'origin', 'feature/wk');
+    r.git('push', 'origin', '--delete', 'feature/wk');
+    r.git('fetch', '--prune');
+    const sha = head(r);
+    r.git('switch', 'develop');
+    const linked = join(r.path, '..', 'wt-scelte');
+    r.git('worktree', 'add', linked, '--detach');
+    const ws = workspace({ integration: { [r.path]: 'refs/remotes/origin/release' }, done: { [r.path]: { 'refs/heads/feature/wk': sha } } });
+    expect(await integrationRef(linked, ws)).toBe('refs/remotes/origin/release');
+    expect((await readBranches(linked, ws)).find((b) => b.ref === 'refs/heads/feature/wk')!.state).toBe('done');
+    expect((await readBranches(linked, workspace())).find((b) => b.ref === 'refs/heads/feature/wk')!.state).toBe('check');
   });
 });
 

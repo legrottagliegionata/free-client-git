@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { BranchInfo, BranchState, RepoStatus, Workspace } from '../../shared/api';
 import { configDir, writeFileAtomic } from '../workspace/config';
-import { worktreeList } from '../workspace/discover';
+import { repoPaths, worktreeList } from '../workspace/discover';
 import { readRefs } from './read';
 import { git } from './run';
 
@@ -25,9 +25,20 @@ async function resolves(path: string, ref: string): Promise<boolean> {
   try { await git(path, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]); return true; } catch { return false; }
 }
 
-export async function integrationRef(path: string, ws: Workspace): Promise<string | null> {
-  const manual = ws.integration[path];
-  if (manual && await resolves(path, manual)) return manual;
+/** Percorsi sotto cui l'utente può aver salvato le scelte: il repository stesso e il principale di cui è un worktree collegato. */
+async function ownerKeys(path: string): Promise<string[]> {
+  try {
+    const { commonDir } = await repoPaths(path);
+    if (basename(commonDir) === '.git' && dirname(commonDir) !== path) return [path, dirname(commonDir)];
+  } catch { /* si usa il solo percorso dato */ }
+  return [path];
+}
+
+async function integrationFor(path: string, ws: Workspace, keys: string[]): Promise<string | null> {
+  for (const key of keys) {
+    const manual = ws.integration[key];
+    if (manual && await resolves(path, manual)) return manual;
+  }
   const conventional = 'refs/remotes/origin/develop';
   if (await resolves(path, conventional)) return conventional;
   try {
@@ -35,6 +46,10 @@ export async function integrationRef(path: string, ws: Workspace): Promise<strin
     if (target && await resolves(path, target)) return target;
   } catch { /* origin/HEAD non c'è */ }
   return null;
+}
+
+export async function integrationRef(path: string, ws: Workspace): Promise<string | null> {
+  return integrationFor(path, ws, await ownerKeys(path));
 }
 
 export function isProtected(ref: string, integration: string | null): boolean {
@@ -49,7 +64,7 @@ export function completeStatus(s: RepoStatus, branches: BranchInfo[], integratio
   return { ...s, integration, otherAhead };
 }
 
-interface CacheEntry { m: number; l: string | null; h?: string | null; u: number }
+interface CacheEntry { m: number; l: string | null; h?: string | null; hn?: string; u: number }
 
 /** Commit di un branch non ancora in integrazione, per coppia di hash. Si può sempre ricalcolare. */
 export class MissingCache {
@@ -96,25 +111,38 @@ export class MissingCache {
 }
 
 type Counts = Map<string, { ahead: number; behind: number }>;
+interface Target { ref: string; sha: string }
 
-/** Commit di ciascun riferimento assenti dall'integrazione (ahead) e viceversa (behind), con un solo processo. */
-async function countAgainst(path: string, integration: string, refs: string[]): Promise<Counts> {
+/**
+ * Commit di ciascun riferimento assenti dall'integrazione (ahead) e viceversa (behind), con un solo processo.
+ * Si lavora sugli hash già letti: se un riferimento si è mosso nel frattempo si fallisce, mai un conteggio di un altro stato.
+ */
+async function countAgainst(path: string, integrationSha: string, targets: Target[]): Promise<Counts> {
   const counts: Counts = new Map();
-  if (refs.length === 0) return counts;
+  if (targets.length === 0) return counts;
+  let out: string | null = null;
   try {
     // L'atomo ahead-behind esiste da git 2.41.
-    const out = await git(path, ['for-each-ref', `--format=%(refname)%00%(ahead-behind:${integration})`, ...refs]);
-    for (const line of out.split('\n')) {
-      const [ref, pair] = line.split('\0');
-      const [ahead, behind] = (pair ?? '').split(' ').map(Number);
-      if (ref && ahead !== undefined && behind !== undefined && !Number.isNaN(ahead + behind)) counts.set(ref, { ahead, behind });
-    }
-    if (counts.size === refs.length) return counts;
+    out = await git(path, ['for-each-ref', `--format=%(refname)%00%(objectname)%00%(ahead-behind:${integrationSha})`, ...targets.map((t) => t.ref)]);
   } catch { /* git più vecchio: si passa al conteggio per branch */ }
-  await Promise.all(refs.map(async (ref) => {
-    const [behind, ahead] = (await git(path, ['rev-list', '--left-right', '--count', `${integration}...${ref}`])).trim().split(/\s+/).map(Number);
-    counts.set(ref, { ahead: ahead ?? 0, behind: behind ?? 0 });
-  }));
+  if (out !== null) {
+    const expected = new Map(targets.map((t) => [t.ref, t.sha]));
+    for (const line of out.split('\n')) {
+      const [ref, sha, pair] = line.split('\0');
+      if (!ref) continue;
+      const [ahead, behind] = (pair ?? '').split(' ').map(Number);
+      if (sha !== expected.get(ref) || ahead === undefined || behind === undefined || Number.isNaN(ahead + behind)) {
+        throw new Error(`Il riferimento ${ref} è cambiato durante la lettura`);
+      }
+      counts.set(ref, { ahead, behind });
+    }
+  } else {
+    await Promise.all(targets.map(async (t) => {
+      const [behind, ahead] = (await git(path, ['rev-list', '--left-right', '--count', `${integrationSha}...${t.sha}`])).trim().split(/\s+/).map(Number);
+      counts.set(t.ref, { ahead: ahead!, behind: behind! });
+    }));
+  }
+  if (targets.some((t) => !counts.has(t.ref))) throw new Error('Conteggio dei commit incompleto');
   return counts;
 }
 
@@ -135,24 +163,41 @@ async function checkedOut(path: string): Promise<Map<string, string>> {
   return map;
 }
 
-/** Commit del branch non in integrazione (git cherry: riconosce anche quelli con hash diverso) e l'ultimo di essi. */
-async function missingOf(path: string, integration: string, integrationSha: string, ref: string, sha: string, ahead: number, cache: MissingCache): Promise<{ key: string; entry: CacheEntry }> {
+/**
+ * Commit del branch non in integrazione e l'ultimo di essi. git cherry riconosce i commit con hash diverso ma ignora i merge:
+ * un merge che porta contenuto proprio (risoluzioni, modifiche) conta come lavoro mancante.
+ */
+async function missingOf(path: string, integrationSha: string, sha: string, ahead: number, cache: MissingCache): Promise<{ key: string; entry: CacheEntry }> {
   const key = `${integrationSha}:${sha}`;
   if (ahead === 0) return { key, entry: { m: 0, l: null, u: 0 } };
   const cached = cache.get(key);
   if (cached) return { key, entry: cached };
-  const lines = (await git(path, ['cherry', integration, ref])).split('\n').filter((l) => l.startsWith('+ '));
-  return { key, entry: cache.set(key, { m: lines.length, l: lines.at(-1)?.slice(2) ?? null }) };
+  const [cherry, merges] = await Promise.all([
+    git(path, ['cherry', integrationSha, sha]),
+    git(path, ['rev-list', '--merges', sha, `^${integrationSha}`]),
+  ]);
+  const plus = cherry.split('\n').filter((l) => l.startsWith('+ ')).map((l) => l.slice(2));
+  const withContent = (await Promise.all(merges.split('\n').filter(Boolean).map(async (merge) => {
+    // Se il controllo non riesce non si conclude che il merge sia vuoto.
+    try { return (await git(path, ['show', '--remerge-diff', '--no-ext-diff', '--no-textconv', '--format=', merge])).trim() !== '' ? merge : null; } catch { return merge; }
+  }))).filter((m): m is string => m !== null);
+  return { key, entry: cache.set(key, { m: plus.length + withContent.length, l: plus.at(-1) ?? withContent.at(-1) ?? null }) };
 }
 
-async function hintFor(path: string, integration: string, ref: string, last: string | null): Promise<string | null> {
-  const range = `${ref}..${integration}`;
-  const byName = (await git(path, ['log', '--reverse', '--format=%H', '--fixed-strings', `--grep=${shortName(ref)}`, range, '--'])).split('\n')[0];
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Commit di integrazione che dice di aver portato il branch: per nome, altrimenti con lo stesso oggetto (titolo) dell'ultimo commit mancante. */
+async function hintFor(path: string, integrationSha: string, sha: string, name: string, last: string | null): Promise<string | null> {
+  const exclude = `${sha}..${integrationSha}`;
+  // Il nome non deve far parte di un nome più lungo: feature/S3-1 non è feature/S3-12.
+  const mention = new RegExp(`(?<![A-Za-z0-9._/-])${escapeRegExp(name)}(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9])`);
+  const byName = (await git(path, ['log', '--reverse', '--format=%H%x00%B%x01', '--fixed-strings', `--grep=${name}`, exclude, '--']))
+    .split('\x01').map((r) => r.replace(/^\n/, '').split('\0')).find(([, message]) => message !== undefined && mention.test(message))?.[0];
   if (byName) return byName;
   if (!last) return null;
-  const tree = (await git(path, ['rev-parse', `${last}^{tree}`])).trim();
-  const out = await git(path, ['log', '--reverse', '--format=%H %T', range, '--']);
-  return out.split('\n').find((l) => l.endsWith(` ${tree}`))?.split(' ')[0] ?? null;
+  const subject = (await git(path, ['show', '-s', '--format=%s', last])).trim();
+  const out = await git(path, ['log', '--reverse', '--format=%H%x00%s', exclude, '--']);
+  return out.split('\n').map((l) => l.split('\0')).find(([, s]) => s === subject)?.[0] ?? null;
 }
 
 export interface RepoScan {
@@ -166,7 +211,8 @@ export interface RepoScan {
 }
 
 export async function scanRepo(path: string, ws: Workspace, cache: MissingCache): Promise<RepoScan> {
-  const [integration, refs, worktrees] = await Promise.all([integrationRef(path, ws), readRefs(path), checkedOut(path)]);
+  const keys = await ownerKeys(path);
+  const [integration, refs, worktrees] = await Promise.all([integrationFor(path, ws, keys), readRefs(path), checkedOut(path)]);
   const locals = refs.filter((r) => r.ref.startsWith(HEADS));
   const remotes = refs.filter((r) => r.ref.startsWith(REMOTES));
   const counterpart = integration === null ? null : (locals.find((l) => l.ref === `${HEADS}${shortName(integration)}`)?.ref ?? null);
@@ -175,28 +221,33 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache)
   if (integration !== null) {
     integrationSha = refs.find((r) => r.ref === integration)?.sha ?? (await git(path, ['rev-parse', `${integration}^{commit}`])).trim();
   }
-  const counts = integration === null ? new Map() as Counts : await countAgainst(path, integration, locals.map((l) => l.ref));
-  const marked = ws.done[path] ?? {};
+  const counts = integration === null ? new Map() as Counts : await countAgainst(path, integrationSha, locals);
+  const countsOf = (ref: string) => counts.get(ref)!;
+  const marked = (ref: string, sha: string) => keys.some((k) => ws.done[k]?.[ref] === sha);
 
   const branches = await Promise.all(locals.map(async (l): Promise<BranchInfo> => {
-    const base = { ref: l.ref, sha: l.sha, gone: l.gone, worktree: worktrees.get(l.ref) ?? null, hint: null };
+    const base = { ref: l.ref, sha: l.sha, worktree: worktrees.get(l.ref) ?? null, hint: null };
     if (l.ref === counterpart) {
-      const state: BranchState = l.ahead && l.behind ? 'diverged' : l.ahead ? 'ahead' : l.behind ? 'behind' : 'pushed';
-      return { ...base, upstream: l.upstream, ahead: l.ahead, behind: l.behind, missing: 0, late: 0, state };
+      // Senza upstream si confronta con l'integrazione: un commit non inviato non è "inviato".
+      const c = l.upstream ? { ahead: l.ahead, behind: l.behind } : countsOf(l.ref);
+      const state: BranchState = c.ahead && c.behind ? 'diverged' : c.ahead ? 'ahead' : c.behind ? 'behind' : 'pushed';
+      return { ...base, gone: l.upstream ? l.gone : false, upstream: l.upstream, ahead: c.ahead, behind: c.behind, missing: 0, late: 0, state };
     }
-    // Seguire il branch di integrazione con un altro nome non equivale a essere stato inviato.
-    const upstream = l.upstream !== integration ? l.upstream : null;
-    const ahead = upstream ? l.ahead : 0;
-    const behind = upstream ? l.behind : 0;
+    // Conta solo un branch remoto: un branch locale o un branch protetto con altro nome (develop, main...) non vuol dire essere stato inviato.
+    const sent = l.upstream !== null && l.upstream.startsWith(REMOTES) && !(isProtected(l.upstream, integration) && shortName(l.upstream) !== shortName(l.ref));
+    const upstream = sent ? l.upstream : null;
+    const gone = sent && l.gone;
+    const ahead = sent ? l.ahead : 0;
+    const behind = sent ? l.behind : 0;
 
     let missing: number | null = null;
     let late: number | null = null;
     let hint: string | null = null;
-    let last: { key: string; entry: CacheEntry } | null = null;
+    let found: { key: string; entry: CacheEntry } | null = null;
     if (integration !== null) {
-      const c = counts.get(l.ref) ?? { ahead: 0, behind: 0 };
-      last = await missingOf(path, integration, integrationSha, l.ref, l.sha, c.ahead, cache);
-      missing = last.entry.m;
+      const c = countsOf(l.ref);
+      found = await missingOf(path, integrationSha, l.sha, c.ahead, cache);
+      missing = found.entry.m;
       late = c.behind;
     }
 
@@ -206,27 +257,32 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache)
     else if (ahead) state = 'ahead';
     else if (behind) state = 'behind';
     else if (missing === 0) state = 'done';
-    else if (l.gone && missing !== null) {
-      state = marked[l.ref] === l.sha ? 'done' : 'check';
-      if (state === 'check' && integration !== null && last) {
-        if (last.entry.h === undefined) { last.entry.h = await hintFor(path, integration, l.ref, last.entry.l); cache.markDirty(); }
-        hint = last.entry.h ?? null;
+    else if (gone && missing !== null) {
+      state = marked(l.ref, l.sha) ? 'done' : 'check';
+      if (state === 'check' && found) {
+        const name = shortName(l.ref);
+        if (found.entry.h === undefined || found.entry.hn !== name) {
+          found.entry.h = await hintFor(path, integrationSha, l.sha, name, found.entry.l);
+          found.entry.hn = name;
+          cache.markDirty();
+        }
+        hint = found.entry.h ?? null;
       }
     } else state = 'pushed';
-    return { ...base, upstream, ahead, behind, missing, late, state, hint };
+    return { ...base, gone, upstream, ahead, behind, missing, late, state, hint };
   }));
 
   async function remoteOnly(accept: (name: string) => boolean): Promise<BranchInfo[]> {
     const localNames = new Set(locals.map((l) => shortName(l.ref)));
     const tracked = new Set(locals.map((l) => l.upstream).filter((u): u is string => u !== null));
     const wanted = remotes.filter((r) => r.ref !== integration && !tracked.has(r.ref) && !localNames.has(shortName(r.ref)) && accept(shortName(r.ref)));
-    const remoteCounts = integration === null ? new Map() as Counts : await countAgainst(path, integration, wanted.map((r) => r.ref));
+    const remoteCounts = integration === null ? new Map() as Counts : await countAgainst(path, integrationSha, wanted);
     return Promise.all(wanted.map(async (r): Promise<BranchInfo> => {
       let missing: number | null = null;
       let late: number | null = null;
       if (integration !== null) {
-        const c = remoteCounts.get(r.ref) ?? { ahead: 0, behind: 0 };
-        missing = (await missingOf(path, integration, integrationSha, r.ref, r.sha, c.ahead, cache)).entry.m;
+        const c = remoteCounts.get(r.ref)!;
+        missing = (await missingOf(path, integrationSha, r.sha, c.ahead, cache)).entry.m;
         late = c.behind;
       }
       return {
