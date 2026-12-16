@@ -326,6 +326,8 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
         const operation = parseOperation(body.operation);
         const ws = await workspaceOf(body.ws);
         const repo = await repoOf(ws, body.repo);
+        // Nessun await tra questo controllo e la registrazione: una richiesta in volo durante close() non deve partire.
+        if (closing) throw new HttpError(503, 'Il server si sta chiudendo');
         const id = randomUUID();
         const job: Job = { controller: new AbortController() };
         jobs.set(id, job);

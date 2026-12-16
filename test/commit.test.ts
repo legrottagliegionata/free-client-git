@@ -305,6 +305,127 @@ describe('blocchi', () => {
   });
 });
 
+
+// Un file di 10 blocchi identici da 8 righe: il contesto non permette a git di capire dove applicare un blocco senza i numeri di riga giusti.
+const BLOCK = Array.from({ length: 8 }, (_, i) => `r${i + 1}`);
+const REPEATED = Array.from({ length: 10 }, () => BLOCK).flat();
+interface Edit { at: number; remove: number; insert: string[] }
+
+/** Applica a mano un sottoinsieme di modifiche, dall'ultima alla prima: l'atteso non passa da git. */
+function applyEdits(lines: string[], edits: Edit[]): string[] {
+  const out = [...lines];
+  for (const e of [...edits].sort((a, b) => b.at - a.at)) out.splice(e.at, e.remove, ...e.insert);
+  return out;
+}
+
+const SCENARIOS: Record<string, Edit[]> = {
+  'inserimenti e modifiche prima del blocco': [
+    { at: 0, remove: 0, insert: ['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8'] },
+    { at: 9, remove: 1, insert: ['MODIFICATA'] },
+    { at: 33, remove: 0, insert: ['nuova'] },
+    { at: 50, remove: 3, insert: [] },
+    { at: 80, remove: 0, insert: ['coda 1', 'coda 2'] },
+  ],
+  'cancellazioni prima del blocco, in testa e in coda': [
+    { at: 0, remove: 2, insert: [] },
+    { at: 18, remove: 0, insert: ['x', 'y', 'z'] },
+    { at: 41, remove: 1, insert: ['MOD'] },
+    { at: 60, remove: 4, insert: [] },
+    { at: 78, remove: 2, insert: [] },
+  ],
+};
+
+describe('blocchi sulle righe giuste', () => {
+  for (const [name, edits] of Object.entries(SCENARIOS)) {
+    it(`ogni blocco, messo in stage e tolto dallo stage da solo: ${name}`, async () => {
+      const repo = await fresh();
+      repo.commit('ripetuto', { 'r.txt': text(REPEATED) });
+      const working = applyEdits(REPEATED, edits);
+      for (let k = 0; k < edits.length; k++) {
+        // Messa in stage: l'index diventa la base più la sola modifica k.
+        repo.write('r.txt', text(working));
+        repo.git('reset', '-q');
+        let digest = await digestOf(repo, 'r.txt', false);
+        expect(last(await run(repo, { op: 'hunk', path: 'r.txt', staged: false, hunk: k, digest }))).toMatchObject({ ok: true });
+        expect(repo.git('show', ':r.txt'), `stage ${k}`).toBe(text(applyEdits(REPEATED, [edits[k]!])));
+        expect(readFileSync(join(repo.path, 'r.txt'), 'utf8')).toBe(text(working));
+        // Tolta dallo stage: l'index parte da tutto e perde la sola modifica k.
+        repo.git('add', 'r.txt');
+        digest = await digestOf(repo, 'r.txt', true);
+        expect(last(await run(repo, { op: 'hunk', path: 'r.txt', staged: true, hunk: k, digest }))).toMatchObject({ ok: true });
+        expect(repo.git('show', ':r.txt'), `unstage ${k}`).toBe(text(applyEdits(REPEATED, edits.filter((_, i) => i !== k))));
+        expect(readFileSync(join(repo.path, 'r.txt'), 'utf8')).toBe(text(working));
+      }
+    });
+  }
+
+  it('un file non tracciato si mette in stage con git add: il filtro di fine riga si applica', async () => {
+    const repo = await fresh();
+    repo.git('config', 'core.autocrlf', 'true');
+    writeFileSync(join(repo.path, 'win.txt'), 'uno\r\ndue\r\n');
+    const digest = await digestOf(repo, 'win.txt', false);
+    expect(last(await run(repo, { op: 'hunk', path: 'win.txt', staged: false, hunk: 0, digest }))).toMatchObject({ ok: true });
+    expect(repo.git('cat-file', '-p', ':win.txt')).toBe('uno\ndue\n');
+  });
+
+  it.skipIf(IS_WINDOWS)('un file non tracciato passa dal filtro clean', async () => {
+    const repo = await fresh();
+    repo.git('config', 'filter.maius.clean', 'tr a-z A-Z');
+    repo.git('config', 'filter.maius.smudge', 'cat');
+    repo.write('.gitattributes', '*.up filter=maius\n');
+    repo.write('f.up', 'ciao\n');
+    const digest = await digestOf(repo, 'f.up', false);
+    expect(last(await run(repo, { op: 'hunk', path: 'f.up', staged: false, hunk: 0, digest }))).toMatchObject({ ok: true });
+    expect(repo.git('cat-file', '-p', ':f.up')).toBe('CIAO\n');
+  });
+
+  it('un file tracciato con autocrlf mette in stage il contenuto convertito', async () => {
+    const repo = await fresh();
+    repo.git('config', 'core.autocrlf', 'true');
+    const base = NUMBERED.map((l) => `${l}\r\n`).join('');
+    writeFileSync(join(repo.path, 'w.txt'), base);
+    repo.git('add', 'w.txt');
+    repo.git('commit', '-q', '-m', 'crlf');
+    writeFileSync(join(repo.path, 'w.txt'), edited(NUMBERED).map((l) => `${l}\r\n`).join(''));
+    const digest = await digestOf(repo, 'w.txt', false);
+    expect(last(await run(repo, { op: 'hunk', path: 'w.txt', staged: false, hunk: 1, digest }))).toMatchObject({ ok: true });
+    const blob = repo.git('cat-file', '-p', ':w.txt');
+    expect(blob).not.toContain('\r');
+    expect(blob).toContain('MODIFICATA 28\n');
+    expect(blob).toContain('riga 2\n');
+  });
+
+  it.skipIf(IS_WINDOWS)('un file tracciato con filtro clean mette in stage il contenuto filtrato', async () => {
+    const repo = await fresh();
+    repo.git('config', 'filter.maius.clean', 'tr a-z A-Z');
+    repo.git('config', 'filter.maius.smudge', 'cat');
+    repo.write('.gitattributes', '*.up filter=maius\n');
+    repo.write('f.up', text(NUMBERED));
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'filtrato');
+    repo.write('f.up', text(edited(NUMBERED)));
+    const digest = await digestOf(repo, 'f.up', false);
+    expect(last(await run(repo, { op: 'hunk', path: 'f.up', staged: false, hunk: 1, digest }))).toMatchObject({ ok: true });
+    expect(repo.git('cat-file', '-p', ':f.up')).toBe(text(NUMBERED.map((l, i) => (i === 27 ? 'MODIFICATA 28' : l))).toUpperCase());
+  });
+
+  it.skipIf(IS_WINDOWS)('il cambio di modo non segue il blocco, né in stage né fuori', async () => {
+    const repo = await fresh();
+    repo.commit('numeri', { 'm.sh': text(NUMBERED) });
+    chmodSync(join(repo.path, 'm.sh'), 0o755);
+    repo.write('m.sh', text(edited(NUMBERED)));
+    let digest = await digestOf(repo, 'm.sh', false);
+    expect(last(await run(repo, { op: 'hunk', path: 'm.sh', staged: false, hunk: 1, digest }))).toMatchObject({ ok: true });
+    expect(repo.git('ls-files', '-s', 'm.sh')).toMatch(/^100644 /);
+    expect(repo.git('show', ':m.sh')).toContain('MODIFICATA 28');
+    repo.git('add', 'm.sh'); // ora l'index ha anche il modo 755
+    digest = await digestOf(repo, 'm.sh', true);
+    expect(last(await run(repo, { op: 'hunk', path: 'm.sh', staged: true, hunk: 1, digest }))).toMatchObject({ ok: true });
+    expect(repo.git('ls-files', '-s', 'm.sh')).toMatch(/^100755 /);
+    expect(repo.git('show', ':m.sh')).not.toContain('MODIFICATA 28');
+  });
+});
+
 describe('commit', () => {
   it('il messaggio conserva una riga che inizia con #', async () => {
     const repo = await fresh();
@@ -410,6 +531,119 @@ describe('commit', () => {
   });
 });
 
+
+describe('commit, esiti veri', () => {
+  it('con commit.cleanup=strip la riga che inizia con # resta nel messaggio', async () => {
+    const repo = await fresh();
+    repo.git('config', 'commit.cleanup', 'strip');
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    expect(last(await run(repo, { op: 'commit', message: 'Titolo\n\n# resta\n', amend: false }))).toMatchObject({ ok: true });
+    expect(repo.git('log', '-1', '--format=%B')).toContain('# resta');
+  });
+
+  it('con file in conflitto dà "invalid" e li nomina, anche durante un merge', async () => {
+    const repo = await fresh();
+    repo.commit('base', { 'conflitto.txt': 'base\n' });
+    repo.git('checkout', '-q', '-b', 'altro');
+    repo.commit('altro', { 'conflitto.txt': 'altro\n' });
+    repo.git('checkout', '-q', 'main');
+    repo.commit('principale', { 'conflitto.txt': 'principale\n' });
+    try { repo.git('merge', 'altro'); } catch { /* il conflitto è voluto */ }
+    const before = snapshot(repo);
+    const end = last(await run(repo, { op: 'commit', message: 'x', amend: false }));
+    expect(end).toMatchObject({ ok: false, code: 'invalid' });
+    expect(end.message).toContain('conflitto.txt');
+    expect(snapshot(repo)).toEqual(before);
+  });
+
+  it('un sottomodulo in stage conta come modifica in stage', async () => {
+    const repo = await fresh();
+    const lib = await fresh();
+    repo.git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib.path, 'lib');
+    repo.git('commit', '-q', '-m', 'sottomodulo');
+    lib.commit('avanti', { 'nuovo.txt': 'n\n' });
+    repo.git('-C', 'lib', '-c', 'protocol.file.allow=always', 'pull', '-q', 'origin', 'main').toString();
+    repo.git('add', 'lib');
+    repo.git('config', 'diff.ignoreSubmodules', 'all');
+    repo.git('config', 'submodule.lib.ignore', 'all');
+    const end = last(await run(repo, { op: 'commit', message: 'aggiorna', amend: false }));
+    expect(end).toMatchObject({ ok: true });
+  });
+
+  it('unstage di un file in conflitto dà "invalid" e non cambia nulla', async () => {
+    const repo = await fresh();
+    repo.commit('base', { 'conflitto.txt': 'base\n' });
+    repo.git('checkout', '-q', '-b', 'altro');
+    repo.commit('altro', { 'conflitto.txt': 'altro\n' });
+    repo.git('checkout', '-q', 'main');
+    repo.commit('principale', { 'conflitto.txt': 'principale\n' });
+    try { repo.git('merge', 'altro'); } catch { /* il conflitto è voluto */ }
+    const before = snapshot(repo);
+    const end = last(await run(repo, { op: 'unstage', paths: ['conflitto.txt'] }));
+    expect(end).toMatchObject({ ok: false, code: 'invalid' });
+    expect(end.message).toContain('conflitto.txt');
+    expect(snapshot(repo)).toEqual(before);
+  });
+
+  it.skipIf(IS_WINDOWS)('un hook che stampa frasi di git non cambia la classificazione', async () => {
+    for (const phrase of ['Authentication failed for user test', 'Author identity unknown', 'Unable to create \'/x/.git/index.lock\': File exists.', 'error: gpg failed to sign the data']) {
+      const repo = await fresh();
+      hook(repo, 'pre-commit', `echo "${phrase}" >&2; exit 1`);
+      repo.write('a.txt', 'a\n');
+      repo.git('add', 'a.txt');
+      const before = snapshot(repo);
+      const end = last(await run(repo, { op: 'commit', message: 'x', amend: false }));
+      expect(end, phrase).toMatchObject({ ok: false, code: 'failed' });
+      expect(snapshot(repo), phrase).toEqual(before);
+    }
+  });
+
+  it.skipIf(IS_WINDOWS)('una firma SSH con la chiave mancante dà "auth" e non cambia nulla', async () => {
+    const repo = await fresh();
+    repo.git('config', 'gpg.format', 'ssh');
+    repo.git('config', 'user.signingkey', join(base, 'non-esiste', 'chiave.pub'));
+    repo.git('config', 'commit.gpgsign', 'true');
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    const before = snapshot(repo);
+    expect(last(await run(repo, { op: 'commit', message: 'x', amend: false }))).toMatchObject({ ok: false, code: 'auth' });
+    expect(snapshot(repo)).toEqual(before);
+  });
+
+  it.skipIf(IS_WINDOWS)('un index bloccato durante il commit dà "locked"', async () => {
+    const repo = await fresh();
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    const lock = join(repo.path, '.git', 'index.lock');
+    writeFileSync(lock, '');
+    try {
+      const before = snapshot(repo);
+      expect(last(await run(repo, { op: 'commit', message: 'x', amend: false }))).toMatchObject({ ok: false, code: 'locked' });
+      expect(snapshot(repo)).toEqual(before);
+    } finally { rmSync(lock, { force: true }); }
+  });
+
+  it.skipIf(IS_WINDOWS).each([false, true])('cancel durante un hook finale: il commit esiste, quindi l\'esito è positivo (amend: %s)', async (amend) => {
+    const repo = await fresh();
+    hook(repo, 'post-commit', 'echo finale >&2; sleep 5');
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    if (amend) { repo.git('-c', 'core.hooksPath=/nonexistent', 'commit', '-q', '-m', 'vecchio'); repo.write('b.txt', 'b\n'); repo.git('add', 'b.txt'); }
+    const head = repo.git('rev-parse', 'HEAD').trim();
+    let job = '';
+    const lines = await run(repo, { op: 'commit', message: 'nuovo', amend }, (line) => {
+      if (line.type === 'start') job = line.job;
+      if (line.type === 'output' && line.text.includes('finale')) void client.post('/api/cancel', { job });
+    });
+    const end = last(lines);
+    expect(end).toMatchObject({ ok: true });
+    expect(end.message).toMatch(/hook finale/);
+    expect(repo.git('rev-parse', 'HEAD').trim()).not.toBe(head);
+    expect(repo.git('log', '-1', '--format=%s').trim()).toBe('nuovo');
+  });
+});
+
 function hook(repo: TestRepo, name: string, body: string): void {
   const dir = join(repo.path, '.git', 'hooks');
   mkdirSync(dir, { recursive: true });
@@ -505,19 +739,21 @@ describe.skipIf(IS_WINDOWS)('hook, annullamento e coda', () => {
     repo.git('worktree', 'add', '-q', '-b', 'altro', other);
     await publish();
     const log = join(repo.path, '.git', 'sovrapposizioni.log');
-    hook(repo, 'pre-commit', `echo inizio >> "${log}"; sleep 0.5; echo fine >> "${log}"`);
+    hook(repo, 'pre-commit', `echo inizio >> "${log}"; sleep 1; echo fine >> "${log}"`);
     repo.write('a.txt', 'a\n');
     repo.git('add', 'a.txt');
     writeFileSync(join(other, 'b.txt'), 'b\n');
     repo.git('-C', other, 'add', 'b.txt');
-    const results = await Promise.all([
-      run(repo, { op: 'commit', message: 'principale', amend: false }),
-      run(other, { op: 'commit', message: 'worktree', amend: false }),
-      run(repo, { op: 'commit', message: 'ancora', amend: true }),
-    ]);
-    // Le tre sono in coda: alcune possono fallire per ragioni loro (amend prima del commit), ma non si sovrappongono.
-    expect(results.filter((r) => last(r).ok).length).toBeGreaterThanOrEqual(2);
-    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['inizio', 'fine', 'inizio', 'fine', 'inizio', 'fine'].slice(0, readFileSync(log, 'utf8').trim().split('\n').length));
+    const lines = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []);
+    const first = run(repo, { op: 'commit', message: 'principale', amend: false });
+    await until(() => lines().length === 1);
+    const second = run(other, { op: 'commit', message: 'worktree', amend: false });
+    await until(() => server.jobs() === 2);
+    await new Promise((r) => setTimeout(r, 400)); // il primo hook dorme ancora: il secondo non può essere partito
+    expect(lines()).toEqual(['inizio']);
+    expect(last(await first)).toMatchObject({ ok: true });
+    expect(last(await second)).toMatchObject({ ok: true });
+    expect(lines()).toEqual(['inizio', 'fine', 'inizio', 'fine']);
   });
 
   it('chiudere la connessione non interrompe l\'operazione', async () => {
@@ -533,19 +769,20 @@ describe.skipIf(IS_WINDOWS)('hook, annullamento e coda', () => {
     expect(repo.git('log', '-1', '--format=%s').trim()).toBe('continua');
   });
 
-  it('dopo un\'operazione arriva "changed" per il repository e per il suo worktree', async () => {
+  it('dopo un\'operazione arriva "changed" per il repository e per il suo worktree, anche se nulla è cambiato su disco', async () => {
     const repo = await fresh();
     const other = join(base, `wt-${Math.random().toString(36).slice(2)}`);
     extraPaths.push(other);
     repo.git('worktree', 'add', '-q', '-b', 'evento', other);
     await publish();
-    const seen: string[] = [];
-    const listening = client.lines('/api/events', undefined, (line) => { if (line.type === 'changed') seen.push(line.repo); return seen.length >= 2 && new Set(seen).size >= 2; });
+    const wanted = new Set([await idOf(repo.path), await idOf(other)]);
+    const seen = new Set<string>();
+    const listening = client.lines('/api/events', undefined, (line) => { if (line.type === 'changed') seen.add(line.repo); return [...wanted].every((id) => seen.has(id)); });
     await until(() => server.windows() >= 1);
-    repo.write('n.txt', 'n\n');
-    await run(repo, { op: 'stage', paths: ['n.txt'] });
+    // Un'operazione non disponibile non tocca il disco: l'osservatore non può essere la fonte dell'evento.
+    expect(last(await run(repo, { op: 'fetch' }))).toMatchObject({ ok: false, code: 'invalid' });
     await listening;
-    expect(new Set(seen)).toEqual(new Set([await idOf(repo.path), await idOf(other)]));
+    expect(seen).toEqual(wanted);
   });
 });
 
@@ -565,5 +802,33 @@ describe('chiusura', () => {
     expect(last(lines)).toMatchObject({ ok: false, code: 'cancelled' });
     await until(() => own.jobs() === 0);
     expect(snapshot(repo)).toEqual(before);
+  });
+
+  it('una richiesta già in arrivo durante close() non parte dopo la chiusura', async () => {
+    const own = await startServer({ port: 0, webDir: join(base, 'web') });
+    const mine = await api(own);
+    const repo = await fresh();
+    // Una radice grande rende lenta la scoperta: la richiesta resta in volo mentre si chiude.
+    const wide = join(base, 'larga');
+    for (let i = 0; i < 300; i++) for (let j = 0; j < 4; j++) mkdirSync(join(wide, `d${i}`, `s${j}`), { recursive: true });
+    const slow: Workspace = {
+      id: 'lento', name: 'lento', roots: [wide], excluded: [], extra: [repo.path], order: [], favorites: [],
+      ticketPattern: '[A-Z][A-Z0-9]+-\\d+', integration: {}, done: {}, autoFetchMinutes: null,
+    };
+    const all = [...(await client.get('/api/workspaces')).body, slow];
+    expect((await mine.put('/api/workspaces', all)).status).toBe(200);
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    const head = repo.git('rev-parse', 'HEAD').trim();
+    const id = await idOf(repo.path);
+    const request = mine.post('/api/run', { ws: 'lento', repo: id, operation: { op: 'commit', message: 'tardivo', amend: false } }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 15));
+    await own.close();
+    const afterClose = repo.git('rev-parse', 'HEAD').trim();
+    await request;
+    await new Promise((r) => setTimeout(r, 600));
+    expect(own.jobs()).toBe(0);
+    expect(repo.git('rev-parse', 'HEAD').trim()).toBe(afterClose);
+    expect([head, afterClose]).toContain(afterClose);
   });
 });
