@@ -31,7 +31,8 @@ export interface BranchInfo {
 export interface TicketBranch { repo: RepoId; remoteOnly: boolean; branch: BranchInfo }
 export interface Ticket { code: string | null; closed: boolean; groups: { name: string; branches: TicketBranch[] }[] }
 export interface Commit { sha: string; parents: string[]; author: string; date: number; refs: string[]; subject: string }
-export interface DiffView { digest: string; binary: boolean; truncated: boolean; header: string; hunks: { header: string; lines: string[] }[] }
+export interface DiffView { digest: string; binary: boolean; truncated: boolean; hunkable: boolean; // hunkable: i blocchi si possono mettere in stage uno a uno
+  header: string; hunks: { header: string; lines: string[] }[] }
 export interface Replaced { remoteSha: string; commits: Commit[]; integrated: boolean }
 
 export type Operation =

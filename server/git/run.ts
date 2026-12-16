@@ -8,6 +8,8 @@ export interface GitOptions {
   signal?: AbortSignal;
   onOutput?: (text: string) => void;
   timeoutMs?: number;
+  /** Restituisce i byte esatti dell'output, senza decodifica. */
+  raw?: boolean;
 }
 
 export class GitError extends Error {
@@ -85,7 +87,9 @@ function killTree(pid: number, force: boolean): void {
   } catch { /* il gruppo è già terminato */ }
 }
 
-export async function git(cwd: string, args: string[], opts: GitOptions = {}): Promise<string> {
+export function git(cwd: string, args: string[], opts: GitOptions & { raw: true }): Promise<Buffer>;
+export function git(cwd: string, args: string[], opts?: GitOptions): Promise<string>;
+export async function git(cwd: string, args: string[], opts: GitOptions = {}): Promise<string | Buffer> {
   const mode = opts.mode ?? 'read';
   const timeoutMs = opts.timeoutMs ?? (mode === 'read' ? READ_TIMEOUT_MS : undefined);
   const fullArgs = mode === 'read' ? ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', ...args] : args;
@@ -94,7 +98,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
   const release = await acquire(opts.signal);
   try {
     if (opts.signal?.aborted) throw cancelled();
-    return await new Promise<string>((resolve, reject) => {
+    return await new Promise<string | Buffer>((resolve, reject) => {
       // Su macOS e Linux il gruppo di processi dedicato toglie il terminale a SSH e permette di chiudere anche gli hook.
       const child = spawn('git', fullArgs, {
         cwd,
@@ -107,6 +111,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       const out = new StringDecoder('utf8');
       const err = new StringDecoder('utf8');
       let stdout = '';
+      const chunks: Buffer[] = [];
       let stderr = '';
       let interrupted: GitError | null = null;
       let exited: { code: number | null } | null = null;
@@ -135,7 +140,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
           interrupted.stderr = stderr;
           return reject(interrupted);
         }
-        if (exited?.code === 0) return resolve(stdout);
+        if (exited?.code === 0) return resolve(opts.raw ? Buffer.concat(chunks) : stdout);
         const message = stderr.trim() || `git ${args[0] ?? ''} non è riuscito (codice ${exited?.code ?? 'sconosciuto'})`;
         reject(new GitError(classify(stderr), message, stderr));
       };
@@ -151,7 +156,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         timer = setTimeout(() => interrupt(new GitError('failed', 'git ha superato il tempo massimo')), timeoutMs);
       }
 
-      child.stdout!.on('data', (chunk: Buffer) => { const text = out.write(chunk); stdout += text; emit(text); });
+      child.stdout!.on('data', (chunk: Buffer) => { if (opts.raw) chunks.push(chunk); const text = out.write(chunk); stdout += text; emit(text); });
       child.stderr!.on('data', (chunk: Buffer) => { const text = err.write(chunk); stderr += text; emit(text); });
       child.on('error', (error) => {
         if (exited) return;

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, readFile, readlink, stat } from 'node:fs/promises';
+import { lstat, open, readFile, readlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Commit, DiffView, FileChange, Pending, RepoInfo, RepoStatus } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
@@ -7,6 +7,9 @@ import { git } from './run';
 
 const MAX_DIFF_CHARS = 300_000;
 const BINARY_SNIFF_BYTES = 8_000;
+// Oltre questa dimensione un file non tracciato supera comunque il limite del diff, quindi non si legge.
+const MAX_UNTRACKED_BYTES = MAX_DIFF_CHARS * 4;
+const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 const exists = (path: string) => stat(path).then(() => true, () => false);
 const mtime = (path: string) => stat(path).then((s) => s.mtimeMs, () => null);
@@ -46,7 +49,7 @@ function parseStatus(out: string): Parsed {
 
 export async function readStatus(repo: RepoInfo): Promise<RepoStatus> {
   const [out, remotes, paths] = await Promise.all([
-    git(repo.path, ['status', '--porcelain=v2', '--branch', '--show-stash', '--untracked-files=all', '-z']),
+    git(repo.path, ['-c', 'status.renames=true', '-c', `diff.orderFile=${NULL_DEVICE}`, 'status', '--porcelain=v2', '--branch', '--show-stash', '--untracked-files=all', '-z']),
     git(repo.path, ['remote']),
     repoPaths(repo.path),
   ]);
@@ -92,7 +95,9 @@ async function hasCommits(path: string): Promise<boolean> {
 // "HEAD -> refs/heads/x, tag: refs/tags/y, refs/remotes/o/z" diventa una lista di riferimenti completi.
 function parseDecorations(text: string): string[] {
   if (!text) return [];
-  return text.split(', ').flatMap((d) => (d.startsWith('HEAD -> ') ? ['HEAD', d.slice('HEAD -> '.length)] : [d.replace(/^tag: /, '')]));
+  return text.split(', ')
+    .flatMap((d) => (d.startsWith('HEAD -> ') ? ['HEAD', d.slice('HEAD -> '.length)] : [d.replace(/^tag: /, '')]))
+    .filter((r) => r === 'HEAD' || r.startsWith('refs/')); // scarta "grafted" dei cloni superficiali
 }
 
 export async function readLog(path: string, q: { ref: string | null; skip: number; limit: number }): Promise<{ commits: Commit[]; more: boolean }> {
@@ -100,7 +105,9 @@ export async function readLog(path: string, q: { ref: string | null; skip: numbe
     ? [...((await hasCommits(path)) ? ['HEAD'] : []), '--branches', '--remotes', '--tags']
     : ['--end-of-options', q.ref];
   const out = await git(path, [
-    'log', '-z', '--date-order', '--decorate=full', `--skip=${Math.max(0, Math.trunc(q.skip))}`, `-n${Math.trunc(q.limit) + 1}`,
+    'log', '-z', '--date-order', '--decorate=full', '--no-color', '--encoding=UTF-8',
+    // Con --decorate-refs la configurazione log.excludeDecoration non nasconde nulla.
+    '--decorate-refs=HEAD', '--decorate-refs=refs/heads/', '--decorate-refs=refs/remotes/', '--decorate-refs=refs/tags/', `--skip=${Math.max(0, Math.trunc(q.skip))}`, `-n${Math.trunc(q.limit) + 1}`,
     '--format=tformat:%H%x00%P%x00%an%x00%at%x00%D%x00%s', ...scope, '--',
   ]);
   const t = out.split('\0');
@@ -116,15 +123,19 @@ export async function readLog(path: string, q: { ref: string | null; skip: numbe
 
 // Opzioni che rendono l'output indipendente dalla configurazione dell'utente e impediscono di scrivere l'index.
 const DIFF_FLAGS = [
-  '-c', 'diff.autoRefreshIndex=false', '-c', 'core.quotePath=false',
+  '-c', 'diff.autoRefreshIndex=false', '-c', 'core.quotePath=false', '-c', 'log.showRoot=true',
+  '-c', 'diff.suppressBlankEmpty=false', '-c', 'diff.relative=false',
+  // Un orderFile mancante farebbe fallire ogni diff: lo si sostituisce con un file vuoto.
+  '-c', `diff.orderFile=${NULL_DEVICE}`,
 ];
 const DIFF_OPTIONS = [
-  '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3', '-M',
+  '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3', '--inter-hunk-context=0',
+  '--diff-algorithm=myers', '--submodule=short', '-M',
 ];
 
 export async function readCommit(path: string, sha: string): Promise<{ body: string; files: { code: string; path: string; old?: string }[] }> {
   const [body, names] = await Promise.all([
-    git(path, ['show', '-s', '--format=%B', '--end-of-options', sha, '--']),
+    git(path, [...DIFF_FLAGS, 'show', '-s', '--format=%B', '--encoding=UTF-8', '--end-of-options', sha, '--']),
     git(path, [...DIFF_FLAGS, 'show', '--diff-merges=first-parent', ...DIFF_OPTIONS, '--format=', '--name-status', '-z', '--end-of-options', sha, '--']),
   ]);
   const t = names.split('\0');
@@ -137,55 +148,113 @@ export async function readCommit(path: string, sha: string): Promise<{ body: str
   return { body: body.replace(/\s+$/, ''), files };
 }
 
+// Nei nomi con virgolette, barre rovesciate o caratteri di controllo git usa la forma tra virgolette.
 function quoteName(name: string): string {
   if (!/["\\\n\t\r]/.test(name)) return name;
   const escaped = name.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n').replace(/\t/g, '\\t').replace(/\r/g, '\\r');
   return `"${escaped}"`;
 }
 
-/** Diff di un file non tracciato contro un file vuoto, costruito senza toccare l'index. */
-async function untrackedDiff(path: string, file: string): Promise<string> {
-  const full = join(path, file);
-  const info = await lstat(full);
-  const head = `diff --git ${quoteName(`a/${file}`)} ${quoteName(`b/${file}`)}\n`;
-  const link = info.isSymbolicLink();
-  const mode = link ? '120000' : (info.mode & 0o111) !== 0 ? '100755' : '100644';
-  const lead = `${head}new file mode ${mode}\n`;
-  const bytes = link ? Buffer.from(await readlink(full)) : await readFile(full);
-  if (bytes.length === 0) return lead;
-  if (!link && bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0)) {
-    return `${lead}Binary files /dev/null and ${quoteName(`b/${file}`)} differ\n`;
-  }
-  const text = bytes.toString('utf8');
-  const lines = text.split('\n');
-  const endsWithNewline = text.endsWith('\n');
-  if (endsWithNewline) lines.pop();
-  const count = lines.length === 1 ? '' : `,${lines.length}`;
-  const body = lines.map((l) => `+${l}\n`).join('') + (endsWithNewline && !link ? '' : '\\ No newline at end of file\n');
-  return `${lead}--- /dev/null\n+++ ${quoteName(`b/${file}`)}\n@@ -0,0 +1${count} @@\n${body}`;
+const sha256 = (...parts: (string | Buffer)[]) => {
+  const hash = createHash('sha256');
+  for (const part of parts) hash.update(part);
+  return hash.digest('hex');
+};
+
+function emptyView(): DiffView {
+  return { digest: sha256(''), binary: false, truncated: false, hunkable: false, header: '', hunks: [] };
 }
 
-function parseDiff(text: string): DiffView {
-  const digest = createHash('sha256').update(text).digest('hex');
-  const lines = text.split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  const firstHunk = lines.findIndex((l) => l.startsWith('@@'));
-  const headerLines = firstHunk === -1 ? lines : lines.slice(0, firstHunk);
-  const binary = firstHunk === -1 && headerLines.some((l) => /^Binary files .* differ$/.test(l));
-  const hunks: DiffView['hunks'] = [];
-  if (firstHunk !== -1) {
-    for (const line of lines.slice(firstHunk)) {
-      if (line.startsWith('@@')) hunks.push({ header: line, lines: [] });
-      else hunks.at(-1)!.lines.push(line);
+/** Diff di un file non tracciato contro un file vuoto, costruito senza toccare l'index. */
+async function untrackedDiff(path: string, file: string): Promise<DiffView> {
+  const full = join(path, file);
+  const info = await lstat(full);
+  if (info.isDirectory()) return emptyView();
+  const link = info.isSymbolicLink();
+  const mode = link ? '120000' : (info.mode & 0o111) !== 0 ? '100755' : '100644';
+  const lead = `diff --git ${quoteName(`a/${file}`)} ${quoteName(`b/${file}`)}\nnew file mode ${mode}\n`;
+  const target = quoteName(`b/${file}`);
+  let bytes: Buffer;
+  let prefix = Buffer.alloc(0);
+  if (link) bytes = Buffer.from(await readlink(full));
+  else {
+    const handle = await open(full, 'r');
+    try {
+      prefix = Buffer.alloc(Math.min(BINARY_SNIFF_BYTES, info.size));
+      await handle.read(prefix, 0, prefix.length, 0);
+      const stamp = (extra: string) => sha256(extra, `${info.size}:${info.mtimeMs}:`, prefix);
+      if (prefix.includes(0)) {
+        const view = parseDiff(Buffer.from(`${lead}Binary files /dev/null and ${target} differ\n`), [file]);
+        return { ...view, digest: stamp('binary') };
+      }
+      if (info.size > MAX_UNTRACKED_BYTES) {
+        return { digest: stamp('large'), binary: false, truncated: true, hunkable: false, header: lead.replace(/\n$/, ''), hunks: [] };
+      }
+      bytes = await handle.readFile();
+    } finally { await handle.close(); }
+  }
+  if (bytes.length === 0) return parseDiff(Buffer.from(lead), [file]);
+  const lines: Buffer[] = [];
+  for (let start = 0; start < bytes.length;) {
+    const end = bytes.indexOf(0x0a, start);
+    lines.push(bytes.subarray(start, end === -1 ? bytes.length : end));
+    start = end === -1 ? bytes.length : end + 1;
+  }
+  const endsWithNewline = bytes[bytes.length - 1] === 0x0a && !link;
+  const count = lines.length === 1 ? '' : `,${lines.length}`;
+  const body = Buffer.concat(lines.flatMap((l) => [Buffer.from('+'), l, Buffer.from('\n')]));
+  const tail = endsWithNewline ? '' : '\\ No newline at end of file\n';
+  return parseDiff(Buffer.concat([Buffer.from(`${lead}--- /dev/null\n+++ ${target}\n@@ -0,0 +1${count} @@\n`), body, Buffer.from(tail)]), [file]);
+}
+
+interface Section { head: string; header: string[]; hunks: { header: string; lines: string[] }[]; combined: boolean }
+
+function splitSections(lines: string[]): Section[] {
+  const sections: Section[] = [];
+  for (const line of lines) {
+    const start = /^diff --(git|cc|combined) /.exec(line);
+    // Dentro un hunk ogni riga comincia con spazio, + - o barra rovesciata: "diff --" apre sempre una sezione.
+    if (start) sections.push({ head: line, header: [], hunks: [], combined: start[1] !== 'git' });
+    else {
+      const section = sections.at(-1);
+      if (!section) continue;
+      if (line.startsWith('@@')) section.hunks.push({ header: line, lines: [] });
+      else if (section.hunks.length) section.hunks.at(-1)!.lines.push(line);
+      else section.header.push(line);
     }
   }
-  const header = headerLines.join('\n');
+  return sections;
+}
+
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const lossy = new TextDecoder('utf-8', { ignoreBOM: true });
+
+function parseDiff(raw: Buffer, wanted: string[]): DiffView {
+  const digest = sha256(raw);
+  let text: string;
+  let validUtf8 = true;
+  try { text = utf8.decode(raw); } catch { text = lossy.decode(raw); validUtf8 = false; }
+  const lines = text.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+
+  // La ricerca per percorso può restituire anche altri file (una cartella che prende il posto di un file).
+  const names = new Set<string>();
+  for (const x of wanted) {
+    names.add(`diff --cc ${quoteName(x)}`); names.add(`diff --combined ${quoteName(x)}`);
+    for (const y of wanted) names.add(`diff --git ${quoteName(`a/${x}`)} ${quoteName(`b/${y}`)}`);
+  }
+  const sections = splitSections(lines).filter((s) => names.has(s.head));
+  const header = sections.flatMap((s) => [s.head, ...s.header]).join('\n');
+  const binary = sections.some((s) => s.hunks.length === 0 && s.header.some((l) => /^Binary files(?: .*)? differ$/.test(l)));
+  const hunks = sections.flatMap((s) => s.hunks);
+  const hunkable = validUtf8 && sections.length === 1 && !sections[0]!.combined && !binary && !/\b160000\b/.test(header);
+
   // Si tengono solo hunk interi: un hunk spezzato non si potrebbe più applicare.
   let truncated = false;
   if (text.length > MAX_DIFF_CHARS) {
     truncated = true;
     let size = header.length + 1;
-    const kept: DiffView['hunks'] = [];
+    const kept: typeof hunks = [];
     for (const h of hunks) {
       size += h.header.length + 1 + h.lines.reduce((n, l) => n + l.length + 1, 0);
       if (size > MAX_DIFF_CHARS) break;
@@ -193,7 +262,7 @@ function parseDiff(text: string): DiffView {
     }
     hunks.splice(0, hunks.length, ...kept);
   }
-  return { digest, binary, truncated, header, hunks };
+  return { digest, binary, truncated, hunkable, header, hunks };
 }
 
 export async function readDiff(
@@ -201,15 +270,16 @@ export async function readDiff(
   what: { sha: string } | { staged: boolean },
   file: { path: string; old?: string },
 ): Promise<DiffView> {
+  // status elenca un repository annidato non tracciato come "cartella/": non c'è nulla da mostrare.
+  if (file.path.endsWith('/')) return emptyView();
   const paths = file.old !== undefined ? [file.old, file.path] : [file.path];
+  const run = (args: string[]) => git(path, [...DIFF_FLAGS, ...args], { raw: true });
   if ('sha' in what) {
-    const text = await git(path, [...DIFF_FLAGS, 'show', '--diff-merges=first-parent', ...DIFF_OPTIONS, '--format=', '--end-of-options', what.sha, '--', ...paths]);
-    return parseDiff(text);
+    return parseDiff(await run(['show', '--diff-merges=first-parent', ...DIFF_OPTIONS, '--format=', '--encoding=UTF-8', '--end-of-options', what.sha, '--', ...paths]), paths);
   }
   if (!what.staged) {
     const untracked = await git(path, ['ls-files', '-z', '--others', '--exclude-standard', '--', file.path]);
-    if (untracked !== '') return parseDiff(await untrackedDiff(path, file.path));
+    if (untracked.split('\0').includes(file.path)) return untrackedDiff(path, file.path);
   }
-  const text = await git(path, [...DIFF_FLAGS, 'diff', ...(what.staged ? ['--cached'] : []), ...DIFF_OPTIONS, '--', ...paths]);
-  return parseDiff(text);
+  return parseDiff(await run(['diff', ...(what.staged ? ['--cached'] : []), ...DIFF_OPTIONS, '--', ...paths]), paths);
 }

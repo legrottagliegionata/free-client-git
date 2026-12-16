@@ -33,6 +33,16 @@ describe('esecutore git', () => {
     expect(await git(repo.path, ['-c', 'alias.e=!printenv GIT_SSH_COMMAND', 'e'])).toBe('ssh -v\n');
   });
 
+  it('con raw restituisce i byte esatti dell\'output', async () => {
+    const bytes = Buffer.from([0x70, 0x65, 0x72, 0x63, 0x68, 0xe9, 0x0a]);
+    writeFileSync(join(repo.path, 'latin1.txt'), bytes);
+    const out = await git(repo.path, ['hash-object', '--stdin'], { raw: true, input: '' });
+    expect(Buffer.isBuffer(out)).toBe(true);
+    const cat = await git(repo.path, ['cat-file', '-p', repo.git('hash-object', '-w', 'latin1.txt').trim()], { raw: true });
+    expect(cat.equals(bytes)).toBe(true);
+    expect(typeof (await git(repo.path, ['rev-parse', 'HEAD']))).toBe('string');
+  });
+
   it('non avvia più di 8 processi insieme', async () => {
     const script = join(repo.path, '..', 'conta.sh');
     const log = join(repo.path, '..', 'conta.log');
