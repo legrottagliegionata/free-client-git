@@ -84,7 +84,10 @@ function buildEnv(mode: 'read' | 'write', opts: GitOptions): NodeJS.ProcessEnv {
     }
     env.GIT_CONFIG_COUNT = String(count);
   }
-  if (opts.trace !== undefined) env.GIT_TRACE2_EVENT = opts.trace;
+  if (opts.trace !== undefined) {
+    env.GIT_TRACE2_EVENT = opts.trace;
+    env.GIT_TRACE2_REDACT = '1'; // il registro contiene gli indirizzi dei remoti: mai con la password
+  }
   return env;
 }
 

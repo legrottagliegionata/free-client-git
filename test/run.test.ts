@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { git, GitError } from '../server/git/run';
 import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
 
-const touched = ['GIT_DIR', 'GIT_SSH_COMMAND'];
+const touched = ['GIT_DIR', 'GIT_SSH_COMMAND', 'GIT_TRACE2_REDACT'];
 const before: Record<string, string | undefined> = {};
 let repo: TestRepo;
 
@@ -181,6 +181,15 @@ describe('esecutore git', () => {
     const inizio = Date.now();
     await expect(git(repo.path, ['-c', 'alias.s=!sleep 5', 's'], { timeoutMs: 200 })).rejects.toMatchObject({ code: 'failed' });
     expect(Date.now() - inizio).toBeLessThan(2000);
+  });
+
+  it('il registro di git non contiene password, anche se l\'utente ha tolto la protezione', async () => {
+    process.env.GIT_TRACE2_REDACT = '0';
+    const trace = join(repo.path, 'registro');
+    await git(repo.path, ['ls-remote', 'https://utente:SEGRETO@127.0.0.1:1/x.git'], { trace }).catch(() => {});
+    const text = readFileSync(trace, 'utf8');
+    expect(text).toContain('127.0.0.1:1/x.git');
+    expect(text).not.toContain('SEGRETO');
   });
 
   it('passa input allo standard input', async () => {

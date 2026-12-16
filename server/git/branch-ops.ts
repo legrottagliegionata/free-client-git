@@ -95,11 +95,11 @@ async function requireFreeName(path: string, name: string, refs: RefRow[]): Prom
  * seguirebbe un altro branch, e il primo push andrebbe lì.
  */
 async function clearBranchConfig(path: string, name: string): Promise<void> {
-  try { await git(path, ['config', '--remove-section', `branch.${name}`], { mode: 'write' }); } catch { /* di solito non c'è: decide il controllo che segue */ }
-  for (const key of ['remote', 'merge', 'pushRemote', 'mergeOptions', 'rebase']) {
-    if ((await configValues(path, `branch.${name}.${key}`)).length) {
-      invalid(`La configurazione di git contiene ancora branch.${name}.${key}, di un branch precedente: toglila, poi riprova`);
-    }
+  for (const key of ['remote', 'merge', 'pushRemote'].map((k) => `branch.${name}.${k}`)) {
+    try { await git(path, ['config', '--local', '--unset-all', key], { mode: 'write' }); } catch { /* di solito non c'è: decide il controllo che segue */ }
+    let origin: string | undefined;
+    try { origin = (await git(path, ['config', '--show-origin', '-z', '--get', key])).split('\0')[0]; } catch { /* non impostata */ }
+    if (origin !== undefined) invalid(`La configurazione di git imposta già ${key} in ${origin.replace(/^file:/, '')}: il nuovo branch seguirebbe quella. Toglila, poi riprova`);
   }
 }
 
