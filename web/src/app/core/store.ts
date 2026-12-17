@@ -36,11 +36,12 @@ interface Data {
   status: ReadonlyMap<RepoId, RepoStatus>;
   tickets: readonly Ticket[] | null;
   ticketsError: string | null;                  // perché l'ultima lettura dei ticket non è riuscita
+  gone: ReadonlyMap<RepoId, RepoInfo>;          // aperti in una tab quando la loro cartella è sparita, e con lei il posto nell'elenco
   automatic: ReadonlyMap<RepoId, string | null>; // branch di integrazione letto quando non c'era una scelta manuale
 }
 interface Reading { repos: boolean; status: boolean }
 
-const NO_DATA: Data = { repos: null, status: new Map(), tickets: null, ticketsError: null, automatic: new Map() };
+const NO_DATA: Data = { repos: null, status: new Map(), tickets: null, ticketsError: null, gone: new Map(), automatic: new Map() };
 const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 /** Le parti della configurazione da cui dipendono elenco e stato dei repository. */
@@ -93,11 +94,16 @@ export class Store {
   readonly readingTickets = signal(false);
   readonly totals = computed<ReadonlyMap<string, Totals>>(() => new Map([...this.data()].map(([id, d]) => [id, totalsOf(d.repos ?? [], d.status)])));
 
-  // Le tab di repository spariti non si vedono, ma si tolgono dal salvataggio solo alla prossima modifica: un disco scollegato può tornare.
+  // Le tab di repository spariti prima di aprire la finestra non si vedono, ma si tolgono dal salvataggio solo alla prossima modifica: un
+  // disco scollegato può tornare. Chi sparisce a tab aperta invece resta, e lo dice.
   readonly tabs = computed<readonly RepoId[]>(() => {
-    const present = new Set(this.repos().map((r) => r.id));
+    const present = new Set([...this.repos().map((r) => r.id), ...this.current().gone.keys()]);
     return this.view().tabs.filter((id) => present.has(id));
   });
+  /** Il repository di una tab, se la sua cartella non esiste più. */
+  missing(id: RepoId): RepoInfo | null {
+    return this.current().gone.get(id) ?? (this.status().get(id)?.missing ? this.repos().find((r) => r.id === id) ?? null : null);
+  }
   readonly activeTab = computed<Tab>(() => {
     const { active } = this.view();
     return !this.loaded() || this.tabs().includes(active) ? active : 'overview';
@@ -188,6 +194,8 @@ export class Store {
     if (at < 0) return;
     const rest = tabs.filter((t) => t !== id);
     const active = this.activeTab();
+    const ws = this.selected();
+    if (ws !== null && this.current().gone.has(id)) this.patch(ws, (d) => ({ gone: new Map([...d.gone].filter(([other]) => other !== id)) }));
     this.patchView({ tabs: rest, active: active === id ? rest[Math.min(at, rest.length - 1)] ?? 'overview' : active });
   }
 
@@ -610,14 +618,25 @@ export class Store {
     }
   }
 
+  /** Le cartelle in cui si è cercato l'ultimo elenco. */
+  private readonly listedFrom = new Map<string, string>();
+
   private applyRepos(ws: string, list: readonly RepoInfo[]): void {
     const before = this.data().get(ws);
+    // Se l'elenco è cambiato perché è cambiata la configurazione, chi non c'è più lo ha tolto l'utente.
+    const config = this.workspaces().find((w) => w.id === ws);
+    const where = JSON.stringify(config && [config.roots, config.excluded, config.extra]);
+    const alone = this.listedFrom.get(ws) === where;
+    this.listedFrom.set(ws, where);
     const next = list.map((repo) => before?.repos?.find((old) => old.id === repo.id && same(old, repo)) ?? repo);
     if (before?.repos?.length === next.length && next.every((repo, n) => repo === before.repos![n])) return;
     if (before?.repos) this.touchTickets(ws, []);
     const present = new Set(next.map((r) => r.id));
+    const open = new Set(this.ui().workspaces.get(ws)?.tabs);
+    const lost = alone ? (before?.repos ?? []).filter((r) => open.has(r.id) && !present.has(r.id)) : [];
     this.patch(ws, (d) => ({
       repos: next,
+      gone: new Map([...d.gone, ...lost.map((r) => [r.id, r] as const)].filter(([id]) => open.has(id) && !present.has(id))),
       status: [...d.status.keys()].every((id) => present.has(id)) ? d.status : new Map([...d.status].filter(([id]) => present.has(id))),
     }));
   }

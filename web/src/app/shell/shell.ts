@@ -6,6 +6,7 @@ import { Ops } from '../core/ops';
 import { Runs } from '../core/runs';
 import { Store } from '../core/store';
 import { Overview } from '../overview/overview';
+import { MissingTab } from '../repo/missing-tab';
 import { RepoTab } from '../repo/repo-tab';
 import { Busy } from '../ui/busy';
 import { Empty } from '../ui/empty';
@@ -28,7 +29,7 @@ function isWriting(): boolean {
 
 @Component({
   selector: 'app-root',
-  imports: [Busy, Empty, Hint, Icon, Overview, RepoSearch, RepoTab, RepoTabs, Sidebar, StatusBar, WorkspaceSetup, WorkspaceTabs],
+  imports: [Busy, Empty, Hint, Icon, MissingTab, Overview, RepoSearch, RepoTab, RepoTabs, Sidebar, StatusBar, WorkspaceSetup, WorkspaceTabs],
   template: `
     @if (api.expired()) {
       <main class="message">
@@ -66,6 +67,7 @@ function isWriting(): boolean {
           <app-repo-tabs />
           <section id="tab-panel" role="tabpanel" tabindex="0" [attr.aria-labelledby]="'tab-' + store.activeTab()">
             @if (store.activeTab() === 'overview') { <app-overview /> }
+            @else if (missing(); as repo) { <app-missing-tab [repo]="repo" /> }
             @else if (openRepo(); as id) { <app-repo-tab [repo]="id" /> }
             @else { <app-empty class="reading" icon="wait" heading="Lettura dei repository"><p>Con molti repository ci vuole qualche secondo.</p></app-empty> }
           </section>
@@ -112,6 +114,7 @@ export class Shell {
   private readonly dialog = inject(Dialog);
   protected readonly sidebar = viewChild(Sidebar);
   private readonly search = viewChild(RepoSearch);
+  protected readonly missing = computed(() => this.store.missing(this.store.activeTab()));
   protected readonly openRepo = computed(() => this.store.repos().find((r) => r.id === this.store.activeTab())?.id);
 
   constructor() {

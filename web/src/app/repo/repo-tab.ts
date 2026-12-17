@@ -1,6 +1,6 @@
 import { Component, computed, DestroyRef, effect, ElementRef, inject, input, signal, untracked, viewChild } from '@angular/core';
 import type { RepoId } from '../../../../shared/api';
-import { Api } from '../core/api';
+import { Api, ApiError } from '../core/api';
 import { INDEX_ONLY, Ops } from '../core/ops';
 import { titleOf } from '../core/repos';
 import { Store } from '../core/store';
@@ -195,7 +195,10 @@ export class RepoTab {
       const now = view.opened();
       if (now?.path === open.path && now.work !== work) await this.store.reread(view.ws, view.repo, 'files');
       else if (view.diff.stale() !== null) view.readDiff(true);
-    } catch { /* si riprova tra poco; se il server non risponde lo dice già l'avviso di connessione */ } finally { this.looking = false; }
+    } catch (error) {
+      // La cartella può essere stata cancellata: lo dice lo stato. Per il resto si riprova tra poco, e se il server non risponde c'è già l'avviso di connessione.
+      if (error instanceof ApiError && error.status === 404) await this.store.reread(view.ws, view.repo, 'files').catch(() => {});
+    } finally { this.looking = false; }
   }
 
   protected scope(ref: string | null): void {

@@ -1015,6 +1015,46 @@ describe('lavorare nella tab di un repository', () => {
     });
   });
 
+  describe('la cartella è stata cancellata', () => {
+    const remove = async () => {
+      api.reposBy.set('w1', [repo('b')]);
+      api.statusBy.set('w1', [status('b', { head: sha(5) })]);
+      await page.store.refresh();
+      await page.settle();
+    };
+    const panel = () => textOf(page.all('#tab-panel')[0]);
+
+    it('la tab lo dice, con il percorso, e offre di chiuderla', async () => {
+      await open();
+      await remove();
+      expect(page.store.activeTab()).toBe('a');
+      expect(panel()).toMatch(/La cartella non esiste più.*\/progetti\/w1\/a/);
+      expect([panel().includes('messaggio'), page.all('app-repo-tab').length, page.all('#tab-panel [role=alert]').length]).toEqual([false, 0, 0]);
+      expect(page.byText('[role=tab]', 'a, la cartella non esiste più')).toBeTruthy();
+      await page.click(page.byText('#tab-panel button', 'Chiudi la tab'));
+      expect(page.store.tabs()).toEqual(['b']);
+    });
+
+    it('se ne accorge il controllo del file aperto, senza aspettare la rilettura di tutto', async () => {
+      files(M('a.ts'));
+      await open();
+      api.errors.set('file', new ApiError('La cartella del repository non esiste più', 404));
+      api.statusBy.set('w1', [status('a', { error: 'La cartella del repository non esiste più', missing: true }), status('b', { head: sha(5) })]);
+      page.all('aside')[0]!.dispatchEvent(new PointerEvent('pointerenter'));
+      await until(() => expect(panel()).toContain('La cartella non esiste più'));
+    });
+
+    it('un messaggio di commit cominciato lì si legge ancora, e non si perde chiudendola', async () => {
+      await openChanges();
+      await write('feat: cominciato\n\ncon un <b>corpo</b>');
+      await remove();
+      expect(panel()).toContain('un messaggio di commit non ancora usato');
+      expect(textOf(page.all('#tab-panel pre')[0])).toBe('feat: cominciato con un <b>corpo</b>');
+      await page.click(page.byText('#tab-panel button', 'Chiudi la tab'));
+      await until(() => expect(Object.values((api.saved['drafts'] as Record<string, Record<string, { text: string }>>)['a']!).map((d) => d.text)).toEqual(['feat: cominciato\n\ncon un <b>corpo</b>']));
+    });
+  });
+
   describe('operazione in sospeso', () => {
     const banner = () => textOf(page.all('app-pending-banner')[0]);
 

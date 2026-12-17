@@ -364,6 +364,42 @@ describe('Store', () => {
     expect(api.count('repos:w1')).toBe(lists + 2);
   });
 
+  it('la tab di una cartella cancellata resta, e si sa quale era; se la cartella torna, torna anche lei', async () => {
+    const store = await started(api);
+    store.openRepos(['b', 'c']);
+    const all = api.reposBy.get('w1')!;
+    api.statusBy.set('w1', [status('a'), status('b', { error: 'La cartella del repository non esiste più', missing: true }), status('c')]);
+    const release = api.hold('repos:w1');
+    api.emit({ type: 'changed', repo: 'b' });
+    await settle(200);
+    // Ancora nell'elenco, ma già senza cartella.
+    expect([store.repos().map((r) => r.id), store.missing('b')?.path]).toEqual([['a', 'b', 'c'], '/progetti/w1/b']);
+    api.reposBy.set('w1', all.filter((r) => r.id !== 'b'));
+    release();
+    await settle(200);
+    expect([store.repos().map((r) => r.id), store.tabs(), store.activeTab(), store.missing('b')?.name, store.missing('c')]).toEqual([['a', 'c'], ['b', 'c'], 'b', 'b', null]);
+    api.reposBy.set('w1', all);
+    api.statusBy.set('w1', [status('a'), status('b'), status('c')]);
+    await store.refresh();
+    expect([store.tabs(), store.missing('b')]).toEqual([['b', 'c'], null]);
+  });
+
+  it('se è la configurazione a togliere un repository la sua tab se ne va; una chiusa non torna', async () => {
+    const store = await started(api);
+    store.openRepos(['b', 'c']);
+    const all = api.reposBy.get('w1')!;
+    api.list[0]!.excluded = ['/progetti/w1/b'];
+    api.reposBy.set('w1', all.filter((r) => r.id !== 'b'));
+    api.emit({ type: 'workspaces' });
+    await settle(300);
+    expect([store.tabs(), store.missing('b')]).toEqual([['c'], null]);
+    api.reposBy.set('w1', all.filter((r) => r.id === 'a'));
+    await store.refresh();
+    expect(store.tabs()).toEqual(['c']);
+    store.closeTab('c');
+    expect([store.tabs(), store.activeTab(), store.missing('c')]).toEqual([[], 'overview', null]);
+  });
+
   it('al ritorno in primo piano rilegge anche l\'elenco, se è vecchio, anche quando lo stato è appena stato letto', async () => {
     const store = await started(api);
     await settle(1_000);

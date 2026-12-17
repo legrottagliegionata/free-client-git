@@ -28,7 +28,7 @@ const STEP = 0.7;
             <button type="button" role="tab" class="open" aria-controls="tab-panel" [id]="'tab-' + tab.id" [attr.data-repo]="tab.id" [appHint]="tab.hint" [attr.aria-label]="tab.label" [attr.aria-description]="tab.path"
               [attr.aria-selected]="tab.id === store.activeTab()" [tabindex]="tab.id === store.activeTab() ? 0 : -1"
               (click)="store.activate(tab.id)">
-              <app-icon [name]="tab.worktree ? 'worktree' : 'repo'" />
+              <app-icon [name]="tab.missing ? 'warn' : tab.worktree ? 'worktree' : 'repo'" />
               <span class="name">{{ tab.name }}</span>
               @if (tab.detail) { <span class="detail">{{ tab.detail }}</span> }
             </button>
@@ -84,16 +84,17 @@ export class RepoTabs {
     const repos = this.store.repos();
     const places = placesOf(repos);
     return this.store.tabs().flatMap((id) => {
-      const repo = repos.find((r) => r.id === id);
+      const missing = this.store.missing(id);
+      const repo = missing ?? repos.find((r) => r.id === id);
       if (!repo) return [];
       const status = this.store.status().get(id);
       // Un worktree si riconosce dal branch, ma lo stesso branch c'è spesso in più repository.
       const main = repo.main === null ? undefined : repos.find((r) => r.id === repo.main);
       const name = main?.name ?? repo.name;
       const detail = main ? status?.branch ?? branchText(status) ?? repo.name : places.get(id) ?? null;
-      const facts = [detail === null ? name : `${name} ${detail}`, ...marksOf(repo, status).map((m) => m.title)];
+      const facts = [detail === null ? name : `${name} ${detail}`, ...(missing ? ['la cartella non esiste più'] : marksOf(repo, status).map((m) => m.title))];
       return [{
-        id, name, path: repo.path, worktree: main !== undefined, detail: main && status?.branch ? shortBranch(status.branch) : detail,
+        id, name, missing: missing !== null, path: repo.path, worktree: main !== undefined, detail: main && status?.branch ? shortBranch(status.branch) : detail,
         label: facts.join(', '), hint: [...facts, repo.path].join('\n'),
       }];
     });

@@ -262,3 +262,14 @@ describe('lo stato di un repository e dei suoi worktree', () => {
     expect(lines.map((l) => l.error !== undefined)).toEqual([false, true, false]);
   });
 });
+
+it('di una cartella che non esiste più lo si sa, e non si confonde con un altro errore', async () => {
+  const [gone, broken] = [await makeRepo(), await makeRepo()];
+  rmSync(gone.path, { recursive: true, force: true });
+  rmSync(join(broken.path, '.git'), { recursive: true, force: true });
+  const infos = await Promise.all([gone, broken].map(async ({ path }): Promise<RepoInfo> => ({ id: await repoId(path), name: 'x', folder: '', path, main: null, favorite: false })));
+  const lines: RepoStatus[] = [];
+  await readStatuses(workspace(), { full: infos, shared: [] }, new StatusMemory(), (line) => lines.push(line));
+  const of = (n: number) => { const line = lines.find((l) => l.id === infos[n]!.id)!; return [line.error, line.missing]; };
+  expect([of(0), of(1)]).toEqual([['La cartella del repository non esiste più', true], ['Impossibile leggere lo stato del repository', undefined]]);
+});

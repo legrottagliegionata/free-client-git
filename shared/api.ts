@@ -18,6 +18,7 @@ export interface FileChange { path: string; old?: string; index: string; worktre
 export type Pending = 'rebase' | 'merge' | 'cherry-pick' | 'revert' | null;
 export interface RepoStatus {
   id: RepoId; error?: string; head: string | null; branch: string | null; // branch null = HEAD staccato
+  missing?: true;                                // con error: la cartella non esiste più
   upstream: string | null; ahead: number; behind: number; otherAhead: number;
   files: FileChange[]; stash: number; pending: Pending; lastFetch: number | null; hasRemote: boolean;
   integration: string | null;

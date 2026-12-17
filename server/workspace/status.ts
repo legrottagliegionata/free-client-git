@@ -118,7 +118,7 @@ export async function readStatuses(
 
   await parallel([...full, ...shared], PARALLEL, async (repo) => {
     if (stopped()) return;
-    try { await stat(repo.path); } catch { return write(unreadable(repo.id, 'La cartella del repository non esiste più')); }
+    try { await stat(repo.path); } catch { return write({ ...unreadable(repo.id, 'La cartella del repository non esiste più'), missing: true }); }
     const used = families;
     try { return write(await line(repo)); } catch { /* sotto */ }
     // Un branch o uno stash può sparire tra un comando e l'altro: si riparte da capo, una volta sola e insieme a chi ha letto le stesse cose.
