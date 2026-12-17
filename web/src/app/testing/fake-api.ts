@@ -27,6 +27,7 @@ export const changes = (count: number) => Array.from({ length: count }, (_, n) =
 /** Server in memoria con la stessa forma di Api: le risposte si possono trattenere e gli eventi li manda il test. */
 export class FakeApi implements Shape {
   readonly expired = signal(false);
+  readonly folder = signal<string | null>(null);
   list: Workspace[] = [];
   proposals: Workspace[] = [];
   saved: Record<string, unknown> = {};
@@ -35,6 +36,10 @@ export class FakeApi implements Shape {
   ticketsBy = new Map<string, Ticket[]>();
   knownRefs: string[] = ['refs/remotes/origin/develop', 'refs/remotes/origin/main'];
   down = false;
+  /** Finestre che risultano aperte. */
+  present = new Set<string>();
+  /** Risposte della finestra di sistema che sceglie una cartella, in ordine; null se il sistema non ce l'ha. */
+  folders: (string | null)[] | null = [];
   /** Modifiche dell'interfaccia ricevute, così come sono arrivate. */
   uiChanges: UiChange[] = [];
   /** Errore con cui rispondono le chiamate con questo nome. */
@@ -84,6 +89,12 @@ export class FakeApi implements Shape {
 
   async openSession() { await this.enter('session'); }
   async ping() { return { app: 'gitworkspaces' }; }
+  async presence(name: string, open: boolean) {
+    await this.enter('presence');
+    if (open) this.present.add(name); else this.present.delete(name);
+  }
+  async canChooseFolder() { return this.folders !== null; }
+  async chooseFolder() { await this.enter('chooseFolder'); return this.folders?.shift() ?? null; }
   async workspaces() { await this.enter('workspaces'); return structuredClone(this.list); }
   async saveWorkspaces(list: Workspace[]) {
     await this.enter('saveWorkspaces');

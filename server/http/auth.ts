@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { configDir } from '../workspace/config';
+import { configDir, writeFileAtomic } from '../workspace/config';
 
 const TOKEN_BYTES = 32;
 const CODE_TTL_MS = 60_000;
@@ -9,16 +9,25 @@ const IS_WINDOWS = process.platform === 'win32';
 
 const isToken = (text: string) => /^[0-9a-f]{64}$/.test(text);
 
-function sameSecret(given: string, expected: string): boolean {
+export function sameSecret(given: string, expected: string): boolean {
   const a = Buffer.from(given);
   const b = Buffer.from(expected);
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+const tokenFile = () => join(configDir(), 'token');
+
+/** Sostituisce il token salvato. Il file nasce già con i permessi giusti: non esiste un istante in cui altri utenti possono leggerlo. */
+export async function createToken(): Promise<string> {
+  const token = randomBytes(TOKEN_BYTES).toString('hex');
+  await writeFileAtomic(tokenFile(), `${token}\n`, 0o600);
+  return token;
+}
+
 /** Il token resta lo stesso tra un avvio e l'altro; un file malformato si rigenera. */
 export async function loadToken(): Promise<string> {
   const dir = configDir();
-  const file = join(dir, 'token');
+  const file = tokenFile();
   await mkdir(dir, { recursive: true, mode: 0o700 });
   if (!IS_WINDOWS) await chmod(dir, 0o700);
   try {
@@ -28,38 +37,31 @@ export async function loadToken(): Promise<string> {
       return existing;
     }
   } catch { /* assente: si crea */ }
-  const token = randomBytes(TOKEN_BYTES).toString('hex');
-  // Il file nasce già con i permessi giusti: non esiste un istante in cui altri utenti possono leggerlo.
-  const tmp = `${file}.${process.pid}.tmp`;
-  try {
-    await writeFile(tmp, `${token}\n`, { mode: 0o600 });
-    await rename(tmp, file);
-  } catch (error) {
-    await rm(tmp, { force: true });
-    throw error;
-  }
-  return token;
+  return createToken();
 }
 
 export interface Auth {
   /** Codice monouso valido 60 secondi, da mettere nell'indirizzo di apertura. */
-  newCode(): string;
-  /** Scambia un codice con il token: il codice vale una volta sola. */
-  redeem(code: unknown): string | null;
+  newCode(folder?: string): string;
+  /** Scambia un codice con il token e con la cartella indicata all'avvio: il codice vale una volta sola. */
+  redeem(code: unknown): { token: string; folder?: string } | null;
   check(header: string | string[] | undefined): boolean;
+  /** Da qui in poi vale solo il token nuovo: il vecchio e i codici già dati non servono più. */
+  replace(token: string): void;
 }
 
-export function createAuth(token: string): Auth {
-  const codes = new Map<string, number>();
+export function createAuth(initial: string): Auth {
+  let token = initial;
+  const codes = new Map<string, { expires: number; folder?: string }>();
   const purge = () => {
     const now = Date.now();
-    for (const [code, expires] of codes) if (expires <= now) codes.delete(code);
+    for (const [code, { expires }] of codes) if (expires <= now) codes.delete(code);
   };
   return {
-    newCode() {
+    newCode(folder) {
       purge();
       const code = randomBytes(16).toString('hex');
-      codes.set(code, Date.now() + CODE_TTL_MS);
+      codes.set(code, { expires: Date.now() + CODE_TTL_MS, folder });
       return code;
     },
     redeem(code) {
@@ -68,11 +70,16 @@ export function createAuth(token: string): Auth {
       let found: string | null = null;
       for (const known of codes.keys()) if (sameSecret(code, known)) found = known;
       if (found === null) return null;
+      const { folder } = codes.get(found)!;
       codes.delete(found);
-      return token;
+      return { token, folder };
     },
     check(header) {
       return typeof header === 'string' && sameSecret(header, token);
+    },
+    replace(next) {
+      token = next;
+      codes.clear();
     },
   };
 }

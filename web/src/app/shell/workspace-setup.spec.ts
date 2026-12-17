@@ -82,6 +82,39 @@ describe('WorkspaceSetup', () => {
     expect(textOf(page.el)).toContain('La cartella non si può leggere');
   });
 
+  it('"Scegli…" riempie il campo e cerca; annullando non cambia nulla, e un errore si legge', async () => {
+    const api = new FakeApi();
+    api.proposals = [workspace('p1', { name: 's2' })];
+    api.folders = ['/progetti/à b', null];
+    const page = await render(WorkspaceSetup, api);
+    await page.click(page.byText('button', 'Scegli…'));
+    expect((page.all('input[name=folder]')[0] as HTMLInputElement).value).toBe('/progetti/à b');
+    expect(page.all('input[type=checkbox]').length).toBe(1);
+    await page.click(page.byText('button', 'Scegli…'));
+    expect(page.all('input[type=checkbox]').length).toBe(1);
+    expect(api.count('propose')).toBe(1);
+    api.errors.set('chooseFolder', new ApiError('La finestra è già aperta', 409));
+    await page.click(page.byText('button', 'Scegli…'));
+    expect(textOf(page.el)).toContain('La finestra è già aperta');
+  });
+
+  it('dove non si può scegliere una cartella il pulsante non c\'è', async () => {
+    const api = new FakeApi();
+    api.folders = null;
+    const page = await render(WorkspaceSetup, api);
+    expect(textOf(page.el)).not.toContain('Scegli…');
+  });
+
+  it('la cartella indicata all\'avvio è già cercata, una volta sola', async () => {
+    const api = new FakeApi();
+    api.folder.set('/progetti');
+    api.proposals = [workspace('p1', { name: 's2' })];
+    const page = await render(WorkspaceSetup, api);
+    expect((page.all('input[name=folder]')[0] as HTMLInputElement).value).toBe('/progetti');
+    expect(page.all('input[type=checkbox]').length).toBe(1);
+    expect(api.folder()).toBeNull();
+  });
+
   it('chiede un percorso completo e dice se non trova nulla', async () => {
     const api = new FakeApi();
     const page = await render(WorkspaceSetup, api);

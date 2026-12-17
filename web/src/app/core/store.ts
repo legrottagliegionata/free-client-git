@@ -1,6 +1,7 @@
 import { computed, DestroyRef, inject, Service, signal } from '@angular/core';
 import type { RepoId, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace } from '../../../../shared/api';
 import { Api, ApiError } from './api';
+import { keepPresence } from './presence';
 import { totalsOf, type RepoFilter, type Totals } from './repos';
 import { EMPTY_UI, parseUi, uiChange, type Tab, type UiState, type WorkspaceUi } from './ui-state';
 
@@ -79,6 +80,7 @@ export class Store {
   readonly filter = computed(() => this.view().filter);
   readonly sidebar = computed(() => this.ui().sidebar);
 
+  private present = false;
   private listening = false;
   private connection: AbortController | null = null;
   private missed = false;                         // eventi persi: alla riconnessione si rilegge tutto
@@ -95,6 +97,7 @@ export class Store {
     try {
       await this.api.openSession();
       if (this.api.expired()) return;
+      if (!this.present) { this.present = true; keepPresence(this.api, this.life.signal); }
       const [saved, list] = await Promise.all([this.api.ui(), this.api.workspaces()]);
       this.ui.set(parseUi(saved));
       this.selected.set(this.ui().active);

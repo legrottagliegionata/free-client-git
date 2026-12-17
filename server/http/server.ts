@@ -3,7 +3,9 @@ import { readdir, readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { posix, relative, resolve, sep } from 'node:path';
 import type { ServerEvent } from '../../shared/api';
+import type { FolderChooser } from '../desktop';
 import { GitError } from '../git/run';
+import { createPresence } from '../lifetime';
 import { ConfigError } from '../workspace/config';
 import { allowedHosts, createAuth, loadToken, originAllowed } from './auth';
 import { createRoutes, HttpError, type Call, type Route, type Stream } from './routes';
@@ -35,9 +37,22 @@ const TYPES: Record<string, string> = {
   '.woff2': 'font/woff2', '.woff': 'font/woff', '.map': 'application/json; charset=utf-8',
 };
 
+export interface ServerOptions {
+  port: number;
+  webDir: string;
+  /** Segreto con cui un altro avvio di GitWorkspaces può chiedere una finestra nuova. */
+  secret?: string;
+  /** Un altro avvio sta per aprire una finestra. */
+  opened?(): void;
+  /** Finestra di sistema per scegliere una cartella: senza, l'interfaccia non mostra il pulsante. */
+  chooser?: FolderChooser;
+}
+
 export interface RunningServer {
   port: number;
-  newCode(): string;
+  /** Codice monouso per aprire una finestra; folder: cartella da proporre per nuovi workspace. */
+  newCode(folder?: string): string;
+  /** Finestre aperte. Quelle nascoste non ascoltano gli eventi, ma danno segni di vita. */
   windows(): number;
   jobs(): number;
   close(): Promise<void>;
@@ -110,13 +125,15 @@ async function listFiles(webDir: string): Promise<Map<string, string>> {
   return files;
 }
 
-export async function startServer(o: { port: number; webDir: string }): Promise<RunningServer> {
+export async function startServer(o: ServerOptions): Promise<RunningServer> {
   const auth = createAuth(await loadToken());
   const files = await listFiles(o.webDir);
   const clients = new Set<Stream>();
   const emit = (event: ServerEvent) => { for (const c of clients) c.write(event); };
+  const closeEventClients = () => { for (const c of clients) c.end(); clients.clear(); };
+  const presence = createPresence();
   const { routes, jobs, close: closeRoutes } = createRoutes({
-    auth, emit,
+    auth, emit, presence, closeEventClients, secret: o.secret, opened: o.opened, chooser: o.chooser,
     addEventClient(stream) {
       clients.add(stream);
       stream.write({ type: 'alive' });
@@ -200,10 +217,15 @@ export async function startServer(o: { port: number; webDir: string }): Promise<
     });
   });
 
-  await new Promise<void>((ok, ko) => {
-    server.once('error', ko);
-    server.listen(o.port, '127.0.0.1', () => { server.off('error', ko); ok(); });
-  });
+  try {
+    await new Promise<void>((ok, ko) => {
+      server.once('error', ko);
+      server.listen(o.port, '127.0.0.1', () => { server.off('error', ko); ok(); });
+    });
+  } catch (error) {
+    await closeRoutes(); // altrimenti i fetch automatici continuerebbero senza server
+    throw error;
+  }
   // Un errore dopo l'avvio non deve far cadere il processo.
   server.on('error', (error) => process.stderr.write(`Errore del server: ${error.message}\n`));
   const port = (server.address() as { port: number }).port;
@@ -211,13 +233,12 @@ export async function startServer(o: { port: number; webDir: string }): Promise<
 
   return {
     port,
-    newCode: () => auth.newCode(),
-    windows: () => clients.size,
+    newCode: (folder) => auth.newCode(folder),
+    windows: () => Math.max(clients.size, presence.count()),
     jobs,
     async close() {
       await closeRoutes();
-      for (const c of clients) c.end();
-      clients.clear();
+      closeEventClients();
       await new Promise<void>((ok) => {
         server.close(() => ok());
         server.closeAllConnections();

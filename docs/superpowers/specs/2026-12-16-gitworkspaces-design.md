@@ -219,7 +219,7 @@ Angular nel browser  ⇄  server Node su 127.0.0.1  ⇄  git dell'utente  ⇄  r
 
 **Pacchetto.** Un solo pacchetto npm, TypeScript, con l'interfaccia Angular già compilata al suo interno. Nessuna dipendenza a runtime, così `npx` scarica un solo archivio piccolo. Servono Node 22+ (Node 20 non è più supportato da aprile 2026) e git 2.35+, la prima versione che riporta gli stash insieme allo stato.
 
-**Avvio da icona.** Dopo l'installazione (`npm install -g` del file del pacchetto), il comando `gitworkspaces icona` crea un'icona per l'utente: un'app in `~/Applications` su macOS, un collegamento nel menu Start su Windows, una voce di menu su Linux. Si crea sul computer di chi la usa, quindi non serve distribuire un installer firmato.
+**Avvio da icona.** Dopo l'installazione (`npm install -g` del file del pacchetto), il comando `gitworkspaces icon` crea un'icona per l'utente: un'app in `~/Applications` su macOS, un collegamento nel menu Start su Windows, una voce di menu su Linux. Si crea sul computer di chi la usa, quindi non serve distribuire un installer firmato.
 - Il doppio clic avvia il server se è spento e apre GitWorkspaces in una finestra propria, senza barra degli indirizzi, con Edge o Chrome; se mancano, in una scheda del browser predefinito. Se GitWorkspaces è già attivo apre solo la finestra.
 - Il server si spegne da solo qualche minuto dopo la chiusura dell'ultima finestra, mai durante un'operazione.
 - Un programma aperto da un'icona non riceve il `PATH` del terminale. GitWorkspaces lo recupera dalla shell dell'utente, altrimenti gli hook che usano `node` o `pnpm` fallirebbero.

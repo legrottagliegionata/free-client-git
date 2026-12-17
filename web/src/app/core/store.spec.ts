@@ -435,6 +435,35 @@ describe('Store', () => {
     expect(api.count('events')).toBeGreaterThan(first);
   });
 
+  it('la finestra dà un segno di vita al minuto, anche nascosta, e saluta quando si chiude', async () => {
+    const store = await started(api);
+    expect(api.present.size).toBe(1);
+    await visibility('hidden');
+    const before = api.count('presence');
+    await settle(180_000);
+    expect(api.count('presence')).toBe(before + 3);
+    window.dispatchEvent(new Event('pagehide'));
+    await settle();
+    expect(api.present.size).toBe(0);
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    await settle();
+    expect(api.present.size).toBe(1);
+    api.errors.set('presence', new ApiError('GitWorkspaces non risponde', 0));
+    await settle(60_000);
+    expect(store.notice()).toBeNull();
+  });
+
+  it('una finestra che non riesce a leggere la configurazione conta lo stesso come aperta, una volta sola', async () => {
+    api.errors.set('workspaces', new ApiError('La configurazione non è un JSON valido', 500));
+    const store = boot(api);
+    await store.start();
+    expect(store.failure()).not.toBeNull();
+    api.errors.clear();
+    await store.start();
+    await settle();
+    expect(api.present.size).toBe(1);
+  });
+
   it('un errore all\'avvio si può riprovare senza perdere lo stato salvato', async () => {
     api.saved = { workspaces: { w1: { tabs: ['a'], active: 'a' } } };
     api.down = true;

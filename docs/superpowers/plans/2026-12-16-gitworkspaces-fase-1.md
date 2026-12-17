@@ -429,9 +429,9 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
 
 ### Task 13: Comando, finestra e icona
 
-**Files:** Create `server/cli.ts`, `server/launch.ts`, `server/icon.ts`, `assets/icona.icns`, `README.md`, `test/cli.test.ts`, `scripts/build.mjs`
+**Files:** Create `server/cli.ts`, `server/launch.ts`, `server/icon.ts`, `assets/icon.icns`, `README.md`, `test/cli.test.ts`, `scripts/build.mjs`
 
-**Interfaces — Produces:** comandi `gitworkspaces [cartella]`, `gitworkspaces icona`, `gitworkspaces icona --rimuovi`, `gitworkspaces token --rigenera`; opzioni `--porta`, `--non-aprire`. `[cartella]` apre la creazione dei workspace con quella cartella già indicata.
+**Interfaces — Produces:** comandi `gitworkspaces [folder]`, `gitworkspaces icon`, `gitworkspaces icon --remove`, `gitworkspaces token --regenerate`; opzioni `--port`, `--no-open`, `--help`, `--version`. `[folder]` apre la creazione dei workspace con quella cartella già indicata.
 - `shellEnvironment(): Promise<NodeJS.ProcessEnv>`, `openWindow(url: string): Promise<'edge' | 'chrome' | 'browser'>`
 
 - [ ] **Step 1: test**
@@ -441,12 +441,12 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `avviato dall'icona si spegne 5 minuti dopo l'ultima finestra, non durante un'operazione` (tempi simulati)
   - `avviato da terminale non si spegne da solo`
   - `shellEnvironment legge PATH anche se il profilo della shell stampa altro testo, e dopo 5 s rinuncia`
-  - `gitworkspaces icona crea GitWorkspaces.app` nella cartella indicata da `GITWORKSPACES_APPS`, con `node` e `cli` in percorsi assoluti; ripetuto, la aggiorna; `--rimuovi` elimina solo un'app creata da GitWorkspaces
+  - `gitworkspaces icon crea GitWorkspaces.app` nella cartella indicata da `GITWORKSPACES_APPS`, con `node` e `cli` in percorsi assoluti; ripetuto, la aggiorna; `--remove` elimina solo un'app creata da GitWorkspaces
   - `se il node registrato non esiste più, l'avviatore lo cerca nella shell`
   - `git assente o precedente alla 2.35: messaggio chiaro e uscita 1`
   - `pacchetto`: `pnpm pack`, installazione in una cartella temporanea con spazi e senza rete, avvio, `GET /` → 200; nessun file di `prototipo/`, `test/` o `web/src` nell'archivio; `dependencies` vuoto
 - [ ] **Step 2:** FAIL. **Step 3:** implementare. L'app è uno script in un bundle creato sul posto; un errore di avvio si mostra con `osascript` `display alert`. **Step 4:** PASS.
-- [ ] **Step 5: con l'utente:** `gitworkspaces icona`, doppio clic, la finestra si apre; un commit di prova su una copia esegue un hook che usa `node`.
+- [ ] **Step 5: con l'utente:** `gitworkspaces icon`, doppio clic, la finestra si apre; un commit di prova su una copia esegue un hook che usa `node`.
 - [ ] **Step 6:** `git commit -m "feat: comando e icona per macOS"`
 
 ### Task 14: Verifica finale

@@ -9,8 +9,14 @@
   "bin": {
     "gitworkspaces": "dist/cli.js"
   },
+  "files": [
+    "dist/cli.js",
+    "dist/web",
+    "assets/icon.icns"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepack": "node scripts/build.mjs",
     "test": "vitest run && ng test",
     "typecheck": "tsc --noEmit && ngc -p web/tsconfig.spec.json --noEmit",
     "start": "node dist/cli.js"

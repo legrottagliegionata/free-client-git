@@ -7,6 +7,7 @@ import type { RepoInfo, Workspace } from '../../../../shared/api';
 import { Api, ApiError } from '../core/api';
 import { placesOf } from '../core/repos';
 import { Store } from '../core/store';
+import { ChooseFolder } from './choose-folder';
 import { applyEdit, EditConflict, isAbsolutePath, withoutConflicts, type EditField, type WorkspaceEdit } from '../core/workspace-edit';
 
 const REMOTES = 'refs/remotes/';
@@ -21,7 +22,7 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
  */
 @Component({
   selector: 'app-workspace-settings',
-  imports: [CdkDrag, CdkDragHandle, CdkDropList],
+  imports: [CdkDrag, CdkDragHandle, CdkDropList, ChooseFolder],
   template: `
     <h1 id="settings-title">Impostazioni di {{ base().name }}</h1>
     <form (submit)="$event.preventDefault(); save()">
@@ -49,6 +50,7 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
         <div class="add">
           <input class="field" name="root" aria-label="Percorso di una cartella da aggiungere" placeholder="Percorso completo di una cartella" autocomplete="off" spellcheck="false"
             #root (keydown.enter)="$event.preventDefault(); addRoot(root)">
+          <app-choose-folder (chosen)="root.value = $event; addRoot(root)" (failed)="note('roots', $event)" />
           <button type="button" class="button" (click)="addRoot(root)">Aggiungi cartella</button>
         </div>
         @if (problems().get('roots'); as text) { <p class="error" role="status">{{ text }}</p> }
@@ -346,7 +348,7 @@ export class WorkspaceSettings {
     return problems;
   }
 
-  private note(problem: Problem, text: string | null): void {
+  protected note(problem: Problem, text: string | null): void {
     this.problems.update((all) => {
       const next = new Map(all);
       if (text === null) next.delete(problem); else next.set(problem, text);

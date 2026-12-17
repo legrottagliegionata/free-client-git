@@ -17,17 +17,19 @@ let core: TestRepo;
 let jdbc: TestRepo;
 let api: Api;
 const used = new Set<string>();
+let chosen: string | null = '/progetti/à b';
 
 beforeAll(async () => {
   // Prima di startServer: prepara anche l'ambiente isolato (GITWORKSPACES_HOME), senza il quale si scriverebbe nella configurazione vera.
   core = await makeRepo({ remote: true, branch: 'develop' });
   jdbc = await makeRepo({ remote: true, branch: 'develop' });
-  server = await startServer({ port: 0, webDir: core.path });
+  // Mai la finestra di sistema vera: si aprirebbe sullo schermo di chi esegue i test.
+  server = await startServer({ port: 0, webDir: core.path, chooser: { choose: async () => chosen, close() {} } });
   // Nel browser gli indirizzi sono relativi alla pagina servita dal server.
   const real = globalThis.fetch;
   vi.stubGlobal('fetch', (path: string, init: RequestInit) => real(new URL(path, `http://127.0.0.1:${server.port}`), init));
   localStorage.clear();
-  history.replaceState(null, '', `/#c=${server.newCode()}`);
+  history.replaceState(null, '', `/#c=${server.newCode('/progetti')}`);
   TestBed.resetTestingModule();
   const plain = TestBed.inject(Api);
   api = new Proxy(plain, {
@@ -54,6 +56,7 @@ describe('Api con il server vero', () => {
   it('sessione, configurazione e stato dell\'interfaccia', async () => {
     expect(api.expired()).toBe(false);
     expect(location.hash).toBe('');
+    expect(api.folder()).toBe('/progetti');
     expect(await api.ping()).toEqual({ app: 'gitworkspaces' });
     expect(await api.workspaces()).toEqual([]);
     ws.extra = [core.path, jdbc.path];
@@ -114,6 +117,20 @@ describe('Api con il server vero', () => {
     await expect(reading).rejects.toBeDefined();
     expect(seen.map((e) => e.type)).toContain('workspaces');
     await vi.waitFor(() => expect(server.windows()).toBe(0));
+  });
+
+  it('una finestra si annuncia e saluta', async () => {
+    await api.presence('prova', true);
+    expect(server.windows()).toBe(1);
+    await api.presence('prova', false);
+    expect(server.windows()).toBe(0);
+  });
+
+  it('sceglie una cartella con la finestra di sistema', async () => {
+    expect(await api.canChooseFolder()).toBe(true);
+    expect(await api.chooseFolder()).toBe('/progetti/à b');
+    chosen = null;
+    expect(await api.chooseFolder()).toBeNull();
   });
 
   it('propone i workspace di una cartella', async () => {

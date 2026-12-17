@@ -35,6 +35,8 @@ const unreachable = () => new ApiError('GitWorkspaces non risponde', 0);
 export class Api {
   /** Il token manca o non vale più: si riapre GitWorkspaces dalla sua icona. */
   readonly expired = signal(false);
+  /** Cartella indicata a chi ha avviato GitWorkspaces, da proporre per nuovi workspace. */
+  readonly folder = signal<string | null>(null);
   private token: string | null = null;
   private code: string | null = null;
 
@@ -49,7 +51,9 @@ export class Api {
     if (this.code) {
       try {
         const response = await this.send('POST', '/api/session', { body: { code: this.code } });
-        this.token = (await response.json() as { token: string }).token;
+        const session = await response.json() as { token: string; folder?: string };
+        this.token = session.token;
+        this.folder.set(session.folder ?? null);
         localStorage.setItem(TOKEN_KEY, this.token);
       } catch (error) {
         // Codice scaduto o già usato: può valere ancora il token salvato.
@@ -61,6 +65,12 @@ export class Api {
   }
 
   ping(): Promise<{ app: string }> { return this.json('GET', '/api/ping'); }
+  /** keepalive: il saluto parte anche se la finestra si sta chiudendo. */
+  async presence(window: string, open: boolean): Promise<void> { await this.send('POST', '/api/presence', { body: { window, open }, keepalive: !open }); }
+
+  async canChooseFolder(): Promise<boolean> { return (await this.json<{ available: boolean }>('GET', '/api/folder')).available; }
+  /** Apre la finestra di sistema sul computer e aspetta la scelta; null se l'utente annulla. */
+  async chooseFolder(): Promise<string | null> { return (await this.json<{ folder: string | null }>('POST', '/api/folder', { body: {} })).folder; }
 
   workspaces(): Promise<Workspace[]> { return this.json('GET', '/api/workspaces'); }
   saveWorkspaces(list: Workspace[]): Promise<Workspace[]> { return this.json('PUT', '/api/workspaces', { body: list }); }

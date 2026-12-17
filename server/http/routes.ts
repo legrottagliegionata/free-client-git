@@ -13,7 +13,10 @@ import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces,
 import { discover, propose } from '../workspace/discover';
 import { outputTail, parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
 import { buildTickets } from '../workspace/tickets';
-import type { Auth } from './auth';
+import type { FolderChooser } from '../desktop';
+import { verifyRequest } from '../instance';
+import type { Presence } from '../lifetime';
+import { createToken, type Auth } from './auth';
 
 export class HttpError extends Error {
   constructor(public status: number, message: string, public code?: ErrorCode) {
@@ -38,7 +41,7 @@ export interface Call {
 export interface Route {
   method: 'GET' | 'POST' | 'PUT';
   path: string;
-  /** Senza token: solo lo scambio del codice di sessione. */
+  /** Senza token: lo scambio del codice di sessione e le richieste di un altro avvio, che dimostrano di conoscere il segreto. */
   open?: boolean;
   /** Limite del corpo in byte (predefinito: 1 MB). */
   maxBody?: number;
@@ -49,6 +52,14 @@ export interface Deps {
   auth: Auth;
   emit(event: ServerEvent): void;
   addEventClient(stream: Stream): void;
+  closeEventClients(): void;
+  presence: Presence;
+  /** Segreto con cui un altro avvio si fa riconoscere; senza, nessuno può farlo. */
+  secret?: string;
+  /** Un altro avvio sta per aprire una finestra. */
+  opened?(): void;
+  /** Assente dove il sistema non ha una finestra per scegliere le cartelle. */
+  chooser?: FolderChooser;
 }
 
 const UI_BODY = 256 * 1024;
@@ -150,6 +161,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   const jobs = new Map<string, { info: JobInfo; ws: string; controller: AbortController }>();
   const settling = new Set<Promise<unknown>>();
   let closing = false;
+  let choosing = false;
 
   async function runOperation(ctx: Context, operation: Operation, how?: { check?: () => Promise<void>; priority: Priority }): Promise<Outcome> {
     const { started, ...outcome } = await perform(ctx, operation, how);
@@ -212,9 +224,43 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     {
       method: 'POST', path: '/api/session', open: true,
       async handler({ body }) {
-        const token = deps.auth.redeem(isRecord(body) ? body.code : undefined);
-        if (token === null) throw new HttpError(401, 'Codice non valido o scaduto');
-        return { token };
+        const session = deps.auth.redeem(isRecord(body) ? body.code : undefined);
+        if (session === null) throw new HttpError(401, 'Codice non valido o scaduto');
+        return session;
+      },
+    },
+    {
+      method: 'POST', path: '/api/instance', open: true,
+      async handler({ body }) {
+        const sign = deps.secret !== undefined && isRecord(body) ? verifyRequest(deps.secret, body) : null;
+        if (!sign || !isRecord(body)) throw new HttpError(401, 'Richiesta non riconosciuta');
+        if (closing) throw new HttpError(503, 'Il server si sta chiudendo');
+        if (body.action === 'token') {
+          deps.auth.replace(await createToken());
+          deps.closeEventClients();
+        } else deps.opened?.();
+        const code = deps.auth.newCode(typeof body.folder === 'string' ? body.folder : undefined);
+        return { code, proof: sign(code) };
+      },
+    },
+    {
+      method: 'POST', path: '/api/presence',
+      async handler({ body }) {
+        if (!isRecord(body) || typeof body.window !== 'string' || !/^[\w-]{1,64}$/.test(body.window) || typeof body.open !== 'boolean') throw new HttpError(400, 'Finestra non valida', 'invalid');
+        if (body.open) deps.presence.here(body.window); else deps.presence.gone(body.window);
+        return {};
+      },
+    },
+    { method: 'GET', path: '/api/folder', handler: async () => ({ available: deps.chooser !== undefined }) },
+    {
+      method: 'POST', path: '/api/folder',
+      async handler() {
+        if (!deps.chooser) throw new HttpError(400, 'Su questo sistema la cartella si scrive a mano', 'invalid');
+        if (choosing) throw new HttpError(409, 'La finestra per scegliere la cartella è già aperta: controlla se è dietro alle altre');
+        choosing = true;
+        try { return { folder: await deps.chooser.choose() }; } catch {
+          throw new HttpError(500, 'La finestra per scegliere la cartella non si è aperta: scrivi il percorso a mano');
+        } finally { choosing = false; }
       },
     },
     { method: 'GET', path: '/api/ping', handler: async () => ({ app: 'gitworkspaces' }) },
@@ -436,6 +482,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     async close() {
       closing = true;
       for (const job of jobs.values()) job.controller.abort();
+      deps.chooser?.close();
       await autoFetch.close();
       await Promise.allSettled([...settling]);
       watcher?.close();

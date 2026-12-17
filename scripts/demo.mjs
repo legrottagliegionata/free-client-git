@@ -1,4 +1,4 @@
-// Prova dell'interfaccia su repository finti: node scripts/demo.mjs <porta> [--prima-apertura]
+// Prova dell'interfaccia su repository finti: node scripts/demo.mjs <port> [--first-run]
 // Crea tutto in una cartella temporanea, con la propria configurazione di git e di GitWorkspaces, e la cancella all'uscita.
 // Prima serve "pnpm build". Invio nel terminale stampa un indirizzo nuovo: il codice vale 60 secondi e una volta sola.
 import { execFileSync } from 'node:child_process';
@@ -8,9 +8,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const port = Number(process.argv[2]);
-const firstRun = process.argv.includes('--prima-apertura');
+const firstRun = process.argv.includes('--first-run');
 const dist = join(dirname(dirname(fileURLToPath(import.meta.url))), 'dist');
-if (!Number.isInteger(port) || port < 0) { console.error('Uso: node scripts/demo.mjs <porta> [--prima-apertura]'); process.exit(1); }
+if (!Number.isInteger(port) || port < 0) { console.error('Uso: node scripts/demo.mjs <port> [--first-run]'); process.exit(1); }
 if (!existsSync(join(dist, 'web', 'index.html'))) { console.error('Manca la build: esegui prima pnpm build.'); process.exit(1); }
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'gitworkspaces-demo-')));

@@ -8,7 +8,7 @@ import { Store } from '../core/store';
 import { Marks } from './marks';
 import { HORIZONTAL, moveFocus } from './tab-keys';
 import { WorkspaceSettings } from './workspace-settings';
-import { WorkspaceSetup } from './workspace-setup';
+import { SETUP_DIALOG, WorkspaceSetup } from './workspace-setup';
 
 const ADD_WIDTH = 32;
 const MENU_WIDTH = 56;
@@ -142,7 +142,7 @@ export class WorkspaceTabs {
   }
 
   protected add(): void {
-    this.dialog.open(WorkspaceSetup, { panelClass: 'dialog', width: '640px', maxWidth: '94vw', ariaLabel: 'Aggiungi workspace' });
+    this.dialog.open(WorkspaceSetup, SETUP_DIALOG);
   }
 
   protected settings(): void {

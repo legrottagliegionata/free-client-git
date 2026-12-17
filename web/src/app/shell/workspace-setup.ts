@@ -4,6 +4,10 @@ import type { Workspace } from '../../../../shared/api';
 import { Api } from '../core/api';
 import { Store } from '../core/store';
 import { isAbsolutePath } from '../core/workspace-edit';
+import { ChooseFolder } from './choose-folder';
+
+/** Come si apre in un dialogo. */
+export const SETUP_DIALOG = { panelClass: 'dialog', width: '640px', maxWidth: '94vw', ariaLabel: 'Aggiungi workspace' };
 
 interface Proposal { ws: Workspace; name: string; chosen: boolean; known: string | null; itself: boolean }
 
@@ -15,12 +19,14 @@ const comparable = (folder: string) => folder.replace(/[\\/]+/g, '/').toLowerCas
 /** Propone un workspace per ogni sottocartella con almeno due repository, e la cartella stessa se li contiene direttamente. È la prima schermata, e il dialogo del pulsante +. */
 @Component({
   selector: 'app-workspace-setup',
+  imports: [ChooseFolder],
   template: `
     <h1>{{ dialog ? 'Aggiungi workspace' : 'Benvenuto in GitWorkspaces' }}</h1>
     <p>Indica la cartella che contiene i tuoi progetti: GitWorkspaces propone un workspace per ogni sottocartella con almeno due repository.</p>
     <form (submit)="$event.preventDefault(); search(folder.value)">
       <input class="field" name="folder" aria-label="Cartella dei progetti" placeholder="/Users/nome/progetti" autocomplete="off" spellcheck="false" [value]="searched()"
         [attr.aria-invalid]="error() ? true : null" aria-describedby="setup-message" #folder>
+      <app-choose-folder (chosen)="search($event)" (failed)="error.set($event)" />
       <button type="submit" class="button" [class.primary]="!proposals()?.length" [disabled]="busy()">Cerca</button>
     </form>
     <p id="setup-message" role="status" [class.error]="error()">{{ error() ?? (busy() ? 'Ricerca dei repository…' : empty() ? 'Qui ci sono meno di due repository. Se hai indicato un solo progetto, prova con la cartella che lo contiene.' : '') }}</p>
@@ -70,6 +76,13 @@ export class WorkspaceSetup {
   protected readonly parent = computed(() => parentOf(this.searched()));
   protected readonly empty = computed(() => this.proposals()?.length === 0);
   protected readonly chosen = computed(() => this.proposals()?.filter((p) => p.chosen) ?? []);
+
+  constructor() {
+    const folder = this.api.folder();
+    if (folder === null) return;
+    this.api.folder.set(null);
+    void this.search(folder);
+  }
 
   protected async search(text: string): Promise<void> {
     const folder = text.trim().replace(/([^\\/:])[\\/]+$/, '$1');

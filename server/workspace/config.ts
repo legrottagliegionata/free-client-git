@@ -78,11 +78,11 @@ let saving: Promise<void> = Promise.resolve();
 let tmpCounter = 0;
 
 /** Scrive in un file temporaneo e lo rinomina: il file di destinazione non è mai a metà. */
-export async function writeFileAtomic(file: string, text: string): Promise<void> {
+export async function writeFileAtomic(file: string, text: string, mode?: number): Promise<void> {
   await mkdir(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${++tmpCounter}.tmp`;
   try {
-    await writeFile(tmp, text);
+    await writeFile(tmp, text, { mode });
     await rename(tmp, file);
   } catch (error) {
     await rm(tmp, { force: true });

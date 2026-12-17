@@ -1,12 +1,12 @@
 import { Dialog } from '@angular/cdk/dialog';
-import { afterNextRender, Component, computed, inject, Injector, viewChild } from '@angular/core';
+import { afterNextRender, Component, computed, effect, inject, Injector, untracked, viewChild } from '@angular/core';
 import { Api } from '../core/api';
 import { branchText, placesOf, plural } from '../core/repos';
 import { Store } from '../core/store';
 import { RepoTabs } from './repo-tabs';
 import { readShortcut, type Shortcut } from './shortcuts';
 import { Sidebar } from './sidebar';
-import { WorkspaceSetup } from './workspace-setup';
+import { SETUP_DIALOG, WorkspaceSetup } from './workspace-setup';
 import { WorkspaceTabs } from './workspace-tabs';
 
 @Component({
@@ -91,7 +91,13 @@ export class Shell {
     };
   });
 
-  constructor() { void this.store.start(); }
+  constructor() {
+    void this.store.start();
+    // Avviato con una cartella: senza workspace la usa la prima schermata, altrimenti il dialogo.
+    effect(() => {
+      if (this.store.active() && this.api.folder() !== null) untracked(() => this.dialog.open(WorkspaceSetup, SETUP_DIALOG));
+    });
+  }
 
   /** L'indirizzo con un codice nuovo, aperto in una scheda già su GitWorkspaces, cambia solo la parte dopo #: la pagina non si ricarica da sola. */
   protected reopened(): void {

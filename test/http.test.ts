@@ -6,6 +6,7 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RepoInfo, RepoStatus, Workspace } from '../shared/api';
+import { systemFolderChooser } from '../server/desktop';
 import { startServer } from '../server/http/server';
 import { configDir, saveWorkspaces } from '../server/workspace/config';
 import { api, type Api } from './api';
@@ -499,6 +500,75 @@ describe('stato', () => {
   }, 30_000);
 });
 
+describe('avvii successivi', () => {
+  it('solo chi conosce il segreto ottiene un codice, e senza segreto nessuno', async () => {
+    const ask = async (to: Running, body: object) => (await api(to)).raw({ method: 'POST', path: '/api/instance', headers: JSON_HEADERS, body: JSON.stringify(body), token: false });
+    const closed = await start();
+    const guarded = await startServer({ port: 0, webDir, secret: 'a'.repeat(64) });
+    open.push(guarded);
+    for (const target of [closed, guarded]) {
+      for (const body of [{}, { action: 'open' }, { action: 'token', nonce: 'n', proof: 'b'.repeat(64) }, { nonce: 'n', proof: 3 }]) {
+        const reply = await ask(target, body);
+        expect(reply.status).toBe(401);
+        expect(reply.body).toEqual({ error: expect.any(String) });
+      }
+    }
+  });
+});
+
+describe('scelta di una cartella', () => {
+  it('dove non c\'è una finestra di sistema il pulsante non serve', async () => {
+    expect((await client.get('/api/folder')).body).toEqual({ available: false });
+    expect((await client.post('/api/folder', {})).status).toBe(400);
+  });
+
+  it('restituisce la cartella scelta o nulla, una richiesta alla volta', async () => {
+    const answers: ((value: string | null) => void)[] = [];
+    let stopped = 0;
+    const chooser = { choose: () => new Promise<string | null>((ok) => { answers.push(ok); }), close: () => { stopped++; } };
+    const lone = await startServer({ port: 0, webDir, chooser });
+    open.push(lone);
+    const own = await api(lone);
+    expect((await own.get('/api/folder')).body).toEqual({ available: true });
+    expect((await own.raw({ method: 'POST', path: '/api/folder', headers: JSON_HEADERS, body: '{}', token: false })).status).toBe(401);
+    const first = own.post('/api/folder', {});
+    await until(() => answers.length === 1);
+    const second = await own.post('/api/folder', {});
+    expect([second.status, answers.length]).toEqual([409, 1]);
+    answers[0]!('/progetti/à b');
+    expect((await first).body).toEqual({ folder: '/progetti/à b' });
+    const cancelled = own.post('/api/folder', {});
+    await until(() => answers.length === 2);
+    answers[1]!(null);
+    expect((await cancelled).body).toEqual({ folder: null });
+    await lone.close();
+    expect(stopped).toBe(1);
+  });
+
+  it.skipIf(IS_WINDOWS)('la finestra di macOS: percorso senza barra finale, annullamento, errore, chiusura', async () => {
+    expect(systemFolderChooser('linux')).toBeUndefined();
+    const bin = mkdtempSync(join(base, 'bin-'));
+    const path = process.env.PATH;
+    const fake = (text: string) => writeFileSync(join(bin, 'osascript'), `#!/bin/sh\n${text}\n`, { mode: 0o755 });
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const chooser = systemFolderChooser('darwin')!;
+      fake("echo '/Users/anna/I miei progetti à/'");
+      expect(await chooser.choose()).toBe('/Users/anna/I miei progetti à');
+      fake('echo /');
+      expect(await chooser.choose()).toBe('/');
+      fake('echo');
+      expect(await chooser.choose()).toBeNull();
+      fake('exit 1');
+      await expect(chooser.choose()).rejects.toThrow();
+      fake('exec sleep 60');
+      const pending = chooser.choose();
+      chooser.close();
+      await expect(pending).rejects.toThrow();
+    } finally { process.env.PATH = path; }
+  });
+});
+
 describe('eventi', () => {
   it('un commit fatto dal terminale produce un evento changed entro 2 s, e windows() conta le connessioni', async () => {
     const repos = (await client.get('/api/repos?ws=w1')).body as RepoInfo[];
@@ -612,6 +682,21 @@ describe('eventi', () => {
     void own.lines('/api/events', undefined, () => { seen++; return seen >= 1; }).catch(() => {});
     await until(() => seen === 1);
     await until(() => lone.windows() === 0);
+  });
+
+  it('una finestra nascosta conta finché dà segni di vita', async () => {
+    const lone = await start();
+    const own = await api(lone);
+    const say = (window: unknown, open: unknown) => own.post('/api/presence', { window, open });
+    expect((await say('una', true)).status).toBe(200);
+    expect((await say('due', true)).status).toBe(200);
+    expect((await say('una', true)).status).toBe(200);
+    expect(lone.windows()).toBe(2);
+    await say('una', false);
+    expect(lone.windows()).toBe(1);
+    for (const [window, open] of [['', true], ['x'.repeat(65), true], [3, true], ['a/b', true], ['una', 'sì']]) expect((await say(window, open)).status).toBe(400);
+    expect((await own.raw({ method: 'POST', path: '/api/presence', headers: JSON_HEADERS, body: '{"window":"x","open":true}', token: false })).status).toBe(401);
+    expect(lone.windows()).toBe(1);
   });
 
   it('close() chiude gli eventi e termina', async () => {

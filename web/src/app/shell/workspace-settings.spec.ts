@@ -156,6 +156,15 @@ describe('WorkspaceSettings', () => {
     expect(api.list[0]!.roots).toEqual(['/progetti/w1', '/progetti/altra']);
   });
 
+  it('"Scegli…" aggiunge la cartella scelta', async () => {
+    api.folders = ['/altri/progetti'];
+    const page = await open();
+    await page.click(page.byText('button', 'Scegli…'));
+    expect(page.all('.path').map(textOf)).toContain('/altri/progetti');
+    await save(page);
+    expect(api.list[0]!.roots).toEqual(['/progetti/w1', '/altri/progetti']);
+  });
+
   it('segnala un\'espressione dei ticket o un intervallo non validi senza salvare', async () => {
     const page = await open();
     await page.type('input[name=ticketPattern]', '[');

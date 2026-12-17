@@ -102,6 +102,17 @@ describe('Shell', () => {
     expect(page.all('[role=tablist]').length).toBe(0);
   });
 
+  it('avviato con una cartella, propone di crearne i workspace anche se ce ne sono già', async () => {
+    api.folder.set('/altri');
+    api.proposals = [workspace('p1', { name: 'nuovo', roots: ['/altri/nuovo'] })];
+    const page = await render(Shell, api);
+    expect(page.all('[role=dialog] app-workspace-setup').length).toBe(1);
+    expect((page.all('input[name=folder]')[0] as HTMLInputElement).value).toBe('/altri');
+    await page.click(page.byText('button', 'Crea 1 workspace'));
+    expect(page.store.active()?.name).toBe('nuovo');
+    expect(page.all('[role=dialog]').length).toBe(0);
+  });
+
   it('il server che non risponde si segnala con un avviso', async () => {
     const page = await render(Shell, api);
     expect(textOf(page.el)).not.toContain('Server non raggiungibile');
