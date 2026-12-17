@@ -804,6 +804,21 @@ describe('lavorare nella tab di un repository', () => {
       expect(asked()[1]).toEqual({ op: 'push', ref: REF, sha: sha(6), destination: 'origin/feature/x', warning: taken });
     });
 
+    it('se dopo un commit non si riesce a rileggere il remoto, "Pubblica" non resta spento: si può premere, e prima si chiede', async () => {
+      ready({ upstream: null }, { upstream: null, state: 'unpublished' });
+      api.replacedBy.set(REF, { sha: sha(5), remoteSha: null, added: [commit(5)], total: { added: 1, replaced: 0 }, warning: 'Mai inviato: il push crea origin/feature/x' });
+      await open();
+      await until(() => expect(enabled(top('Pubblica'))).toBe(true));
+      api.errors.set('replaced', new ApiError('Non riesco', 500));
+      set({ head: sha(6) });
+      api.branchList = [branch('feature/x', { sha: sha(6), upstream: null, state: 'unpublished' })];
+      await page.store.refresh(['a']);
+      await until(() => expect(enabled(top('Pubblica'))).toBe(true));
+      await page.click(top('Pubblica'));
+      await until(() => expect(page.all('[role=dialog]').length).toBe(1));
+      expect([asked(), textOf(dialog())]).toEqual([[], expect.stringContaining('non si riesce a leggere')]);
+    });
+
     it('verso un branch remoto con un altro nome si chiede prima, con i commit', async () => {
       ready({ ahead: 1, upstream: 'origin/feature/vecchio' }, { ahead: 1, upstream: 'refs/remotes/origin/feature/vecchio' });
       const warning = 'Il push va su origin/feature/vecchio, che ha un nome diverso';

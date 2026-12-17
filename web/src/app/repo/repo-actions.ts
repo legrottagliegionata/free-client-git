@@ -74,7 +74,7 @@ export class RepoActions {
     const info = this.branch();
     return !info || !integration || shortRef(integration) === branch ? '' : missingText(info, integration);
   });
-  protected readonly pushes = computed(() => { const status = this.status(); return status && pushState(status, this.branch(), this.view().outgoing.value(), this.view().outgoing.error() !== null); });
+  protected readonly pushes = computed(() => { const status = this.status(); return status && pushState(status, this.branch(), this.view().outgoing.value(), (this.view().outgoing.error() ?? this.view().outgoing.stale()) !== null); });
   protected readonly pulls = computed(() => { const status = this.status(); return status && pullState(status, this.branch()); });
 
   protected readonly switching = computed(() => this.locked() || this.pending());
