@@ -74,6 +74,9 @@ export async function render<T>(component: Type<T>, api: FakeApi, providers: unk
   };
 }
 
+/** jsdom conta il tempo degli eventi da un altro inizio: qui vale quello di performance, come nel browser. */
+export function dated<T extends Event>(event: T, ago = 0): T { Object.defineProperty(event, 'timeStamp', { value: performance.now() - ago }); return event; }
+
 export function cleanup(): void {
   TestBed.resetTestingModule();
   document.body.replaceChildren();

@@ -28,7 +28,7 @@ import type { RepoView } from './repo-view';
         <p class="strip" role="alert"><app-icon name="warn" /><span>Le differenze non sono aggiornate. {{ why }}</span><button type="button" class="button small" (click)="view().readDiff(true)"><app-icon name="reload" />Riprova</button></p>
       }
       @if (shown()) {
-        <app-diff-view [diff]="shown()!" [path]="it.path" [subject]="it.subject" [hunkAction]="hunkAction()" [hunkIcon]="staged() ? 'minus' : 'plus'" [busy]="busy() || !view().diffReady() || view().diff.busy()" (hunk)="hunk.emit($event)" [attr.aria-busy]="view().diff.busy() || null" />
+        <app-diff-view [diff]="shown()!" [path]="it.path" [subject]="it.subject" [hunkAction]="hunkAction()" [hunkIcon]="staged() ? 'minus' : 'plus'" [busy]="busy() || !view().diffReady() || view().diff.busy()" [acting]="acting()" [failed]="failed()" (hunk)="hunk.emit($event)" [attr.aria-busy]="view().diff.busy() || null" />
       } @else if (view().diff.error(); as why) {
         <app-empty class="compact" icon="warn" heading="Le differenze non si riescono a leggere" role="alert"><p>{{ why }}</p><button type="button" class="button small again" (click)="view().readDiff()"><app-icon name="reload" />Riprova</button></app-empty>
       } @else {
@@ -61,6 +61,9 @@ export class FileDiff {
   readonly hunkAction = input<string | null>(null);
   /** Un'operazione è in corso: i blocchi si guardano ma non si usano. Vale anche mentre ciò che si vede non è aggiornato. */
   readonly busy = input(false);
+  /** Di breve durata: i clic sui blocchi si ricordano. */
+  readonly acting = input(false);
+  readonly failed = input(false);
   readonly hunk = output<number>();
   protected readonly bones = [42, 61, 35, 70, 52];
   protected readonly nothing = computed(() => noFiles(this.view().shown()?.parents.length ?? 0));

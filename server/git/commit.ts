@@ -2,6 +2,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Operation, RepoInfo, Seen, SeenFile } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
+import { sameWork, workMark } from './marks';
 import { readDiff, readFiles, readSeen } from './read';
 import { git, GitError, LOCK_MESSAGE } from './run';
 import type { Context } from './write';
@@ -26,37 +27,76 @@ function explain(error: unknown, failed: string): never {
 /** Con così pochi percorsi conviene chiedere a git solo quelli: sulla riga di comando ci stanno ovunque. */
 const FEW_PATHS = 40;
 
-/** I file che non sono più come l'utente li ha visti. Togliere dallo stage riguarda solo lo stage: la cartella può essere cambiata. */
-async function changedSince(repo: RepoInfo, staging: boolean, seen: readonly SeenFile[]): Promise<SeenFile[]> {
-  const marked = seen.filter((f) => f.mark !== undefined);
-  const names = marked.flatMap((f) => [f.path, ...(f.old === undefined ? [] : [f.old])]);
-  const now = new Map(marked.length ? (await readFiles(repo.path, names.length <= FEW_PATHS ? names : [])).files.map((f) => [f.path, f.mark!]) : []);
-  const part = (mark: string | undefined) => (staging ? mark : mark?.split(' ')[1]);
+/** Prima di mettere in stage: conta il file nella cartella. */
+async function changedWork({ path }: RepoInfo, seen: readonly SeenFile[]): Promise<SeenFile[]> {
+  // Un conflitto comparso nel frattempo si risolverebbe senza che l'utente lo abbia visto.
+  const conflicts = new Set(unmergedNames(await git(path, ['ls-files', '-u', '-z'])));
+  const same = async (file: SeenFile) => {
+    if (conflicts.has(file.path)) return false;
+    if (file.digest !== undefined) return sameDiff(path, false, file);
+    return await sameWork(path, file.path, file.mark!.split(' ')[0]!) && (file.old === undefined || await workMark(path, file.old) === '-');
+  };
   const changed = [];
-  for (const file of seen) {
-    const same = file.digest === undefined ? now.has(file.path) && part(now.get(file.path)) === part(file.mark)
-      : await readDiff(repo.path, { staged: !staging }, file.old === undefined ? { path: file.path } : { path: file.path, old: file.old }).then((view) => view.digest === file.digest, () => false);
-    if (!same) changed.push(file);
-  }
+  for (const file of seen) if (!await same(file)) changed.push(file);
   return changed;
 }
 
+/** Prima di togliere dallo stage: conta solo ciò che è in stage. Lo stesso percorso può avere anche una riga come file nuovo. */
+async function changedIndex({ path }: RepoInfo, seen: readonly SeenFile[]): Promise<SeenFile[]> {
+  const entry = (mark = '') => mark.split(' ')[1];
+  const marked = seen.filter((f) => f.digest === undefined);
+  const names = marked.flatMap((f) => [f.path, ...(f.old === undefined ? [] : [f.old])]);
+  const files = marked.length ? (await readFiles(path, names.length <= FEW_PATHS ? names : [])).files : [];
+  const now = new Map(files.filter((f) => f.index !== '.' && f.index !== '?').map((f) => [f.path, entry(f.mark)]));
+  const changed = [];
+  for (const file of seen) if (file.digest === undefined ? !now.has(file.path) || now.get(file.path) !== entry(file.mark) : !await sameDiff(path, true, file)) changed.push(file);
+  return changed;
+}
+
+const sameDiff = (path: string, staged: boolean, { path: file, old, digest }: SeenFile): Promise<boolean> =>
+  readDiff(path, { staged }, old === undefined ? { path: file } : { path: file, old }).then((view) => view.digest === digest, () => false);
+
 const CHANGED = (files: readonly string[]) => (files.length === 1 ? 'È cambiato dopo che l\'hai visto: controllalo e riprova' : 'Sono cambiati dopo che li hai visti: controllali e riprova');
+const pathsOf = (files: readonly SeenFile[]) => files.flatMap((f) => [f.path, ...(f.old === undefined ? [] : [f.old])]);
+const changedError = (files: readonly SeenFile[]) => { const names = files.map((f) => f.path); return Object.assign(new GitError('stale', CHANGED(names)), { files: names }); };
+
+/**
+ * Mette in stage solo il contenuto controllato: un file che cambia mentre git lo aggiunge torna, in stage, com'era prima.
+ * Restituisce quelli rimasti fuori per questo.
+ */
+async function addChecked(path: string, files: readonly SeenFile[], marks: ReadonlyMap<string, string>, add: () => Promise<void>): Promise<SeenFile[]> {
+  if (!files.length) { await add(); return []; }
+  const names = new Set(pathsOf(files));
+  const entries = (await git(path, ['ls-files', '-s', '-z'])).split('\0').filter((line) => names.has(line.slice(line.indexOf('\t') + 1)));
+  await add();
+  const moved = [];
+  for (const file of files) if (!await sameWork(path, file.path, marks.get(file.path)!)) moved.push(file);
+  if (!moved.length) return moved;
+  const back = new Set(pathsOf(moved));
+  const none = '0'.repeat((await git(path, ['hash-object', '--stdin'], { input: '' })).trim().length);
+  const lines = [...[...back].map((name) => `0 ${none}\t${name}`), ...entries.filter((line) => back.has(line.slice(line.indexOf('\t') + 1)))];
+  await git(path, ['update-index', '-z', '--index-info'], { mode: 'write', input: `${lines.join('\0')}\0` });
+  return moved;
+}
 
 export async function pathspecOperation(ctx: Context, op: Extract<Operation, { op: 'stage' | 'unstage' }>): Promise<string> {
+  const { path: root } = ctx.repo;
   const staging = op.op === 'stage';
   const args = staging ? ['add', '-A'] : ['reset', '-q'];
-  const changed = op.seen ? await changedSince(ctx.repo, staging, op.seen) : [];
-  const refused = changed.map((f) => f.path);
-  const skipped = new Set(changed.flatMap((f) => [f.path, f.old]));
+  const seen = op.seen ?? [];
+  // Prima del controllo: ciò che cambia da qui in poi si riconosce.
+  const marks = new Map(staging ? await Promise.all(seen.map(async (f) => [f.path, await workMark(root, f.path)] as const)) : []);
+  const refused = await (staging ? changedWork : changedIndex)(ctx.repo, seen);
+  const skipped = new Set(pathsOf(refused));
   const paths = op.paths.filter((path) => !skipped.has(path));
-  if (refused.length && paths.length === 0) throw Object.assign(new GitError('stale', CHANGED(refused)), { files: refused });
+  if (refused.length && paths.length === 0) throw changedError(refused);
   const input = `${paths.join('\0')}\0`;
-  const run = (extra: string[], onOutput?: (text: string) => void) =>
-    git(ctx.repo.path, ['--literal-pathspecs', ...args, ...extra, '--pathspec-from-file=-', '--pathspec-file-nul'], { mode: 'write', input, signal: ctx.signal, onOutput });
+  const run = async (extra: string[], onOutput?: (text: string) => void) => {
+    await git(root, ['--literal-pathspecs', ...args, ...extra, '--pathspec-from-file=-', '--pathspec-file-nul'], { mode: 'write', input, signal: ctx.signal, onOutput });
+  };
   if (!staging) {
     // Niente percorsi sulla riga di comando: i limiti degli argomenti (circa 32 000 caratteri su Windows) si superano con poche centinaia di file.
-    const names = unmergedNames(await git(ctx.repo.path, ['ls-files', '-u', '-z']))
+    const names = unmergedNames(await git(root, ['ls-files', '-u', '-z']))
       .filter((name) => paths.some((p) => p === '.' || name === p || name.startsWith(`${p}/`)));
     if (names.length) return invalid(`Il file è in conflitto (${names.join(', ')}): toglierlo dallo stage perderebbe il conflitto. Risolvilo e mettilo in stage, oppure annulla il merge`);
   }
@@ -67,16 +107,18 @@ export async function pathspecOperation(ctx: Context, op: Extract<Operation, { o
         if (error instanceof GitError && error.stderr) ctx.onOutput(error.stderr);
         throw error;
       }
-    }
-    await run([], ctx.onOutput);
+      refused.push(...await addChecked(root, seen.filter((f) => !skipped.has(f.path)), marks, () => run([], ctx.onOutput)));
+    } else await run([], ctx.onOutput);
   } catch (error) {
     explain(error, staging ? 'Impossibile mettere in stage: controlla il percorso e leggi l\'output di git' : 'Impossibile togliere dallo stage: leggi l\'output di git');
   }
-  const n = op.seen ? op.seen.length - refused.length : paths.length;
+  const n = op.seen ? seen.length - refused.length : paths.length;
+  if (refused.length && n === 0) throw changedError(refused);
   const done = staging ? (n === 1 ? 'File messo in stage' : `${n} file messi in stage`) : (n === 1 ? 'File tolto dallo stage' : `${n} file tolti dallo stage`);
   if (!refused.length) return done;
-  ctx.caution?.(refused);
-  return `${done}, ${refused.length} no. ${CHANGED(refused)}`;
+  const names = refused.map((f) => f.path);
+  ctx.caution?.(names);
+  return `${done}, ${names.length} no. ${CHANGED(names)}`;
 }
 
 interface Range { start: number; count: number; explicit: boolean }

@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { type BigIntStats } from 'node:fs';
 import { lstat, open, readFile, readlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Commit, CommitDetail, CommitFile, DiffView, FileChange, Pending, Replaced, Seen, Signature } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
+import { remember, workMark } from './marks';
 import { git, GitError } from './run';
 
 const MAX_DIFF_CHARS = 2_000_000;
@@ -70,19 +70,14 @@ export async function mergeMessage(gitDir: string): Promise<string | undefined> 
 
 const MARKS_PARALLEL = 64;
 
-/** Segno del contenuto di un file della cartella, senza leggerlo: cambia a ogni scrittura. "-" se non c'è. */
-export async function workMark(path: string, file: string): Promise<string> {
-  let info: BigIntStats;
-  try { info = await lstat(join(path, file), { bigint: true }); } catch { return '-'; }
-  return [info.size, info.mtimeNs, info.mode].map((n) => n.toString(36)).join('.');
-}
-
 /** HEAD e file cambiati di una cartella. only: solo questi percorsi. */
 export async function readFiles(path: string, only: readonly string[] = []): Promise<Files> {
   const found = parseStatus(await git(path, ['-c', 'status.renames=true', '-c', `diff.orderFile=${NULL_DEVICE}`, 'status', '--porcelain=v2', '--branch', '--untracked-files=all', '-z', ...(only.length ? ['--', ...only] : [])]));
   for (let n = 0; n < found.files.length; n += MARKS_PARALLEL) {
     await Promise.all(found.files.slice(n, n + MARKS_PARALLEL).map(async (f) => { f.mark = `${await workMark(path, f.path)} ${f.mark}`; }));
   }
+  // Solo quelli che si possono mettere in stage.
+  void remember(path, found.files.filter((f) => f.worktree !== '.').map((f) => ({ file: f.path, mark: f.mark!.split(' ')[0]! })));
   return found;
 }
 

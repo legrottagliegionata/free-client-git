@@ -1,18 +1,20 @@
 import { Component, signal } from '@angular/core';
 import type { DiffView as Diff } from '../../../../shared/api';
 import { FakeApi } from '../testing/fake-api';
-import { cleanup, render, textOf, type Page } from '../testing/render';
+import { cleanup, dated, render, textOf, type Page } from '../testing/render';
 import { QUIET_MS } from '../ui/phase-guard';
 import { DiffView } from './diff-view';
 
 const diff = (over: Partial<Diff> = {}): Diff => ({ digest: 'd', binary: false, truncated: false, hunkable: true, header: '', hunks: [{ header: '@@ -1,2 +1,2 @@ class A {', lines: [' uno', '-due', '+tre'] }, { header: '@@ -9 +9 @@', lines: ['-x', '+<b>y</b>'] }], ...over });
 
-@Component({ imports: [DiffView], template: `<app-diff-view [diff]="diff()" path="a.txt" [subject]="subject()" [hunkAction]="action()" [busy]="busy()" (hunk)="chosen.push($event)" />` })
+@Component({ imports: [DiffView], template: `<app-diff-view [diff]="diff()" path="a.txt" [subject]="subject()" [hunkAction]="action()" [busy]="busy()" [acting]="busy() && staging()" [failed]="failed()" (hunk)="chosen.push($event)" />` })
 class Host {
   readonly diff = signal(diff());
   readonly subject = signal('a');
   readonly action = signal<string | null>(null);
   readonly busy = signal(false);
+  readonly failed = signal(false);
+  readonly staging = signal(false);
   readonly chosen: number[] = [];
 }
 
@@ -43,30 +45,63 @@ describe('app-diff-view', () => {
     expect(host.chosen).toEqual([1]);
   });
 
-  it('il secondo clic di un doppio clic, o un tasto tenuto premuto, non sceglie un altro blocco', async () => {
+  it('un clic vale quante volte lo si ripete, se il blocco è quello; un tasto tenuto premuto no', async () => {
     host.action.set('Metti in stage il blocco');
     await page.settle();
     const press = (detail: number) => page.all('button')[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true, detail }));
     press(1);
     press(2);
-    expect(host.chosen).toEqual([0]);
+    expect(host.chosen).toEqual([0, 0]);
     expect([(await page.key(page.all('button')[0]!, { key: 'Enter' })).defaultPrevented, (await page.key(page.all('button')[0]!, { key: 'Enter', repeat: true })).defaultPrevented]).toEqual([false, true]);
   });
 
-  it('appena i blocchi si sono spostati un clic non vale: sotto il puntatore ce n\'è un altro', async () => {
+  it('un blocco scelto mentre ne entra un altro si cerca tra quelli nuovi; mai in un altro file, né dopo un errore', async () => {
+    host.action.set('Metti in stage il blocco');
+    host.staging.set(true);
+    await page.settle();
+    const [first, second] = diff().hunks as [Diff['hunks'][number], Diff['hunks'][number]];
+    const queue = async () => { await show({}); host.busy.set(true); await page.settle(); await page.click(page.all('button')[1]!); };
+    await queue();
+    host.diff.set(diff({ digest: 'd2', hunks: [second] }));
+    host.busy.set(false);
+    await page.settle();
+    expect(host.chosen).toEqual([0]);
+    await queue();
+    host.failed.set(true);
+    host.busy.set(false);
+    await page.settle();
+    expect(host.chosen).toEqual([0]);
+    host.failed.set(false);
+    await queue();
+    host.subject.set('un altro file');
+    host.diff.set(diff({ digest: 'd3', hunks: [second, first] }));
+    host.busy.set(false);
+    await page.settle();
+    expect(host.chosen).toEqual([0]);
+  });
+
+  it('un clic vale se sotto il puntatore c\'è lo stesso blocco da almeno 300 ms; chi non si è mosso vale subito', async () => {
     cleanup();
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
     page = await render(Host, new FakeApi(), [{ provide: QUIET_MS, useValue: 500 }]);
     host = page.fixture.componentInstance;
     host.action.set('Metti in stage il blocco');
-    await new Promise((ok) => setTimeout(ok, 250));
-    await page.click(page.all('button')[0]!);
-    await show({ digest: 'e', hunks: [{ header: '@@ -9 +9 @@', lines: ['-x', '+y'] }] });
-    await page.click(page.all('button')[0]!);
-    expect(host.chosen).toEqual([0]);
-    await new Promise((ok) => setTimeout(ok, 250));
-    await page.click(page.all('button')[0]!);
-    expect(host.chosen).toEqual([0, 0]);
+    const [uno, due] = diff().hunks as [Diff['hunks'][number], Diff['hunks'][number]];
+    const third = { header: '@@ -20 +20 @@', lines: ['-k', '+j'] };
+    await show({ digest: 'd2', hunks: [uno, due, third] });
+    const press = (n: number, detail = 2) => { page.all('button')[n]!.dispatchEvent(dated(new MouseEvent('click', { bubbles: true, detail }))); return page.settle(); };
+    await new Promise((ok) => setTimeout(ok, 350));
+    // L'ultimo se ne va: gli altri sono dov'erano.
+    await show({ digest: 'd3', hunks: [uno, due] });
+    await press(1);
+    expect(host.chosen).toEqual([1]);
+    // Se ne va il primo: il secondo prende il suo posto.
+    await show({ digest: 'd4', hunks: [{ ...due, header: '@@ -8 +8 @@' }] });
+    await press(0);
+    expect(host.chosen).toEqual([1]);
+    await new Promise((ok) => setTimeout(ok, 350));
+    await press(0);
+    expect(host.chosen).toEqual([1, 0]);
   });
 
   it('mentre qualcosa è in corso i pulsanti dei blocchi si vedono ma non fanno nulla, né con il clic né con Invio', async () => {

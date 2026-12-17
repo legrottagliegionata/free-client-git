@@ -96,10 +96,11 @@ export class RepoView {
 
   private notice(before: RepoStatus | null, after: RepoStatus | null): void {
     if (!before || !after || before === after) return;
-    const [old, now] = [before, after].map((s) => new Map(s.files.map((f) => [f.path, f]))) as [Map<string, FileChange>, Map<string, FileChange>];
+    const [old, now] = [before, after].map((s) => new Map(s.files.map((f) => [f.index === '?' ? `?\0${f.path}` : f.path, f]))) as [Map<string, FileChange>, Map<string, FileChange>];
     let arrived = false;
-    for (const path of new Set([...old.keys(), ...now.keys()])) {
-      const [was, is] = [old.get(path), now.get(path)];
+    for (const row of new Set([...old.keys(), ...now.keys()])) {
+      const [was, is] = [old.get(row), now.get(row)];
+      const { path } = (was ?? is)!;
       if (this.acting.has(path)) { arrived ||= codes(was) !== codes(is); continue; }
       if (codes(was) !== codes(is)) this.movedAt.list = performance.now();
       if (stagedPart(was) !== stagedPart(is)) this.movedAt.stage = performance.now();

@@ -16,7 +16,8 @@ const REREAD_MS = 10_000;
 /** Dove nella tab si è chiesta l'operazione: lì se ne mostra l'esito. */
 export type Place = 'top' | 'files' | 'commit' | 'diff';
 
-const INDEX_ONLY: readonly string[] = ['stage', 'unstage', 'hunk'] satisfies Operation['op'][];
+/** Cambiano solo ciò che è in stage, e durano poco. */
+export const INDEX_ONLY: readonly string[] = ['stage', 'unstage', 'hunk'] satisfies Operation['op'][];
 const PLACES: Partial<Record<string, Place>> = { commit: 'commit', stage: 'files', unstage: 'files', hunk: 'diff' };
 
 /** Un'operazione su un repository, in corso o finita. Vive fuori dalla tab, che si può chiudere o cambiare mentre lei continua. */
@@ -39,6 +40,8 @@ export class OpRun {
   /** L'output si vede; null: come conviene di solito. */
   readonly open = signal<boolean | null>(null);
   readonly kind: string;
+  /** Il branch attivo quando la si è chiesta; assente se non si sa. */
+  from?: string | null;
 
   /** operation: assente se l'ha avviata un'altra finestra. */
   constructor(readonly ws: string, readonly repo: RepoId, readonly operation: Operation | null, readonly place: Place, readonly started = Date.now(), kind = operation?.op as string) { this.kind = kind; }
@@ -47,6 +50,12 @@ export class OpRun {
 /** Ciò che basta a riconoscere dopo un ricaricamento un'operazione avviata da questa scheda. */
 interface Started { job: string; ws: string; repo: RepoId; place: Place; operation: Operation; at: number }
 const started = new StartedJobs<Started>('gitworkspaces-ops');
+
+/** Il branch su cui porta un'operazione riuscita; assente se non si cambia. */
+function branchAfter(operation: Operation | null): string | undefined {
+  if (operation?.op === 'createBranch') return operation.name;
+  return operation?.op === 'switch' ? operation.ref.replace(/^refs\/(heads\/|remotes\/[^/]+\/)/, '') : undefined;
+}
 
 /** Le operazioni sui singoli repository: una alla volta per ognuno. */
 @Service()
@@ -78,6 +87,7 @@ export class Ops {
   start(ws: string, repo: RepoId, operation: Operation, place: Place): OpRun | null {
     if (this.current(ws, repo)) return null;
     const run = new OpRun(ws, repo, operation, place);
+    if (this.store.active()?.id === ws) run.from = this.store.status().get(repo)?.branch;
     this.spoken.set('');
     this.enlist(run);
     void this.follow(run, operation);
@@ -133,6 +143,8 @@ export class Ops {
     run.outcome.set(outcome);
     const { operation } = run;
     if (outcome?.ok && operation?.op === 'commit') this.drafts.committed(run.repo, operation.message, operation.amend);
+    const to = outcome?.ok ? branchAfter(operation) : undefined;
+    if (to !== undefined && run.from !== undefined) this.drafts.follow(run.repo, run.from, to);
     const reading = this.store.reread(run.ws, run.repo, INDEX_ONLY.includes(run.kind) ? 'files' : 'history');
     await Promise.race([reading, new Promise((ok) => setTimeout(ok, REREAD_MS))]).catch(() => {});
     run.busy.set(false);

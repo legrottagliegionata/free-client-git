@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -146,14 +146,14 @@ describe('stage e unstage', () => {
       expect(staged(repo)).toEqual(['perché no.txt']);
     });
 
-    it('lo stage cambiato da altri non si sovrascrive, e non si toglie ciò che non si era visto', async () => {
+    it('per mettere in stage conta il file, per togliere conta ciò che è in stage: ognuno si confronta con ciò che si vedeva', async () => {
       const repo = await fresh();
       repo.commit('base', { 'a.txt': 'a\n' });
       repo.write('a.txt', 'mio\n');
       const before = await listed(repo);
       repo.git('add', 'a.txt');
-      repo.write('a.txt', 'mio\n'); // la cartella è uguale, lo stage no
-      expect(last(await run(repo, { op: 'stage', paths: ['a.txt'], seen: [{ path: 'a.txt', mark: before['a.txt'] }] }))).toMatchObject({ ok: false, code: 'stale' });
+      expect(last(await run(repo, { op: 'stage', paths: ['a.txt'], seen: [{ path: 'a.txt', mark: before['a.txt'] }] }))).toMatchObject({ ok: true });
+      expect(index(repo, 'a.txt')).toBe('mio\n');
       const marks = await listed(repo);
       const digest = await shown(repo, 'a.txt', true);
       repo.write('a.txt', 'scritto da un agente\n'); // per togliere dallo stage conta solo lo stage
@@ -163,6 +163,73 @@ describe('stage e unstage', () => {
         expect(last(await run(repo, { op: 'unstage', paths: ['a.txt'], seen: [seen] }))).toMatchObject({ ok: false, code: 'stale', files: ['a.txt'] });
       }
       expect(staged(repo)).toEqual(['a.txt']);
+    });
+
+    it('un file in stage come eliminato ma ancora sul disco, o ricreato, si toglie dallo stage e ci si rimette', async () => {
+      const repo = await fresh();
+      repo.commit('base', { '.env': 'x\n', 'build.log': 'y\n' });
+      repo.git('rm', '-q', '--cached', '.env');
+      repo.git('rm', '-q', 'build.log');
+      repo.write('build.log', 'ricreato\n');
+      const files = async () => ((await client.lines(`/api/status?ws=w1&repo=${await idOf(repo.path)}`))[0] as RepoStatus).files;
+      const rows = await files();
+      expect(rows.map((f) => f.index + f.worktree).sort()).toEqual(['??', '??', 'D.', 'D.']);
+      const of = (index: string) => rows.filter((f) => f.index === index).map(({ path, mark }) => ({ path, mark }));
+      expect(last(await run(repo, { op: 'unstage', paths: ['.env', 'build.log'], seen: of('D') }))).toEqual({ type: 'end', ok: true, message: '2 file tolti dallo stage' });
+      expect(staged(repo)).toEqual([]);
+      repo.git('rm', '-q', '--cached', '.env', 'build.log');
+      expect(last(await run(repo, { op: 'stage', paths: ['.env', 'build.log'], seen: of('?') }))).toMatchObject({ ok: true });
+      expect(staged(repo)).toEqual(['build.log']);
+    });
+
+    it('un conflitto comparso nel frattempo non si risolve mettendo il file in stage', async () => {
+      const repo = await fresh();
+      repo.commit('base', { 'a.txt': 'a\n', 'b.txt': 'b\n' });
+      repo.git('switch', '-q', '-c', 'altro');
+      repo.git('rm', '-q', 'a.txt');
+      repo.git('commit', '-q', '-m', 'via');
+      repo.git('switch', '-q', 'main');
+      repo.write('a.txt', 'mio\n');
+      const mark = (await listed(repo))['a.txt'];
+      repo.git('commit', '-q', '-a', '-m', 'mio');
+      try { repo.git('merge', '-q', 'altro'); } catch { /* il conflitto è voluto */ }
+      expect(last(await run(repo, { op: 'stage', paths: ['a.txt'], seen: [{ path: 'a.txt', mark }] }))).toMatchObject({ ok: false, code: 'stale' });
+      expect(repo.git('ls-files', '-u')).not.toBe('');
+    });
+
+    it.skipIf(IS_WINDOWS).each(['mark', 'digest'] as const)('un file che cambia mentre git lo sta aggiungendo torna com\'era in stage, e lo si dice (%s)', async (how) => {
+      const repo = await fresh();
+      repo.commit('base', { 'a.txt': 'a\n', 'b.txt': 'b\n', '.gitattributes': 'a.txt filter=agente\nnuovo.txt filter=agente\n' });
+      repo.write('a.txt', 'in stage\n');
+      repo.git('add', 'a.txt');
+      for (const f of ['a', 'b', 'nuovo']) repo.write(`${f}.txt`, `visto ${f}\n`);
+      // git add passa il file da questo filtro: un agente lo riscrive proprio allora.
+      const filter = join(repo.path, '.git', 'agente');
+      writeFileSync(filter, '#!/bin/sh\necho agente > "$1"\ncat "$1"\n', { mode: 0o755 });
+      const marks = await listed(repo);
+      const seen: unknown[] = ['a.txt', 'b.txt', 'nuovo.txt'].map((path) => ({ path, mark: marks[path] }));
+      if (how === 'digest') seen[0] = { path: 'a.txt', digest: await shown(repo, 'a.txt') };
+      repo.git('config', 'filter.agente.clean', `'${filter}' %f`);
+      const end = last(await run(repo, { op: 'stage', paths: ['a.txt', 'b.txt', 'nuovo.txt'], seen }));
+      expect(end).toMatchObject({ ok: true, check: true, files: ['a.txt', 'nuovo.txt'], message: expect.stringMatching(/^File messo in stage, 2 no\./) });
+      expect([staged(repo), index(repo, 'a.txt'), index(repo, 'b.txt')]).toEqual([['a.txt', 'b.txt'], 'in stage\n', 'visto b\n']);
+      writeFileSync(join(repo.path, 'nuovo.txt'), 'ancora\n');
+      const only = last(await run(repo, { op: 'stage', paths: ['nuovo.txt'], seen: [{ path: 'nuovo.txt', mark: (await listed(repo))['nuovo.txt'] }] }));
+      expect([only, staged(repo)]).toEqual([{ type: 'end', ok: false, code: 'stale', files: ['nuovo.txt'], message: 'È cambiato dopo che l\'hai visto: controllalo e riprova' }, ['a.txt', 'b.txt']]);
+    });
+
+    it('un file riscritto uguale, come fa un editor che salva, non si rifiuta; con la data rimessa com\'era si vede lo stesso che è cambiato', async () => {
+      const repo = await fresh();
+      repo.commit('base', { 'a.txt': 'a\n', 'b.txt': 'b\n' });
+      for (const f of ['a', 'b']) repo.write(`${f}.txt`, `visto ${f}\n`);
+      const marks = await listed(repo);
+      const { atime, mtime } = statSync(join(repo.path, 'b.txt'));
+      await new Promise((ok) => setTimeout(ok, 100)); // i contenuti si leggono dopo aver risposto
+      repo.write('a.txt', 'visto a\n');
+      repo.write('b.txt', 'visto B\n');
+      utimesSync(join(repo.path, 'b.txt'), atime, mtime);
+      const end = last(await run(repo, { op: 'stage', paths: ['a.txt', 'b.txt'], seen: ['a.txt', 'b.txt'].map((path) => ({ path, mark: marks[path] })) }));
+      expect([end.ok, end.files, staged(repo)]).toEqual([true, ['b.txt'], ['a.txt']]);
     });
 
     it('di una rinomina si tolgono tutti e due i nomi, o nessuno', async () => {

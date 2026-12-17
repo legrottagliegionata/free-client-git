@@ -16,6 +16,8 @@ export class RowWindow {
   /** offset: distanza di una riga dall'inizio; per count dà l'altezza totale. */
   constructor(private readonly count: () => number, private readonly offset: (index: number) => number) {}
 
+  offsetOf(index: number): number { return this.offset(index); }
+
   readonly total = computed(() => this.offset(this.count()));
   /** Da first compresa a last esclusa. */
   readonly range = computed<Range>(() => {

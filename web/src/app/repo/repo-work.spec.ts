@@ -6,7 +6,7 @@ import { Ops } from '../core/ops';
 import { Shell } from '../shell/shell';
 import { branch, repo, status, workspace } from '../testing/fake-api';
 import { commit, diffOf, FakeGit, history, sha } from '../testing/fake-git';
-import { cleanup, render, textOf, type Page } from '../testing/render';
+import { cleanup, dated, render, textOf, type Page } from '../testing/render';
 import { QUIET_MS } from '../ui/phase-guard';
 
 const REF = 'refs/heads/feature/x';
@@ -155,14 +155,46 @@ describe('lavorare nella tab di un repository', () => {
       expect(chosen('Non in stage')).toEqual(['a.ts', 'b.ts', 'c.ts']);
     });
 
-    it('il pulsante su una riga vale per quella riga; il secondo clic di un doppio clic non ne mette in stage un altro', async () => {
-      files(M('a.ts'), M('b.ts'));
-      await open();
-      const press = (name: string, detail: number) => { const b = row('Non in stage', name).querySelector('button')!; b.dispatchEvent(new MouseEvent('click', { bubbles: true, detail })); return page.settle(); };
+    it('un clic sul pulsante di una riga vale se lì c\'è lo stesso file da almeno 300 ms, per quanti clic si facciano', async () => {
+      files(M('a.ts'), M('b.ts'), M('c.ts'));
+      await open(500);
+      await new Promise((ok) => setTimeout(ok, 320));
+      const press = (name: string, detail: number) => { const b = row('Non in stage', name).querySelector('button')!; b.dispatchEvent(dated(new MouseEvent('click', { bubbles: true, detail }))); return page.settle(); };
       await press('a.ts', 1);
       await idle();
+      // Il secondo clic di un doppio clic cade sulla riga che ha preso il posto di quella appena tolta.
       await press('b.ts', 2);
       expect(asked()).toEqual([{ op: 'stage', paths: ['a.ts'] }]);
+      await new Promise((ok) => setTimeout(ok, 320));
+      await press('b.ts', 3);
+      await idle();
+      expect(asked().length).toBe(2);
+    });
+
+    it('i clic su righe ferme non si perdono mentre il file prima sta ancora entrando in stage', async () => {
+      files(M('a.ts'), M('b.ts'), M('c.ts'), M('d.ts'));
+      await open();
+      const release = api.hold('end:stage');
+      const press = (name: string) => { row('Non in stage', name).querySelector('button')!.click(); return page.settle(); };
+      await press('d.ts');
+      await press('d.ts');
+      await press('c.ts');
+      await press('b.ts');
+      expect(asked()).toEqual([{ op: 'stage', paths: ['d.ts'] }]);
+      release();
+      await until(() => expect(asked()).toEqual([{ op: 'stage', paths: ['d.ts'] }, { op: 'stage', paths: ['c.ts', 'b.ts'] }]));
+      await idle();
+      expect(names('Non in stage')).toEqual(['a.ts']);
+    });
+
+    it('un file in stage come eliminato ma ancora sul disco ha una riga per lato, ognuna con il suo segno', async () => {
+      files({ path: '.env', index: 'D', worktree: '.', mark: 'w1 0:0' }, { path: '.env', index: '?', worktree: '?', mark: 'w1 ' }, M('a.ts'));
+      await open();
+      expect([names('Non in stage'), names('In stage')]).toEqual([['.env', 'a.ts'], ['.env']]);
+      api.hold('diff:.env');
+      await page.click(row('Non in stage', 'a.ts'));
+      await page.click(page.byText('app-changes h2 button', 'Togli tutti'));
+      expect(seen(0)).toEqual([{ path: '.env', mark: 'w1 0:0' }]);
     });
 
     it('"Tutti in stage" manda solo i file che si vedono: mai quelli in conflitto, né un repository annidato', async () => {
@@ -523,6 +555,30 @@ describe('lavorare nella tab di un repository', () => {
         expect(Object.values((api.saved['drafts'] as Record<string, object>)['a']!)).toEqual([expect.objectContaining({ text: 'feat: per altro', branch: 'altro' })]);
       });
 
+      it('creando o scegliendo un branch da qui la bozza lo segue, senza avvisi né conferme', async () => {
+        files(S('a.ts'));
+        await open();
+        await write('feat: per il nuovo');
+        const follow = api.effect;
+        api.effect = (repo, operation) => { if (operation.op === 'createBranch') set({ branch: operation.name, upstream: null }); else if (operation.op === 'switch') set({ branch: 'di-altri', upstream: 'origin/di-altri' }); else follow(repo, operation); };
+        await page.click(top('Nuovo branch'));
+        await page.type('[role=dialog] input', 'feature/S3-9');
+        await page.click(page.byText('[role=dialog] button', 'Crea'));
+        await idle();
+        await until(() => expect(page.all('[role=dialog]').length).toBe(0));
+        expect([form().includes('cominciato'), textOf(commitButton())]).toEqual([false, 'Commit di 1 file']);
+        TestBed.inject(Ops).start('w1', 'a', { op: 'switch', ref: 'refs/remotes/origin/di-altri' }, 'top');
+        await idle();
+        expect([form().includes('cominciato'), TestBed.inject(Drafts).of('a').branch]).toEqual([false, 'di-altri']);
+        // Uno che non si è cambiato da qui si dice ancora.
+        await away('altro');
+        expect(form()).toContain('su di-altri');
+        // E creandone un altro l'avviso non sparisce da solo: quel messaggio non era per il branch di adesso.
+        TestBed.inject(Ops).start('w1', 'a', { op: 'createBranch', name: 'ancora', from: 'refs/heads/altro' }, 'top');
+        await idle();
+        expect(form()).toContain('su di-altri');
+      });
+
       it('con HEAD staccato si dice che il commit non sta su nessun branch, e si conferma', async () => {
         files(S('a.ts'));
         set({ branch: null, upstream: null });
@@ -534,6 +590,12 @@ describe('lavorare nella tab di un repository', () => {
         await page.click(page.byText('[role=dialog] button', 'senza branch'));
         await idle();
         expect(asked()).toEqual([expect.objectContaining({ op: 'commit', seen: expect.objectContaining({ branch: null }) })]);
+        // La conferma valeva per quel punto: da un altro commit si chiede di nuovo.
+        files(S('b.ts'));
+        await away(null);
+        await write('feat: ancora');
+        await page.click(commitButton());
+        expect([asked().length, page.all('[role=dialog]').length]).toEqual([1, 1]);
       });
     });
 

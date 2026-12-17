@@ -3,7 +3,7 @@ import type { GroupAction, GroupTarget } from '../../../../shared/api';
 import { ApiError } from '../core/api';
 import { StatusBar } from '../shell/status-bar';
 import { branch, FakeApi, groupRow, inRepo, repo, status, ticket, workspace } from '../testing/fake-api';
-import { cleanup, render, textOf, type Page } from '../testing/render';
+import { cleanup, dated, render, textOf, type Page } from '../testing/render';
 import { QUIET_MS } from '../ui/phase-guard';
 import { GroupDialog } from './group-dialog';
 import { Overview } from './overview';
@@ -371,7 +371,6 @@ describe('GroupDialog', () => {
     // L'orologio va avanti solo con shift: il tempo che i test impiegano davvero non conta.
     const clock = () => { const from = 10_000; shift = 0; vi.spyOn(performance, 'now').mockImplementation(() => from + shift); };
     /** Nel browser la data di un evento è sullo stesso orologio di performance.now(); qui no. ago: da quanto aspettava di essere gestito. */
-    const dated = <T extends Event>(event: T, ago = 0): T => { Object.defineProperty(event, 'timeStamp', { value: performance.now() - ago }); return event; };
     beforeEach(clock);
 
     /** La fase conta da quando si vede: si lascia passare un fotogramma prima di spostare avanti l'orologio. */

@@ -86,6 +86,15 @@ export class Drafts {
     this.touch(repo);
   }
 
+  /** L'utente ha cambiato branch da qui: ciò che stava scrivendo su quello di prima è per quello nuovo. */
+  follow(repo: RepoId, from: string | null, to: string): void {
+    const draft = this.find(repo);
+    if (!draft) return;
+    const { text, amend, branch } = draft;
+    const change: Partial<Draft> = { ...(text.trim() !== '' && branch === from ? { branch: to } : {}), ...(amend?.branch === from ? { amend: { ...amend!, branch: to } } : {}) };
+    if (Object.keys(change).length) this.write(repo, change);
+  }
+
   /** Passa all'altra bozza; quella che si vedeva prende il suo posto. */
   takeOther(repo: RepoId): void {
     const found = this.others(repo)[0];

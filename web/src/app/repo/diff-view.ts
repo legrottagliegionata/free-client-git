@@ -1,9 +1,9 @@
-import { afterRenderEffect, Component, computed, effect, inject, input, output, signal, untracked, viewChild } from '@angular/core';
+import { afterRenderEffect, Component, computed, effect, ElementRef, input, output, signal, untracked, viewChild } from '@angular/core';
 import type { DiffView as Diff } from '../../../../shared/api';
 import { plural } from '../core/repos';
 import { Empty } from '../ui/empty';
 import { Icon, type IconName } from '../ui/icon';
-import { MOVED_MS, QUIET_MS } from '../ui/phase-guard';
+import { Stillness } from '../ui/stillness';
 import { RowWindow, WindowScroller } from '../ui/window';
 import { diffRows, partsOf, type LineRow } from './diff-rows';
 import { languageOf } from './syntax/languages';
@@ -38,8 +38,8 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
     @if (model().rows.length) {
       @if (diff().truncated) { <p class="strip warn"><app-icon name="warn" /><span>Differenze troppo grandi: qui c’è solo la prima parte, {{ count() }}.</span></p> }
       @if (hunkAction() !== null && !diff().hunkable) { <p class="strip warn"><app-icon name="file" /><span>Di questo file non si possono scegliere i blocchi: si mette in stage solo per intero.</span></p> }
-      <div class="focus-frame"><div class="scroller" tabindex="0" role="region" aria-label="Differenze" [appWindow]="rows">
-        <div class="sheet" [style.height.px]="rows.total() + 8" [style.--columns]="model().columns" [style.--digits]="model().digits">
+      <div class="focus-frame"><div class="scroller" tabindex="0" role="region" aria-label="Differenze" [appWindow]="rows" (scroll)="still.scrolled(top())">
+        <div #sheet class="sheet" [style.height.px]="rows.total() + 8" [style.--columns]="model().columns" [style.--digits]="model().digits">
           <div class="rows" [style.transform]="'translateY(' + rows.start() + 'px)'">
             @for (row of shown(); track row.index) {
               @if (row.hunk; as hunk) {
@@ -107,13 +107,21 @@ export class DiffView {
   readonly hunkIcon = input<IconName>('plus');
   /** Adesso l'azione non si può usare: i pulsanti restano al loro posto, spenti. */
   readonly busy = input(false);
+  /** Un blocco, o un file, sta entrando in stage: dura poco, e i clic su altri blocchi si ricordano. */
+  readonly acting = input(false);
+  /** L'ultimo blocco non è entrato: l'avviso va letto, e da soli non si prosegue. */
+  readonly failed = input(false);
   /** Numero del blocco su cui si è scelta l'azione. */
   readonly hunk = output<number>();
 
   protected readonly signs = SIGNS;
-  private readonly quiet = Math.min(MOVED_MS, inject(QUIET_MS));
-  /** Quando sono cambiate le righe: sotto il puntatore può esserci un altro blocco. */
-  private movedAt = -Infinity;
+  protected readonly still = new Stillness();
+  private readonly sheet = viewChild<ElementRef<HTMLElement>>('sheet');
+  /** Un blocco è quello se ha le stesse righe: i numeri nell'intestazione cambiano quando se ne va uno sopra. */
+  private readonly hunks = computed(() => this.diff().hunks.map((h) => h.lines.join('\n')));
+  /** Blocchi scelti mentre ne entrava un altro: appena si può si cercano tra quelli nuovi. */
+  private waiting: string[] = [];
+  private sent: string | null = null;
   private readonly scroller = viewChild(WindowScroller);
   protected readonly model = computed(() => diffRows(this.diff()));
   protected readonly count = computed(() => { const { rows, hunks } = this.model(); return plural(rows.length - hunks.length, 'riga', 'righe').replace(/\d+/, (n) => Number(n).toLocaleString('it')); });
@@ -136,8 +144,23 @@ export class DiffView {
   });
 
   constructor() {
-    let shown: Diff | undefined;
-    effect(() => { const diff = this.diff(); if (shown) this.movedAt = performance.now(); shown = diff; });
+    // Anche l'altezza: sopra può essere comparso o sparito un avviso.
+    afterRenderEffect({ read: () => { this.hunks(); this.rows.height(); untracked(() => this.place()); } });
+    effect(() => { this.subject(); this.waiting = []; });
+    effect(() => {
+      if (this.acting() || this.busy()) return;
+      if (this.failed()) this.waiting = [];
+      const hunks = this.hunks();
+      this.sent = null;
+      while (this.waiting.length) {
+        const wanted = this.waiting.shift()!;
+        const at = hunks.indexOf(wanted);
+        // Con due uguali non si sa quale era.
+        if (at < 0 || hunks.indexOf(wanted, at + 1) >= 0) continue;
+        untracked(() => this.send(at));
+        break;
+      }
+    });
     effect((clean) => {
       const { rows } = this.model();
       const language = languageOf(this.path());
@@ -163,6 +186,15 @@ export class DiffView {
   /** Un Invio tenuto premuto sceglierebbe un blocco dopo l'altro. */
   protected held(event: KeyboardEvent): void { if (event.repeat && event.key === 'Enter') event.preventDefault(); }
   protected choose(event: MouseEvent, hunk: number): void {
-    if (!this.busy() && event.detail < 2 && performance.now() - this.movedAt >= this.quiet) this.hunk.emit(hunk);
+    const lines = this.hunks()[hunk]!;
+    if (!this.still.ready(this.placeOf(hunk), event)) return;
+    if (!this.busy()) this.send(hunk);
+    else if (this.acting() && lines !== this.sent && !this.waiting.includes(lines)) this.waiting.push(lines);
   }
+  private send(hunk: number): void { this.sent = this.hunks()[hunk]!; this.hunk.emit(hunk); }
+
+  protected top(): number { return this.sheet()?.nativeElement.getBoundingClientRect().top ?? 0; }
+  /** Di due blocchi uguali conta anche dove stanno. */
+  private placeOf(hunk: number): string { return `${this.rows.offsetOf(this.model().hunks[hunk]!)} ${this.hunks()[hunk]}`; }
+  private place(): void { this.still.placed(this.top(), this.hunks().map((_, n) => [this.placeOf(n), 0] as const)); }
 }

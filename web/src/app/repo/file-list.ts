@@ -1,8 +1,8 @@
-import { Component, computed, effect, ElementRef, inject, input, linkedSignal, output, viewChild } from '@angular/core';
+import { afterRenderEffect, Component, computed, ElementRef, inject, input, linkedSignal, output, untracked, viewChild } from '@angular/core';
 import { plural } from '../core/repos';
 import { Hint } from '../ui/hint';
 import { Icon, type IconName } from '../ui/icon';
-import { MOVED_MS, QUIET_MS } from '../ui/phase-guard';
+import { Stillness } from '../ui/stillness';
 import { RowWindow, WindowScroller } from '../ui/window';
 import { FileLetter } from './file-letter';
 import { isNested, shortFolder, splitPath, type FileItem } from './files';
@@ -23,9 +23,9 @@ export interface FileAction { icon: IconName; /** "Metti in stage". */ verb: str
   imports: [FileLetter, Hint, Icon, WindowScroller],
   template: `
     <div class="scroller" role="listbox" tabindex="0" [attr.aria-label]="label()" [attr.aria-multiselectable]="action() ? true : null" [attr.aria-describedby]="action() ? id + '-how' : null" [appWindow]="rows" [attr.aria-activedescendant]="active()"
-      [style.max-height.px]="files().length ? rows.total() : null" (keydown)="key($event)" (focus)="arrive()">
+      [style.max-height.px]="files().length ? rows.total() : null" (keydown)="key($event)" (focus)="arrive()" (scroll)="scrolled()">
       @if (!files().length && nothing()) { <p class="nothing">{{ nothing() }}</p> }
-      <div class="sheet" role="presentation" [style.height.px]="rows.total()">
+      <div #sheet class="sheet" role="presentation" [style.height.px]="rows.total()">
         <div role="presentation" [style.transform]="'translateY(' + rows.start() + 'px)'">
           @for (row of shown(); track row.key) {
             <div class="file" role="option" [id]="id + '-' + row.index" [class.chosen]="isChosen(row.key)" [class.lead]="row.key === choice().lead" [class.going]="going().has(row.path)" [attr.aria-selected]="isChosen(row.key)" [attr.aria-label]="row.label" [attr.aria-posinset]="row.index + 1" [attr.aria-setsize]="files().length"
@@ -87,7 +87,8 @@ export class FileList {
   readonly act = output<{ keys: string[]; typed: boolean }>();
   protected readonly id = `files-${++lists}`;
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
-  private readonly quiet = Math.min(MOVED_MS, inject(QUIET_MS));
+  private readonly still = new Stillness();
+  private readonly sheet = viewChild.required<ElementRef<HTMLElement>>('sheet');
   private readonly scroller = viewChild.required(WindowScroller);
   protected readonly rows = new RowWindow(() => this.files().length, (n) => n * HEIGHT);
   /** La scelta vale subito, anche per un tasto che arriva prima che la pagina si ridisegni. */
@@ -107,16 +108,13 @@ export class FileList {
 
   /** Da dove si allarga la scelta con Maiusc. */
   private anchor: string | null = null;
-  private movedAt = 0;
 
-  constructor() {
-    let before: readonly string[] = [];
-    effect(() => {
-      const now = this.files().map((f) => f.key);
-      if (before.length && before.some((key, n) => key !== now[n])) this.movedAt = Date.now();
-      before = now;
-    });
-  }
+  constructor() { afterRenderEffect({ read: () => { this.files(); untracked(() => this.place()); } }); }
+
+  private top(): number { return this.sheet().nativeElement.getBoundingClientRect().top; }
+  /** Da chiamare anche quando a spostarsi è ciò che sta sopra l'elenco. */
+  place(): void { this.still.placed(this.top(), this.files().map((f, n) => [f.key, n * HEIGHT] as const)); }
+  scrolled(): void { this.still.scrolled(this.top()); }
 
   focus(): void { this.host.nativeElement.querySelector<HTMLElement>('.scroller')!.focus(); }
 
@@ -155,8 +153,7 @@ export class FileList {
 
   protected press(event: MouseEvent, key: string): void {
     event.stopPropagation();
-    // Il secondo clic di un doppio clic cadrebbe sulla riga che ha preso il posto di quella appena tolta.
-    if (this.locked() || event.detail > 1 || Date.now() - this.movedAt < this.quiet) return;
+    if (this.locked() || !this.still.ready(key, event)) return;
     this.act.emit({ keys: this.keysFor(key), typed: false });
   }
 

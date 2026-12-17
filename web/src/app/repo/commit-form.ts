@@ -122,12 +122,14 @@ export class CommitForm {
   protected readonly long = computed(() => this.length() > TITLE);
   private readonly staged = computed(() => this.view().changes().staged.length);
 
-  /** HEAD staccato su cui l'utente ha già confermato di voler fare commit. */
+  /** Il commit senza branch su cui l'utente ha già confermato di voler proseguire. */
   private readonly agreed = signal<string | null>(null);
   /** Il commit non andrebbe dove si è cominciato a scriverlo, o non starebbe su nessun branch. */
   protected readonly away = computed(() => {
     const status = this.status();
     if (!status || status.error !== undefined || status.head === null || (status.pending !== null && status.pending !== 'merge')) return null;
+    // Lo stato nuovo arriva un momento prima dell'esito: solo allora la bozza segue il branch scelto da qui.
+    if (['createBranch', 'switch'].includes(this.running()?.kind ?? '')) return null;
     const { branch } = status;
     const amend = this.amending();
     const draft = this.draft();
@@ -135,7 +137,7 @@ export class CommitForm {
     if (branch === null) {
       if (!this.text().trim() && !this.staged()) return null;
       const lost = 'il commit non starebbe su nessun branch, e passando a un altro lo si perderebbe di vista. Di solito conviene prima creare un branch.';
-      return { agreed: this.agreed() === this.view().repo, where: 'senza branch', why: begun ? `Hai cominciato questo messaggio su ${begun}, ma adesso nessun branch è attivo (HEAD staccato): ${lost}` : `Nessun branch è attivo (HEAD staccato): ${lost}` };
+      return { agreed: this.agreed() === `${this.view().repo} ${status.head}`, where: 'senza branch', why: begun ? `Hai cominciato questo messaggio su ${begun}, ma adesso nessun branch è attivo (HEAD staccato): ${lost}` : `Nessun branch è attivo (HEAD staccato): ${lost}` };
     }
     if (begun === undefined || begun === branch) return null;
     return { agreed: false, where: `su ${branch}`, why: begun === null ? `Hai cominciato questo messaggio con nessun branch attivo, ma adesso sei su ${branch}.` : `Hai cominciato questo messaggio su ${begun}, ma il branch attivo adesso è ${branch}.` };
@@ -249,7 +251,7 @@ export class CommitForm {
     if (away && !away.agreed) {
       if (!await ask(this.dialog, { heading: `Fare il commit ${away.where}?`, text: away.why, action: this.label() })) return;
       const { amend } = this.drafts.of(view.repo);
-      if (branch === null) this.agreed.set(view.repo);
+      if (branch === null) this.agreed.set(`${view.repo} ${head}`);
       else this.drafts.write(view.repo, amend?.on ? { amend: { ...amend, branch } } : { branch });
     }
     this.drafts.flush();

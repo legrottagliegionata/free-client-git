@@ -1,7 +1,7 @@
 import { Component, computed, DestroyRef, effect, ElementRef, inject, input, signal, untracked, viewChild } from '@angular/core';
 import type { RepoId } from '../../../../shared/api';
 import { Api } from '../core/api';
-import { Ops } from '../core/ops';
+import { INDEX_ONLY, Ops } from '../core/ops';
 import { titleOf } from '../core/repos';
 import { Store } from '../core/store';
 import { Hint } from '../ui/hint';
@@ -46,7 +46,7 @@ const within = (value: number, min: number, max: number) => Math.max(min, Math.m
         <app-graph [view]="view()" [branch]="status()?.branch ?? null" [head]="status()?.head ?? null" (scope)="scope($event)" (enter)="toFiles()" />
         @if (hasDiff()) {
           <app-splitter direction="horizontal" label="Altezza delle differenze" [value]="diffHeight()" [min]="diffLimits().min" [max]="diffLimits().max" (moved)="store.setLayout({ diff: $event })" />
-          <app-file-diff [view]="view()" [hunkAction]="hunkAction()" [busy]="current() !== null" (hunk)="hunk($event)" [style.height.px]="diffHeight()">@if (block(); as run) { <app-job-output class="flat" [run]="run" /> }</app-file-diff>
+          <app-file-diff [view]="view()" [hunkAction]="hunkAction()" [busy]="current() !== null" [acting]="staging()" [failed]="block() !== null" (hunk)="hunk($event)" [style.height.px]="diffHeight()">@if (block(); as run) { <app-job-output class="flat" [run]="run" /> }</app-file-diff>
         }
       </div>
       <app-splitter direction="vertical" label="Larghezza del riquadro a destra" [value]="sideWidth()" [min]="sideLimits().min" [max]="sideLimits().max" (moved)="store.setLayout({ side: $event })" />
@@ -92,6 +92,7 @@ export class RepoTab {
 
   // --- Operazioni
   protected readonly current = computed(() => this.ops.current(this.view().ws, this.view().repo));
+  protected readonly staging = computed(() => INDEX_ONLY.includes(this.current()?.kind ?? ''));
   private readonly shownAt = (place: 'top' | 'diff') => computed(() => { const run = this.ops.at(this.view().ws, this.view().repo, place); return run && (run.slow() || run.ended()) ? run : null; });
   protected readonly top = this.shownAt('top');
   protected readonly block = this.shownAt('diff');
