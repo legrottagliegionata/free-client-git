@@ -67,7 +67,11 @@ export class Runs {
     // Alla partenza, al ritorno del server e quando una risposta si interrompe; poi finché c'è qualcosa da seguire, perché nessun evento ne dice la fine.
     const workspaces = computed(() => this.store.workspaces().length);
     const lost = computed(() => this.mine().some((run) => run.lost() && !run.ended()));
-    effect(() => { if (!this.store.offline() && (workspaces() || lost())) untracked(() => void this.look()); });
+    effect(() => {
+      // Si leggono tutti prima di decidere: un segnale che non si legge non fa ripartire l'effetto.
+      const [offline, some, interrupted] = [this.store.offline(), workspaces() > 0, lost()];
+      if (!offline && (some || interrupted)) untracked(() => void this.look());
+    });
     inject(DestroyRef).onDestroy(() => { clearTimeout(this.timer); this.gone = true; });
   }
   private timer: ReturnType<typeof setTimeout> | undefined;

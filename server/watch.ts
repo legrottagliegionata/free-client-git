@@ -5,10 +5,12 @@ import { both } from '../shared/change';
 import { repoPaths } from './workspace/discover';
 
 const GROUP_MS = 300;
+const RETRY_MS = 1_000;
+const RETRIES = 5;
 const IGNORED = new Set(['objects', 'logs', 'gc.pid', 'gc.log']);
 
 /** Che cosa cambia per ogni voce di refs; le altre non interessano a nessuno. */
-const REFS = new Map<string, ChangeKind>([['heads', 'shared'], ['remotes', 'shared']]);
+const REFS = new Map<string, ChangeKind>([['heads', 'shared'], ['remotes', 'shared'], ['stash', 'shared'], ['tags', 'tags']]);
 
 // Ciò che nella cartella git riguarda solo lo stato di quel repository: l'indice e le operazioni in sospeso.
 const OWN_STATE = /^(?:index|COMMIT_EDITMSG|ORIG_HEAD|AUTO_MERGE|MERGE_(?:HEAD|MSG|MODE|RR)|SQUASH_MSG|(?:CHERRY_PICK|REVERT|REBASE)_HEAD|rebase-(?:merge|apply)|sequencer)$/;
@@ -53,13 +55,14 @@ export interface Watching {
 }
 
 /**
- * Segue la cartella git di ogni repository e di ogni worktree (senza scendere), l'elenco dei worktree, e i riferimenti: branch e branch remoti.
+ * Segue la cartella git di ogni repository e di ogni worktree (senza scendere), l'elenco dei worktree, e i riferimenti: branch, branch remoti, tag e stash.
  * Le modifiche ravvicinate dello stesso repository diventano una notifica sola, che le comprende tutte.
  * `ready` si risolve quando gli osservatori sono attivi.
  */
 export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: ChangeKind) => void): Watching {
   const watchers: FSWatcher[] = [];
   const families: Family[] = [];
+  const retries = new Set<NodeJS.Timeout>();
   let closed = false;
   let broken = false;
 
@@ -127,10 +130,22 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: Chang
     return family;
   };
 
+  /** Un worktree che git sta ancora creando non ha tutti i suoi file: si riprova, altrimenti non lo si seguirebbe più. */
+  const later = (repo: RepoInfo, tries: number) => {
+    const timer = setTimeout(async () => {
+      retries.delete(timer);
+      try {
+        const paths = await repoPaths(repo.path);
+        if (!closed) note(follow(repo.id, paths), [repo.id], 'refs');
+      } catch { if (!closed && tries > 1) later(repo, tries - 1); }
+    }, RETRY_MS);
+    retries.add(timer);
+  };
+
   const ready = (async () => {
     const found = await Promise.all(repos.map(async (repo) => ({ repo, paths: await repoPaths(repo.path).catch(() => null) })));
     if (closed) return;
-    for (const { repo, paths } of found) if (paths) follow(repo.id, paths);
+    for (const { repo, paths } of found) if (paths) follow(repo.id, paths); else later(repo, RETRIES);
   })();
 
   return {
@@ -140,7 +155,7 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: Chang
     close() {
       closed = true;
       for (const w of watchers) w.close();
-      for (const timer of families.map((f) => f.timer)) clearTimeout(timer);
+      for (const timer of [...families.map((f) => f.timer), ...retries]) clearTimeout(timer);
     },
   };
 }

@@ -281,6 +281,18 @@ describe('GroupDialog', () => {
     expect(page.byText('[role=dialog] button', 'Riprova')).toBeTruthy();
   });
 
+  it('se si interrompe solo la risposta, gli esiti si chiedono al server anche quando la prima ricerca è già finita', async () => {
+    const release = api.hold('result:b');
+    api.cutAfter = 1;
+    const page = await open('push');
+    await until(page, () => expect(api.count('jobs:w1')).toBe(1));
+    await page.settle();
+    await page.click(confirm(page));
+    expect(textOf(row(page, 'b'))).toContain('In attesa');
+    release();
+    await until(page, () => expect(textOf(box(page))).toContain('2 riusciti'));
+  });
+
   it('se dopo la connessione persa il server non conosce più il lavoro, le righe restano "senza esito"', async () => {
     api.hold('result:b');
     const gone = api.hold('jobs:w1');
@@ -357,7 +369,9 @@ describe('GroupDialog', () => {
     const GAPS = [80, 150, 250, 400];
     let shift = 0;
     // L'orologio va avanti solo con shift: il tempo che i test impiegano davvero non conta.
-    const clock = () => { const from = performance.timeOrigin; shift = 0; vi.spyOn(Date, 'now').mockImplementation(() => from + shift); };
+    const clock = () => { const from = 10_000; shift = 0; vi.spyOn(performance, 'now').mockImplementation(() => from + shift); };
+    /** Nel browser la data di un evento è sullo stesso orologio di performance.now(); qui no. ago: da quanto aspettava di essere gestito. */
+    const dated = <T extends Event>(event: T, ago = 0): T => { Object.defineProperty(event, 'timeStamp', { value: performance.now() - ago }); return event; };
     beforeEach(clock);
 
     /** La fase conta da quando si vede: si lascia passare un fotogramma prima di spostare avanti l'orologio. */
@@ -365,13 +379,13 @@ describe('GroupDialog', () => {
     /** Un clic come lo manda il browser; detail: quanti di fila nello stesso punto. */
     const tap = async (page: Page<unknown>, target: Element, detail: number) => {
       const init = { bubbles: true, cancelable: true, detail };
-      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) target.dispatchEvent(new MouseEvent(type, init));
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) target.dispatchEvent(dated(new MouseEvent(type, init)));
       await shown(page);
     };
     /** Invio su un pulsante: il browser lo trasforma in un clic senza puntatore, a ogni ripetizione. */
     const enter = async (page: Page<unknown>, repeat: boolean) => {
       const target = document.activeElement!;
-      const down = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, repeat });
+      const down = dated(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, repeat }));
       if (target.dispatchEvent(down) && target instanceof HTMLButtonElement) target.click();
       await shown(page);
     };
@@ -390,7 +404,8 @@ describe('GroupDialog', () => {
         const page = await guarded();
         shift += gap;
         await tap(page, shade(page), detail);
-        await page.key(document.body, { key: 'Escape', code: 'Escape', keyCode: 27 });
+        document.body.dispatchEvent(dated(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true })));
+        await shown(page);
         for (const button of buttons(page)) await tap(page, button, detail);
         expect([gap, detail, page.all('[role=dialog]').length, api.runs.length]).toEqual([gap, detail, 1, 0]);
         cleanup();
@@ -498,16 +513,54 @@ describe('GroupDialog', () => {
       const page = await guarded();
       shift += 600;
       const stop = () => page.byText('[role=dialog] .dialog-foot button', 'Annulla');
-      document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      document.body.dispatchEvent(dated(new MouseEvent('pointerdown', { bubbles: true })));
       shift += 1;
       confirm(page).click(); // per esempio Invio, con il puntatore già premuto
       await shown(page);
       shift += 2_000;
-      stop().dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+      stop().dispatchEvent(dated(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })));
       await page.settle();
       expect(api.count('cancel')).toBe(0);
       await tap(page, stop(), 1);
       expect(api.count('cancel')).toBe(1);
+    });
+
+    it('un gesto vale per quando è stato fatto: se la pagina era occupata, anche gestito molto dopo è di prima', async () => {
+      const page = await guarded();
+      shift += 5_000;
+      // Fatto 4,9 s fa, 100 ms dopo la comparsa dell'anteprima, e rimasto in coda.
+      const init = { bubbles: true, cancelable: true, detail: 1 };
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) confirm(page).dispatchEvent(dated(new MouseEvent(type, init), 4_900));
+      await shown(page);
+      expect(api.runs.length).toBe(0);
+      confirm(page).focus();
+      const key = dated(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }), 4_900);
+      confirm(page).dispatchEvent(key);
+      expect(key.defaultPrevented).toBe(true);
+      document.body.dispatchEvent(dated(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true })));
+      await shown(page);
+      await tap(page, confirm(page), 1);
+      expect(api.runs.length).toBe(1);
+    });
+
+    it.each(['Chiudi', 'Chiudi la finestra'])('tenendo premuto Invio su "%s" non si preme il pulsante che aveva aperto la finestra', async (name) => {
+      const page = await render(Overview, api, [{ provide: QUIET_MS, useValue: 500 }]);
+      const fetch = () => page.all('[data-action=fetch]')[0]!;
+      await until(page, () => expect((fetch() as HTMLButtonElement).disabled).toBe(false));
+      fetch().focus();
+      await tap(page, fetch(), 1);
+      await until(page, () => expect(page.all('[role=dialog] .dialog-foot button').map(textOf)).toEqual(['Chiudi']));
+      await shown(page);
+      shift += 600;
+      page.byText('[role=dialog] button', name).focus();
+      await enter(page, false);
+      await until(page, () => expect(document.activeElement).toBe(fetch()));
+      // Il tasto resta giù a lungo, ben oltre il momento in cui si ignorano i doppi clic.
+      for (let n = 0; n < 5; n++) { shift += 400; await new Promise((ok) => setTimeout(ok, 120)); await enter(page, true); }
+      expect([api.runs.length, page.all('[role=dialog]').length]).toEqual([1, 0]);
+      document.body.dispatchEvent(dated(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true })));
+      await enter(page, false);
+      expect(api.runs.length).toBe(2);
     });
 
     it('la conferma non sta mai dove nella fase dopo ci sono Annulla o Chiudi', async () => {

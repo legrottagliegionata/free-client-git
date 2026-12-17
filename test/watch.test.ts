@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { writeFileSync, type FSWatcher } from 'node:fs';
+import { renameSync, writeFileSync, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RepoInfo } from '../shared/api';
@@ -106,6 +106,21 @@ describe('osservatore', () => {
       watching.close();
     }, 15_000);
 
+    it('uno stash tolto riguarda lo stato di tutti, un tag creato o tolto solo il grafo', async () => {
+      const { repo, quiet, watching } = await watched();
+      for (const n of [1, 2]) { repo.write('a.txt', `${n}`); repo.git('add', '-A'); repo.git('stash', 'push', '-q'); }
+      await quiet();
+      for (const which of ['stash@{1}', 'stash@{0}']) {
+        repo.git('stash', 'drop', '-q', which);
+        expect([which, await quiet()]).toEqual([which, ['main shared', 'wt shared']]);
+      }
+      repo.git('tag', 'v1');
+      expect(await quiet()).toEqual(['main tags', 'wt tags']);
+      repo.git('tag', '-d', 'v1');
+      expect(await quiet()).toEqual(['main tags', 'wt tags']);
+      watching.close();
+    }, 15_000);
+
     it('l\'elenco dei worktree cambia quando se ne aggiunge, sposta o toglie uno', async () => {
       const { repo, path, quiet, watching } = await watched();
       repo.git('worktree', 'add', '-b', 'terzo', `${path}-3`);
@@ -116,6 +131,26 @@ describe('osservatore', () => {
       expect(await quiet()).toContain('main worktrees');
       watching.close();
     });
+
+    it('un worktree che git sta ancora creando quando si apre l\'osservatore si segue appena è pronto', async () => {
+      const { repo, path, wt, watching: first } = await watched();
+      first.close();
+      const aside = join(path, '..', 'messo-da-parte');
+      renameSync(join(path, '.git'), aside);
+      const seen: string[] = [];
+      const base = { name: 'x', folder: '.', favorite: false };
+      const watching = watchRepos([{ ...base, id: 'main', path: repo.path, main: null }, { ...base, id: 'wt', path, main: 'main' }], (id, what) => seen.push(`${id} ${what}`));
+      await watching.ready;
+      renameSync(aside, join(path, '.git'));
+      // Di quello che è successo nel frattempo non si sa nulla.
+      await vi.waitFor(() => expect(seen).toContain('wt refs'), { timeout: 4_000 });
+      await new Promise((ok) => setTimeout(ok, 500));
+      seen.length = 0;
+      writeFileSync(join(path, 'b.txt'), '1');
+      wt('add', '-A');
+      await vi.waitFor(() => expect(seen).toEqual(['wt index']), { timeout: 2_000 });
+      watching.close();
+    }, 15_000);
 
     it('il primo worktree di un repository si vede', async () => {
       const repo = await makeRepo();
