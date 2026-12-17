@@ -36,6 +36,8 @@ export class FakeApi implements Shape {
   ticketsBy = new Map<string, Ticket[]>();
   knownRefs: string[] = ['refs/remotes/origin/develop', 'refs/remotes/origin/main'];
   down = false;
+  /** Build del server, come la manda con "alive". */
+  build: string | undefined;
   /** Finestre che risultano aperte. */
   present = new Set<string>();
   /** Risposte della finestra di sistema che sceglie una cartella, in ordine; null se il sistema non ce l'ha. */
@@ -152,7 +154,7 @@ export class FakeApi implements Shape {
 
   async *events(signal: AbortSignal): AsyncGenerator<ServerEvent> {
     await this.enter('events', signal);
-    const queue: (ServerEvent | null)[] = [{ type: 'alive' }];
+    const queue: (ServerEvent | null)[] = [{ type: 'alive', build: this.build }];
     let wake = () => {};
     const listener = { push: (event: ServerEvent) => { queue.push(event); wake(); }, end: () => { queue.push(null); wake(); } };
     this.listeners.add(listener);

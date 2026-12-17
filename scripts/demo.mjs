@@ -2,6 +2,7 @@
 // Crea tutto in una cartella temporanea, con la propria configurazione di git e di GitWorkspaces, e la cancella all'uscita.
 // Prima serve "pnpm build". Invio nel terminale stampa un indirizzo nuovo: il codice vale 60 secondi e una volta sola.
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -175,7 +176,7 @@ if (!firstRun) {
 }
 
 const { startServer } = await import(pathToFileURL(join(dist, 'server.js')).href);
-const server = await startServer({ port, webDir: join(dist, 'web') });
+const server = await startServer({ port, webDir: join(dist, 'web'), instance: { secret: randomBytes(32).toString('hex'), build: 'demo', opened() {}, stop() {} } });
 const address = () => console.log(`http://127.0.0.1:${server.port}/#c=${server.newCode()}`);
 if (firstRun) console.log(`Cartella da indicare: ${projects}`);
 console.log(`Repository in ${projects}\nCtrl+C per chiudere e cancellare tutto, Invio per un indirizzo nuovo.`);

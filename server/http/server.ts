@@ -19,6 +19,10 @@ const MAX_DISCARD = 64 * 1024 * 1024;
 const PAGE = '/index.html';
 /** Segnaposto in web/src/index.html, sostituito a ogni risposta. */
 const NONCE_MARK = 'CSP_NONCE';
+/** Come sopra: la build con cui la pagina è stata consegnata, per accorgersi di un aggiornamento. */
+const BUILD_MARK = 'PAGE_BUILD';
+
+const escapeHtml = (text: string) => text.replace(/[&<>"]/g, (char) => `&#${char.charCodeAt(0)};`);
 
 const csp = (styles = "'self'") => `default-src 'none'; script-src 'self'; style-src ${styles}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; font-src 'self'; manifest-src 'self'; form-action 'none'; frame-ancestors 'none'`;
 
@@ -134,8 +138,9 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
     auth, emit, presence, closeEventClients, instance: o.instance, chooser: o.chooser,
     addEventClient(stream) {
       clients.add(stream);
-      stream.write({ type: 'alive' });
-      const timer = setInterval(() => stream.write({ type: 'alive' }), ALIVE_MS);
+      const alive: ServerEvent = { type: 'alive', build: o.instance?.build };
+      stream.write(alive);
+      const timer = setInterval(() => stream.write(alive), ALIVE_MS);
       timer.unref();
       stream.onClose(() => { clearInterval(timer); clients.delete(stream); });
     },
@@ -160,7 +165,7 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
     if (file === files.get(PAGE)) {
       // Angular e CDK aggiungono i propri stili mentre la pagina è aperta: li riconosce questo valore, che vale per una sola risposta.
       const nonce = randomBytes(16).toString('hex');
-      const page = (await readFile(file, 'utf8')).replaceAll(NONCE_MARK, nonce);
+      const page = (await readFile(file, 'utf8')).replaceAll(NONCE_MARK, nonce).replaceAll(BUILD_MARK, () => escapeHtml(o.instance?.build ?? ''));
       res.writeHead(200, { ...HEADERS, 'Content-Security-Policy': csp(`'self' 'nonce-${nonce}'`), 'Content-Type': TYPES['.html'] });
       res.end(page);
       return;

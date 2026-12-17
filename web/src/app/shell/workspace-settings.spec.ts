@@ -156,6 +156,30 @@ describe('WorkspaceSettings', () => {
     expect(api.list[0]!.roots).toEqual(['/progetti/w1', '/progetti/altra']);
   });
 
+  it('mentre salva il pulsante lo dice, tiene il fuoco e non salva due volte', async () => {
+    const page = await open();
+    await page.type('input[name=name]', 'Nuovo');
+    const release = api.hold('saveWorkspaces');
+    const button = page.byText('button', 'Salva') as HTMLButtonElement;
+    button.focus();
+    await page.click(button);
+    await page.click(button);
+    expect([button.getAttribute('aria-busy'), button.disabled, document.activeElement]).toEqual(['true', false, button]);
+    release();
+    await page.settle();
+    expect([api.count('saveWorkspaces'), button.getAttribute('aria-busy')]).toEqual([1, null]);
+  });
+
+  it('il percorso di un repository si raggiunge anche da tastiera', async () => {
+    const page = await open();
+    const exclude = page.byText('button', 'Escludi b');
+    expect([exclude, page.all('input[name=integration]')[1]!].map((e) => e.getAttribute('aria-description'))).toEqual(['/progetti/w1/b', '/progetti/w1/b']);
+    vi.spyOn(exclude, 'matches').mockImplementation((selector) => selector === ':focus-visible');
+    exclude.focus();
+    await page.settle();
+    expect(page.all('.hint').map((hint) => hint.textContent)).toEqual(['Escludi dal workspace\n/progetti/w1/b']);
+  });
+
   it('"Scegli…" aggiunge la cartella scelta', async () => {
     api.folders = ['/altri/progetti'];
     const page = await open();

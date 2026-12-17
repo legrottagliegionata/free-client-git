@@ -1,8 +1,9 @@
 import { Component, input, model } from '@angular/core';
-import { Badge } from './badge';
+import { Badge, type Tone } from './badge';
 import { Icon, type IconName } from './icon';
 
-export interface Segment { key: string; label: string; icon?: IconName; count?: number }
+/** tone: colore del numero, se ha un significato come nei contatori. */
+export interface Segment { key: string; label: string; icon?: IconName; count?: number; tone?: Tone }
 
 let groups = 0;
 
@@ -16,7 +17,7 @@ let groups = 0;
         <input type="radio" class="unseen" [name]="group" [checked]="option.key === value()" (change)="value.set(option.key)">
         @if (option.icon; as name) { <app-icon [name]="name" /> }
         <span>{{ option.label }}</span>
-        @if (option.count !== undefined) { <app-badge>{{ option.count }}</app-badge> }
+        @if (option.count !== undefined) { <app-badge [tone]="option.tone ?? 'neutral'">{{ option.count }}</app-badge> }
       </label>
     }
   `,
@@ -24,7 +25,7 @@ let groups = 0;
     :host { display: inline-flex; padding: 3px; border-radius: 9px; background: var(--neutral); }
     label { position: relative; display: flex; flex: 1; align-items: center; justify-content: center; gap: 6px; height: 26px; padding: 0 12px; border-radius: 7px; color: var(--muted); font-weight: 600; white-space: nowrap; cursor: pointer; }
     label:hover { color: var(--text); }
-    label:has(:checked) { background: var(--panel); color: var(--text); box-shadow: var(--shadow-button), 0 1px 2px light-dark(#1a264022, #0004); }
+    label:has(:checked) { background: var(--panel); color: var(--text); box-shadow: var(--shadow-segment); }
     label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
   `,
   host: { role: 'radiogroup', '[attr.aria-label]': 'label()' },

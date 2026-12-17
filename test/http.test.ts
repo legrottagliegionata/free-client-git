@@ -516,6 +516,25 @@ describe('avvii successivi', () => {
   });
 });
 
+describe('versione del programma', () => {
+  it('la pagina e il flusso degli eventi dicono con quale build è in esecuzione il server', async () => {
+    const pages = join(base, 'web-build');
+    mkdirSync(pages);
+    writeFileSync(join(pages, 'index.html'), '<meta name="gitworkspaces-build" content="PAGE_BUILD">');
+    const build = '1.0.0+"<a>&$&';
+    const built = await startServer({ port: 0, webDir: pages, instance: { secret: 'a'.repeat(64), build, opened() {}, stop() {} } });
+    open.push(built);
+    const page = await (await api(built)).raw({ path: '/', token: false });
+    expect(page.body).toBe('<meta name="gitworkspaces-build" content="1.0.0+&#34;&#60;a&#62;&#38;$&#38;">');
+    const first = await (await api(built)).lines('/api/events', undefined, () => true);
+    expect(first).toEqual([{ type: 'alive', build }]);
+    // Senza build la pagina non ha nulla da confrontare.
+    const plain = await api(await start(pages));
+    expect((await plain.raw({ path: '/', token: false })).body).toBe('<meta name="gitworkspaces-build" content="">');
+    expect(await plain.lines('/api/events', undefined, () => true)).toEqual([{ type: 'alive' }]);
+  });
+});
+
 describe('scelta di una cartella', () => {
   it('dove non c\'è una finestra di sistema il pulsante non serve', async () => {
     expect((await client.get('/api/folder')).body).toEqual({ available: false });

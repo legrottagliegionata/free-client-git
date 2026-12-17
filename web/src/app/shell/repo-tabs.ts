@@ -24,23 +24,23 @@ const STEP = 0.7;
       <div class="scroller" role="presentation" cdkDropList cdkDropListOrientation="horizontal" (cdkDropListDropped)="drop($event)" #scroller
         [class.before]="hidden().before" [class.after]="hidden().after" (scroll)="measure()" (wheel)="wheel($event, scroller)">
         @for (tab of tabs(); track tab.id) {
-          <div class="tab" role="presentation" cdkDrag cdkDragLockAxis="x" [class.active]="tab.id === store.activeTab()" [appHint]="tab.hint" (auxclick)="middle($event, tab.id)">
-            <button type="button" role="tab" class="open" aria-controls="tab-panel" [id]="'tab-' + tab.id" [attr.data-repo]="tab.id" [attr.aria-label]="tab.label" [attr.aria-description]="tab.path"
+          <div class="tab" role="presentation" cdkDrag cdkDragLockAxis="x" [class.active]="tab.id === store.activeTab()" [class.cut]="tab.id === cut()" (auxclick)="middle($event, tab.id)">
+            <button type="button" role="tab" class="open" aria-controls="tab-panel" [id]="'tab-' + tab.id" [attr.data-repo]="tab.id" [appHint]="tab.hint" [attr.aria-label]="tab.label" [attr.aria-description]="tab.path"
               [attr.aria-selected]="tab.id === store.activeTab()" [tabindex]="tab.id === store.activeTab() ? 0 : -1"
               (click)="store.activate(tab.id)">
               <app-icon [name]="tab.worktree ? 'worktree' : 'repo'" />
               <span class="name">{{ tab.name }}</span>
               @if (tab.detail) { <span class="detail">{{ tab.detail }}</span> }
             </button>
-            <button type="button" class="button bare small close" tabindex="-1" [attr.aria-label]="'Chiudi ' + tab.name" (click)="close(tab.id)"><app-icon class="small" name="x" /></button>
+            <button type="button" class="button bare small close" tabindex="-1" [attr.aria-label]="'Chiudi ' + tab.name" appHint="Chiudi la tab" (click)="close(tab.id)"><app-icon class="small" name="x" /></button>
           </div>
         }
       </div>
     </div>
     @if (hidden().before || hidden().after) {
       <div class="arrows">
-        <button type="button" class="button bare small" tabindex="-1" aria-label="Tab precedenti" [attr.aria-disabled]="hidden().before ? null : true" (click)="slide(-1)"><app-icon name="left" /></button>
-        <button type="button" class="button bare small" tabindex="-1" aria-label="Tab successive" [attr.aria-disabled]="hidden().after ? null : true" (click)="slide(1)"><app-icon name="right" /></button>
+        <button type="button" class="button bare small" tabindex="-1" aria-label="Tab precedenti" appHint="Tab precedenti" [attr.aria-disabled]="hidden().before ? null : true" (click)="slide(-1)"><app-icon name="left" /></button>
+        <button type="button" class="button bare small" tabindex="-1" aria-label="Tab successive" appHint="Tab successive" [attr.aria-disabled]="hidden().after ? null : true" (click)="slide(1)"><app-icon name="right" /></button>
       </div>
     }
   `,
@@ -49,10 +49,9 @@ const STEP = 0.7;
     :host { display: flex; flex: none; align-items: center; gap: 4px; height: 38px; padding: 0 8px; background: var(--chrome); box-shadow: inset 0 -1px var(--line); }
     .tabs { display: flex; flex: 1; align-self: stretch; gap: 3px; min-width: 0; padding-left: 1px; }
     .scroller { display: flex; flex: 1; gap: 3px; min-width: 0; padding: 0 1px; overflow-x: auto; scroll-padding-inline: 36px; scrollbar-width: none; }
-    /* A sinistra la sfumatura copre del tutto la x della tab nascosta, che sembrerebbe quella della Panoramica. */
-    .scroller.before { mask-image: linear-gradient(to right, transparent 26px, #000 36px); }
-    .scroller.after { mask-image: linear-gradient(to left, transparent, #000 36px); }
-    .scroller.before.after { mask-image: linear-gradient(to right, transparent 26px, #000 36px calc(100% - 36px), transparent); }
+    .scroller.before { mask-image: linear-gradient(to right, transparent, black 36px); }
+    .scroller.after { mask-image: linear-gradient(to left, transparent, black 36px); }
+    .scroller.before.after { mask-image: linear-gradient(to right, transparent, black 36px calc(100% - 36px), transparent); }
     .tab { display: flex; flex: none; align-items: center; max-width: 280px; margin-top: 5px; border-radius: 8px 8px 0 0; color: var(--muted); }
     .tab:hover { background: var(--hover); color: var(--text); }
     .tab:is(.active, [aria-selected=true]) { background: var(--panel); color: var(--text); box-shadow: 0 0 0 1px var(--line), inset 0 2px var(--accent); clip-path: inset(-2px -2px 0); }
@@ -64,6 +63,9 @@ const STEP = 0.7;
     .name:not(:last-child) { flex: none; max-width: 140px; }
     .detail { overflow: hidden; color: var(--muted); font-weight: 400; text-overflow: ellipsis; }
     .close { width: 20px; height: 20px; margin-right: 6px; color: var(--faint); }
+    /* Di una tab che comincia fuori vista resterebbe la sola x, che sembrerebbe quella della Panoramica. */
+    .cut .close { visibility: hidden; }
+    .tab.cdk-drag-preview { background: var(--panel); color: var(--text); border-radius: var(--radius); }
     .arrows { display: flex; flex: none; }
   `,
   host: { '(window:resize)': 'reveal()' },
@@ -75,6 +77,8 @@ export class RepoTabs {
   private readonly scroller = viewChild.required<ElementRef<HTMLElement>>('scroller');
   /** Da che parte ci sono tab fuori vista. */
   protected readonly hidden = signal({ before: false, after: false }, { equal: (a, b) => a.before === b.before && a.after === b.after });
+
+  protected readonly cut = signal<RepoId | null>(null);
 
   protected readonly tabs = computed(() => {
     const repos = this.store.repos();
@@ -109,8 +113,11 @@ export class RepoTabs {
   }
 
   protected measure(): void {
-    const { scrollLeft, clientWidth, scrollWidth } = this.scroller().nativeElement;
+    const { scrollLeft, clientWidth, scrollWidth, offsetLeft, children } = this.scroller().nativeElement;
     this.hidden.set({ before: scrollLeft > 1, after: scrollLeft + clientWidth < scrollWidth - 1 });
+    const start = offsetLeft + scrollLeft;
+    const at = ([...children] as HTMLElement[]).findIndex((tab) => tab.offsetLeft < start - 1 && tab.offsetLeft + tab.offsetWidth > start);
+    this.cut.set(this.tabs()[at]?.id ?? null);
   }
 
   protected slide(by: 1 | -1): void {

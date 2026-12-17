@@ -80,6 +80,7 @@ interface Item { ws: Workspace; marks: Mark[]; label: string; hint: string }
     .name { overflow: hidden; text-overflow: ellipsis; }
     .tab:hover { background: var(--hover); color: var(--text); }
     .tab[aria-selected=true] { background: var(--panel); color: var(--text); box-shadow: var(--shadow), 0 0 0 1px var(--line); font-weight: 620; }
+    .tab.cdk-drag-preview { background: var(--panel); color: var(--text); }
     .more { width: 52px; gap: 5px; }
     .ruler { position: absolute; top: 0; left: 0; display: flex; gap: 4px; width: 0; height: 0; overflow: hidden; visibility: hidden; }
   `,

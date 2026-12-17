@@ -79,5 +79,5 @@ export function branchText(s: RepoStatus | undefined): string | null {
   return s.branch ?? `HEAD staccato${s.head ? ` su ${s.head.slice(0, 8)}` : ''}`;
 }
 
-/** Il branch senza il prefisso (feature/, hotfix/), dove lo spazio è poco e il nome intero si legge altrove. */
-export const shortBranch = (branch: string): string => branch.slice(branch.lastIndexOf('/') + 1) || branch;
+/** Il branch senza il prefisso fino alla prima barra (feature/, hotfix/), dove lo spazio è poco e il nome intero si legge altrove. */
+export const shortBranch = (branch: string): string => branch.slice(branch.indexOf('/') + 1) || branch;

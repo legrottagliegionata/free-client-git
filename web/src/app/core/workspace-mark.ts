@@ -1,10 +1,20 @@
-const COLORS = 8;
+/** Quanti sfondi --ws-N ci sono in styles.css. */
+export const COLORS = 8;
 
-/** Colore stabile di un workspace, ricavato dal suo identificativo: uno degli sfondi --ws-N. */
-export function colorOf(id: string): number {
-  let hash = 0;
-  for (const char of id) hash = (hash * 31 + char.codePointAt(0)!) >>> 0;
-  return hash % COLORS;
+/**
+ * Colore di ogni workspace: chi ne ha già uno lo tiene, gli altri prendono, nell'ordine dell'elenco, il primo libero.
+ * Finiti quelli liberi si riusa il meno usato.
+ */
+export function assignColors(before: ReadonlyMap<string, number>, ids: readonly string[]): Map<string, number> {
+  const colors = new Map(ids.flatMap((id) => { const color = before.get(id); return color === undefined ? [] : [[id, color] as const]; }));
+  const uses = Array.from({ length: COLORS }, (_, color) => [...colors.values()].filter((used) => used === color).length);
+  for (const id of ids) {
+    if (colors.has(id)) continue;
+    const color = uses.indexOf(Math.min(...uses));
+    colors.set(id, color);
+    uses[color]!++;
+  }
+  return colors;
 }
 
 /** Sigla di due caratteri: le iniziali delle prime due parole, oppure l'inizio dell'unica. */

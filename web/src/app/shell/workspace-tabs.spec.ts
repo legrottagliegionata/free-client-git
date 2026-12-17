@@ -39,6 +39,20 @@ describe('WorkspaceTabs', () => {
     expect([textOf(second!.querySelector('.name')), countersOf(second)]).toEqual(['w2', []]);
   });
 
+  it('i workspace hanno colori diversi, e ciascuno tiene il suo dopo uno spostamento e un nuovo avvio', async () => {
+    const api = new FakeApi();
+    for (const id of ['uno', 'due', 'tre', 'quattro', 'cinque', 'sei', 'sette', 'otto']) api.add(workspace(id));
+    const colors = (all: HTMLElement[]) => new Map(all.map((tab) => [tab.id, tab.querySelector('app-workspace-mark')!.getAttribute('data-color')]));
+    const page = await render(WorkspaceTabs, api);
+    const before = colors(page.all('[role=tab]'));
+    expect(new Set(before.values()).size).toBe(8);
+    await page.store.moveWorkspace('otto', 'uno');
+    await vi.waitFor(() => expect(api.saved['colors']).toBeDefined());
+    const again = await render(WorkspaceTabs, api);
+    expect(again.all('[role=tab]')[0]!.id).toBe('ws-otto');
+    expect(colors(again.all('[role=tab]'))).toEqual(before);
+  });
+
   it('le frecce spostano il fuoco tra le macrotab, una sola è raggiungibile con Tab', async () => {
     const api = new FakeApi();
     for (const id of ['w1', 'w2', 'w3']) api.add(workspace(id));

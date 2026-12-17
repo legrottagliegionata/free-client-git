@@ -1,15 +1,19 @@
-import { Component, computed, input } from '@angular/core';
+import { Component, computed, inject, input } from '@angular/core';
 import type { Workspace } from '../../../../shared/api';
-import { colorOf, initialsOf } from '../core/workspace-mark';
+import { Store } from '../core/store';
+import { initialsOf } from '../core/workspace-mark';
 
 /** Quadratino con la sigla di un workspace; il nome si legge accanto. */
 @Component({
   selector: 'app-workspace-mark',
   template: `{{ initials() }}`,
-  host: { class: 'mark', 'aria-hidden': 'true', '[attr.data-color]': 'color()' },
+  host: { class: 'mark', 'aria-hidden': 'true', '[attr.data-color]': 'shade()' },
 })
 export class WorkspaceMark {
+  private readonly store = inject(Store);
   readonly workspace = input.required<Pick<Workspace, 'id' | 'name'>>();
-  protected readonly color = computed(() => colorOf(this.workspace().id));
+  /** Solo per un workspace che non c'è ancora: gli altri hanno il proprio. */
+  readonly color = input<number>();
+  protected readonly shade = computed(() => this.color() ?? this.store.colors().get(this.workspace().id) ?? 0);
   protected readonly initials = computed(() => initialsOf(this.workspace().name));
 }

@@ -1,3 +1,5 @@
+import { By } from '@angular/platform-browser';
+import { Hint } from '../ui/hint';
 import { FakeApi, repo, status, workspace } from '../testing/fake-api';
 import { cleanup, render, textOf } from '../testing/render';
 import { RepoTabs } from './repo-tabs';
@@ -82,9 +84,21 @@ describe('RepoTabs', () => {
     await page.settle();
     expect(arrows().map((b) => b.getAttribute('aria-disabled'))).toEqual(['true', null]);
     expect(scroller.className).toContain('after');
+    const hinted = page.fixture.debugElement.queryAll(By.directive(Hint)).map((d) => d.nativeElement as HTMLElement);
+    expect(page.all('.button.bare').filter((button) => !hinted.includes(button))).toEqual([]);
     await page.click(arrows()[1]!);
     expect(left).toBe(200);
     expect(arrows().map((b) => b.getAttribute('aria-disabled'))).toEqual([null, 'true']);
+  });
+
+  it('di una tab che comincia fuori vista non resta la x, che sembrerebbe quella della Panoramica', async () => {
+    const page = await render(RepoTabs, api);
+    const scroller = page.all('.scroller')[0]!;
+    Object.defineProperties(scroller, { scrollLeft: { value: 70 }, clientWidth: { value: 300 }, scrollWidth: { value: 500 }, offsetLeft: { value: 40 } });
+    page.all('.scroller .tab').forEach((tab, n) => Object.defineProperties(tab, { offsetLeft: { value: 40 + n * 100 }, offsetWidth: { value: 97 } }));
+    scroller.dispatchEvent(new Event('scroll'));
+    await page.settle();
+    expect(page.all('.scroller .tab').map((tab) => tab.classList.contains('cut'))).toEqual([true, false, false, false]);
   });
 
   it('la barra laterale si chiude e si riapre', async () => {
