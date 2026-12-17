@@ -14,7 +14,7 @@ import { BranchMenu } from './branch-menu';
 import { FORCE_DIALOG, ForcePushDialog } from './force-push-dialog';
 import { NEW_BRANCH_DIALOG, NewBranch } from './new-branch';
 import { busyReason } from './op-words';
-import { ownersOf, pullState, pushState, type PushState } from './push-state';
+import { pullState, pushState, type PushState } from './push-state';
 import type { RepoView } from './repo-view';
 
 let bars = 0;
@@ -87,8 +87,9 @@ export class RepoActions {
     const where = push?.destination;
     switch (push?.kind) {
       case 'publish': return push.recreates ? `Crea di nuovo ${where}, che è stato eliminato dal remoto` : `Crea ${where} sul remoto e lo segue`;
-      case 'force': return `${where} ha ${this.view().outgoing.value()?.integrated ? 'la versione precedente degli stessi commit' : 'tuoi commit che il branch non ha'}\nPrima di sostituirli vedi che cosa cambia`;
-      case 'diverged': return `${where} ha commit di ${ownersOf(this.view().outgoing.value()!)} che il tuo branch non ha`;
+      case 'force': return `${where} ha la versione precedente degli stessi commit\nPrima di sostituirla vedi che cosa cambia`;
+      case 'diverged': return `${where} ha commit che il tuo branch non ha`;
+      case 'rewritten': return `${where} è stato riscritto e il tuo branch è rimasto indietro: non c’è nulla di nuovo da inviare`;
       default: return `Invia a ${where}`;
     }
   });
@@ -106,7 +107,7 @@ export class RepoActions {
     const [push, status] = [this.pushes(), this.status()];
     if (this.pushing() || this.reading() || !push || !status?.branch || !status.head || this.dialog.openDialogs.length) return;
     if (push.kind === 'force') { this.force(); return; }
-    if (push.kind === 'diverged') { this.explain.emit(); return; }
+    if (push.kind === 'diverged' || push.kind === 'rewritten') { this.explain.emit(); return; }
     // Ciò che si conferma è ciò che si vede adesso: se intanto il branch si muove, il server si ferma.
     const operation: Operation = { op: 'push', ref: `refs/heads/${status.branch}`, sha: status.head, ...(push.destination ? { destination: push.destination } : {}) };
     if (push.shielded && !await this.confirmDirect(push, status)) return;

@@ -51,10 +51,13 @@ export interface DiffView { digest: string; binary: boolean; truncated: boolean;
   header: string; hunks: { header: string; lines: string[] }[] }
 /** Che cosa cambierebbe sul remoto con un push del branch, secondo l'ultimo fetch. commits: quelli che un push forzato toglierebbe. */
 export interface Replaced {
-  remoteSha: string; integrated: boolean;       // integrated: il commit remoto è già passato dal branch locale
-  commits: (Commit & { other?: string })[];      // other: di chi è il lavoro che si perderebbe, se non è dell'utente
+  remoteSha: string;
+  integrated: boolean;                           // tutti quei commit sono già stati nel branch locale
+  commits: (Commit & { lost?: { name: string; email: string } })[]; // lost: di chi è il lavoro che si perderebbe, se non è dell'utente
   sha: string; added: Commit[];                  // il branch locale, e i suoi commit che il remoto non ha
-  total: { added: number; replaced: number; others: number }; // gli elenchi hanno al massimo 100 voci
+  /** Gli elenchi hanno al massimo 100 voci. others: quelli con lost; own: gli altri scritti dall'utente; unsent: tra gli added, quelli che il remoto non ha mai avuto. */
+  total: { added: number; replaced: number; others: number; own: number; unsent: number };
+  you: string | null;                            // l'indirizzo dell'utente in questo repository
   destination: string;                           // dove andrebbe il push: "origin/x"
 }
 /** Com'era un file quando l'utente lo ha scelto: l'impronta delle differenze che vedeva, o il segno che ne dava l'elenco. old: si muove con lui. */

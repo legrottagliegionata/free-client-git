@@ -14,7 +14,7 @@ import { FileDiff } from './file-diff';
 import { Graph } from './graph';
 import { JobOutput } from './job-output';
 import { PendingBanner } from './pending-banner';
-import { ownersOf, pushState } from './push-state';
+import { pushState, whyNotSent } from './push-state';
 import { RepoActions } from './repo-actions';
 import { RepoViews, type Panel } from './repo-view';
 
@@ -38,8 +38,8 @@ const within = (value: number, min: number, max: number) => Math.max(min, Math.m
     <div class="work" #work>
       <div class="left">
         @if (status(); as it) { @if (it.pending) { <app-pending-banner [view]="view()" [status]="it" (message)="toMessage()" /> } }
-        @if (strangers(); as text) {
-          <div class="strangers" role="alert"><app-icon name="warn" /><p>{{ text }}</p><button type="button" class="button small" (click)="actions().force()">Push forzato…</button>
+        @if (strangers(); as it) {
+          <div class="strangers" role="alert"><app-icon name="warn" /><p>{{ it.text }}@if (it.command) { <code>{{ it.command }}</code> }</p>@if (!it.command) { <button type="button" class="button small" (click)="actions().force()">Push forzato…</button> }
             <button type="button" class="button bare small" aria-label="Chiudi l’avviso" appHint="Chiudi" (click)="explained.set('')"><app-icon class="small" name="x" /></button></div>
         }
         @if (top(); as run) { <app-job-output class="flat" [run]="run" (again)="actions().again($event)" /> }
@@ -62,6 +62,7 @@ const within = (value: number, min: number, max: number) => Math.max(min, Math.m
     .bar { flex: none; min-width: 0; }
     .strangers { display: flex; flex: none; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; border-bottom: 1px solid color-mix(in srgb, var(--mod) 30%, transparent); background: var(--mod-bg); font-size: 12px; }
     .strangers p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .strangers code { margin-left: .5em; font: 11.5px var(--mono); user-select: all; }
     .strangers > app-icon { align-self: flex-start; margin-top: 4px; color: var(--mod); }
     .work { display: flex; flex: 1; min-height: 0; }
     .left { display: flex; flex: 1; flex-direction: column; min-width: 0; }
@@ -101,11 +102,9 @@ export class RepoTab {
   protected readonly explained = signal('');
   protected readonly strangers = computed(() => {
     const [status, plan] = [this.status(), this.view().outgoing.value()];
-    if (!status || !plan || this.explained() !== this.situation() || pushState(status, this.branch(), plan).kind !== 'diverged') return '';
-    const { others } = plan.total;
-    const what = `${others === 1 ? 'un' : others} commit di ${ownersOf(plan)} che il tuo branch non ha`;
-    const how = others === 1 ? 'riportalo nel tuo branch, oppure sostituiscilo apposta' : 'riportali nel tuo branch, oppure sostituiscili apposta';
-    return `${plan.destination} ha ${what}. Il push non è partito: prima ${how}.`;
+    if (!status || !plan || this.explained() !== this.situation()) return null;
+    const { kind } = pushState(status, this.branch(), plan);
+    return kind === 'diverged' || kind === 'rewritten' ? whyNotSent(plan, kind) : null;
   });
   /** Di che cosa serve sapere i commit: solo se c'è da scegliere o da confermare. */
   private readonly toSend = computed(() => {

@@ -93,7 +93,7 @@ export class FakeApi implements Shape {
   cutRun = false;
   /** Segno del contenuto di un file nella cartella: cambiarlo è come scriverci, e non dà eventi. */
   works = new Map<string, string>();
-  replacedBy = new Map<string, Partial<Replaced>>();
+  replacedBy = new Map<string, Partial<Omit<Replaced, 'total'>> & { total?: Partial<Replaced['total']> }>();
   /** Repository indicati da ogni lettura dello stato che non è di tutti. */
   statusReads: { full: string[]; shared: string[] }[] = [];
   /** Repository indicati da ogni lettura dei ticket; null: tutti. */
@@ -205,7 +205,7 @@ export class FakeApi implements Shape {
   async replaced(_ws: string, _repo: string, ref: string): Promise<Replaced> {
     await this.enter('replaced');
     const name = ref.replace('refs/heads/', '');
-    return structuredClone({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, sha: 'a'.repeat(40), added: [], total: { added: 0, replaced: 0, others: 0 }, destination: `origin/${name}`, ...this.replacedBy.get(ref) });
+    return structuredClone({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, sha: 'a'.repeat(40), added: [], destination: `origin/${name}`, you: 'anna@example.com', ...this.replacedBy.get(ref), total: { added: 0, replaced: 0, others: 0, own: 0, unsent: 1, ...this.replacedBy.get(ref)?.total } });
   }
   async *run(ws: string, repo: string, operation: Operation): AsyncGenerator<JobLine, void, undefined> {
     this.operations.push(structuredClone({ repo, operation }));

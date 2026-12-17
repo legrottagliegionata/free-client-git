@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { JobLine, Replaced, Workspace } from '../shared/api';
 import { startServer } from '../server/http/server';
-import { readReplaced } from '../server/git/read';
+import { readReplaced } from '../server/git/replaced';
 import { repoId } from '../server/workspace/discover';
 import { saveWorkspaces } from '../server/workspace/config';
 import { api, type Api } from './api';
@@ -645,7 +645,7 @@ describe('push', () => {
   });
 
   describe('push normale dopo aver riscritto commit già inviati', () => {
-    const FORCE = /ha ancora la versione precedente dei tuoi commit: un push forzato la sostituisce/;
+    const FORCE = /ha ancora la versione precedente degli stessi commit: un push forzato la sostituisce/;
     /** Branch già inviato il cui ultimo commit è stato poi corretto in locale. */
     async function amended(branch: string, opts: { follow: boolean }): Promise<{ repo: TestRepo; old: string }> {
       const repo = await withDevelop();
@@ -1284,8 +1284,28 @@ describe('commit sostituiti da un push forzato', () => {
   describe('di chi sono i commit sostituiti', () => {
     const REF = 'refs/heads/feature/S3-4-d';
     const ask = async (repo: TestRepo) => (await client.get(`/api/replaced?ws=w1&repo=${await repoId(repo.path)}&ref=${REF}`)).body as Replaced;
-    const brief = (r: Replaced) => ({ commits: r.commits.map((c) => `${c.subject}${c.other ? ' *' : ''}`), others: r.total.others });
+    const brief = (r: Replaced) => ({ commits: r.commits.map((c) => `${c.subject}${c.lost ? ' *' : ''}`), others: r.total.others });
     const marco = ['-c', 'user.name=Marco', '-c', 'user.email=marco@example.com'];
+
+    /** Altrove qualcuno corregge quel commit aggiungendo un file, e lo invia: autore, data e titolo restano uguali, e da qui non passa. */
+    function rewriteElsewhere(repo: TestRepo, old: string, by: { name: string; email: string }): string {
+      repo.write('in-piu.txt', 'due ore di lavoro\n');
+      repo.git('add', '-A');
+      const tree = repo.git('write-tree').trim();
+      repo.git('reset', '-q', '--hard');
+      const [name, email, date, parent, subject] = repo.git('show', '-s', '--format=%an%n%ae%n%at%n%P%n%s', old).trim().split('\n') as [string, string, string, string, string];
+      const env = { ...process.env, GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: `${date} +0000`, GIT_COMMITTER_NAME: by.name, GIT_COMMITTER_EMAIL: by.email };
+      const again = execFileSync('git', ['commit-tree', tree, '-p', parent, '-m', subject], { cwd: repo.path, env, encoding: 'utf8' }).trim();
+      repo.git('push', '-q', '--force', 'origin', `${again}:${REF}`);
+      return again;
+    }
+    const COLLEAGUE = { name: 'Collega', email: 'c@example.com' };
+    async function amendedByColleague() {
+      const { repo } = await shared();
+      const theirs = colleague(repo, 'feature/S3-4-d');
+      repo.git('pull', '-q', '--ff-only');
+      return { repo, theirs, again: rewriteElsewhere(repo, theirs, COLLEAGUE) };
+    }
 
     it('un commit di un altro, già ricevuto e poi tolto, resta suo: prima sembrava la versione precedente dei propri', async () => {
       const { repo } = await shared();
@@ -1346,15 +1366,129 @@ describe('commit sostituiti da un push forzato', () => {
     });
 
     it('un proprio commit che un altro ha riscritto sul remoto contiene il suo lavoro', async () => {
-      const { repo } = await shared();
-      repo.write('di-marco.txt', 'm\n');
+      const { repo, old } = await shared();
+      rewriteElsewhere(repo, old, { name: 'Marco', email: 'marco@example.com' });
+      repo.write('mio.txt', 'x\n');
       repo.git('add', '-A');
-      repo.git(...marco, 'commit', '-q', '--amend', '--no-edit');
-      repo.git('push', '-q', '--force');
-      repo.git('reset', '-q', '--hard', 'HEAD@{1}');
-      repo.git('commit', '-q', '--amend', '-m', 'mio');
+      repo.git('commit', '-q', '--amend', '--no-edit');
       const found = await ask(repo);
-      expect([brief(found), found.commits[0]!.other]).toEqual([{ commits: ['mio *'], others: 1 }, 'Marco']);
+      expect([brief(found), found.commits[0]!.lost, found.integrated]).toEqual([{ commits: ['mio *'], others: 1 }, { name: 'Marco', email: 'marco@example.com' }, false]);
+    });
+
+    it('un collega che corregge il proprio commit aggiungendo lavoro: la versione nuova non è mai passata da qui, e si perderebbe', async () => {
+      const { repo, again } = await amendedByColleague();
+      repo.commit('mio M');
+      const found = await ask(repo);
+      expect([brief(found), found.remoteSha, found.integrated]).toEqual([{ commits: ['del collega *'], others: 1 }, again, false]);
+      expect(found.commits[0]!.lost).toEqual(COLLEAGUE);
+      expect(found.total).toEqual({ added: 2, replaced: 1, others: 1, own: 0, unsent: 1 });
+      expect(found.you).toBe('prova@example.com');
+    });
+
+    it('senza commit propri da inviare lo si sa: il remoto è stato riscritto, qui c\'è solo ciò che aveva già', async () => {
+      const { repo } = await amendedByColleague();
+      expect((await ask(repo)).total).toEqual({ added: 1, replaced: 1, others: 1, own: 0, unsent: 0 });
+      // Anche se il branch remoto è arrivato con un clone, di cui non resta scritto nulla.
+      repo.git('reflog', 'expire', '--expire=all', '--all');
+      expect((await ask(repo)).total.unsent).toBe(0);
+    });
+
+    it('i propri commit già stati sul remoto e poi riscritti da un collega non sono da inviare; uno corretto qui sì', async () => {
+      const { repo, old } = await shared();
+      repo.git(...marco, 'commit', '-q', '--amend', '-m', 'riscritto da Marco');
+      repo.git('push', '-q', '--force');
+      repo.git('reset', '-q', '--hard', old);
+      expect((await ask(repo)).total.unsent).toBe(0);
+      repo.git('commit', '-q', '--amend', '-m', 'corretto qui');
+      expect((await ask(repo)).total.unsent).toBe(1);
+    });
+
+    it('ciò che si è corretto qui con un altro proprio indirizzo è da inviare, anche se autore, data e titolo sono gli stessi', async () => {
+      const { repo } = await shared();
+      const home = ['-c', 'user.name=Prova', '-c', 'user.email=casa@example.com'];
+      repo.write('mio.txt', 'uno\n');
+      repo.git('add', '-A');
+      repo.git(...home, 'commit', '-q', '-m', 'da casa');
+      repo.git('push', '-q');
+      repo.write('mio.txt', 'uno e due\n');
+      repo.git('add', '-A');
+      repo.git(...home, 'commit', '-q', '--amend', '--no-edit');
+      expect((await ask(repo)).total).toMatchObject({ added: 1, replaced: 1, unsent: 1 });
+    });
+
+    it('in un clone si sa dov\'era il branch remoto prima che lo riscrivessero', async () => {
+      const { repo } = await shared();
+      const theirs = colleague(repo, 'feature/S3-4-d');
+      const dir = join(base, `clone-${++clones}`);
+      execFileSync('git', ['clone', '-q', '--branch', 'feature/S3-4-d', repo.remote!, dir], { stdio: 'ignore' });
+      repo.git('fetch', '-q');
+      rewriteElsewhere(repo, theirs, COLLEAGUE);
+      execFileSync('git', ['fetch', '-q'], { cwd: dir });
+      const found = await readReplaced(dir, REF);
+      expect([found.total.unsent, found.total.others, found.integrated]).toEqual([0, 1, false]);
+    });
+
+    it('si guarda ogni commit del remoto, non solo l\'ultimo: basta che il branch li abbia avuti, anche senza essersi fermato lì', async () => {
+      const { repo } = await shared();
+      const first = colleague(repo, 'feature/S3-4-d');
+      const second = colleague(repo, 'feature/S3-4-d');
+      repo.git('pull', '-q', '--ff-only');
+      repo.commit('sopra');
+      repo.git('push', '-q', 'origin', `+${first}:${REF}`);
+      repo.git('reset', '-q', '--hard', 'HEAD~3');
+      repo.commit('mio nuovo');
+      expect((await ask(repo)).integrated).toBe(true);
+      const third = colleague(repo, 'feature/S3-4-d');
+      repo.git('fetch', '-q');
+      const found = await ask(repo);
+      expect([found.integrated, found.remoteSha, found.commits.map((c) => c.sha)]).toEqual([false, third, [third, first]]);
+      expect(second).not.toBe(first);
+    });
+
+    it('due commit con lo stesso autore, secondo e titolo sono due: se qui ne resta uno, l\'altro si perde', async () => {
+      const { repo } = await shared();
+      const twin = (file: string) => {
+        repo.write(file, `${file}\n`);
+        repo.git('add', '-A');
+        repo.git(...marco, 'commit', '-q', '-m', 'wip', '--date=@1700000000 +0000');
+      };
+      twin('uno.txt');
+      twin('due.txt');
+      repo.git('push', '-q');
+      repo.git('reset', '-q', '--hard', 'HEAD~2');
+      repo.git('cherry-pick', 'origin/feature/S3-4-d~1');
+      repo.write('ritocco.txt', 'r\n');
+      repo.git('add', '-A');
+      repo.git('commit', '-q', '--amend', '--no-edit');
+      expect(brief(await ask(repo)).others).toBe(1);
+      repo.git('cherry-pick', 'origin/feature/S3-4-d');
+      expect(brief(await ask(repo)).others).toBe(0);
+    });
+
+    it('un push normale rifiutato propone quello forzato solo se non si perde il lavoro di nessuno', async () => {
+      const refused = async (repo: TestRepo) => {
+        const end = await result(repo, { op: 'push', ref: REF, sha: sha(repo) });
+        expect(end).toMatchObject({ ok: false, code: 'rejected' });
+        return end.message;
+      };
+      const mine = await shared();
+      mine.repo.git('commit', '-q', '--amend', '-m', 'corretto');
+      expect(await refused(mine.repo)).toContain('versione precedente degli stessi commit: un push forzato la sostituisce');
+      const { repo } = await amendedByColleague();
+      repo.commit('mio M');
+      expect(await refused(repo)).toContain('contiene commit che qui mancano');
+      // Ricevuto e poi tolto: è passato da qui, ma è di un altro.
+      const dropped = await shared();
+      colleague(dropped.repo, 'feature/S3-4-d');
+      dropped.repo.git('pull', '-q', '--ff-only');
+      dropped.repo.git('reset', '-q', '--hard', 'HEAD~1');
+      dropped.repo.commit('mio secondo');
+      expect(await refused(dropped.repo)).toContain('contiene commit che qui mancano');
+      // Un commit che qui non è nemmeno arrivato.
+      const unknown = await shared();
+      colleague(unknown.repo, 'feature/S3-4-d');
+      unknown.repo.commit('mio');
+      expect(await refused(unknown.repo)).toContain('contiene commit che qui mancano');
     });
 
     it('senza un\'identità configurata sono tutti di altri; e si contano anche oltre i 100 elencati', async () => {
@@ -1363,7 +1497,7 @@ describe('commit sostituiti da un push forzato', () => {
       for (let i = 0; i < 103; i++) tip = repo.git(...marco, 'commit-tree', `${tip}^{tree}`, '-p', tip, '-m', `c${i}`).trim();
       repo.git('push', '-q', 'origin', `${tip}:${REF}`);
       const many = await ask(repo);
-      expect([many.commits.length, many.total]).toEqual([100, { added: 0, replaced: 103, others: 103 }]);
+      expect([many.commits.length, many.total]).toEqual([100, { added: 0, replaced: 103, others: 103, own: 0, unsent: 0 }]);
       repo.git('push', '-q', '--force', 'origin', `${sha(repo)}:${REF}`);
       repo.write('altro.txt', 'x\n');
       repo.git('add', '-A');
@@ -1383,7 +1517,7 @@ describe('commit sostituiti da un push forzato', () => {
     const found = await readReplaced(repo.path, 'refs/heads/feature/S3-4-d');
     expect(found.remoteSha).toBe(tip);
     expect(found.commits).toHaveLength(100);
-    expect(found.total).toEqual({ added: 0, replaced: 105, others: 0 });
+    expect(found.total).toEqual({ added: 0, replaced: 105, others: 0, own: 105, unsent: 0 });
     expect(found.integrated).toBe(false);
   });
 

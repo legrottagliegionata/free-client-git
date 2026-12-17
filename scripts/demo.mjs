@@ -65,6 +65,19 @@ function repository(path, { remote = true, main = 'develop', commits = 4 } = {})
     },
     /** Come receive, ma con il nome di chi li ha fatti. */
     receiveFrom(name, branch, ...messages) { signer = as(name); try { repo.receive(branch, ...messages); } finally { signer = {}; } },
+    /** Una persona corregge il proprio ultimo commit sul remoto, aggiungendo un file. */
+    amendFrom(name, branch, file) {
+      signer = as(name);
+      try {
+        const other = mkdtempSync(join(base, 'collega-'));
+        git(other, 'clone', '-q', '-b', branch, repo.remote, '.');
+        writeFileSync(join(other, file), `// ${file}\n`);
+        git(other, 'add', '-A');
+        git(other, 'commit', '--amend', '--no-edit');
+        git(other, 'push', '--force');
+        git(dir, 'fetch');
+      } finally { signer = {}; }
+    },
     /** Git esegue questo prima di ogni commit fatto qui. */
     beforeCommit(script) { const hook = join(dir, '.git', 'hooks', 'pre-commit'); mkdirSync(dirname(hook), { recursive: true }); writeFileSync(hook, `#!/bin/sh\n${script}\n`); chmodSync(hook, 0o755); },
     /** Un branch di altri: sul remoto c'è, qui no. */
@@ -257,6 +270,12 @@ function createWork() {
   diverged.receiveFrom('Marco Riva', 'feature/PIA-743-stampe', 'PIA-743 margini della pagina', 'PIA-743 numeri di pagina');
   diverged.receiveFrom('Sara Conti', 'feature/PIA-743-stampe', 'PIA-743 corregge le etichette');
   diverged.commit('PIA-743 anteprima della stampa');
+
+  // Un collega ha corretto il proprio commit, che qui c'è ancora come prima: non c'è nulla di nuovo da inviare.
+  const behind = work('riscritto-da-altri', 'feature/PIA-749-avvisi', 'PIA-749 testo degli avvisi');
+  behind.receiveFrom('Marco Riva', 'feature/PIA-749-avvisi', 'PIA-749 avvisi in coda');
+  behind.git('merge', '--ff-only', '@{upstream}');
+  behind.amendFrom('Marco Riva', 'feature/PIA-749-avvisi', 'coda.ts');
 
   const direct = repository('prove/branch-protetto');
   direct.commit('Aggiorna il registro delle modifiche');

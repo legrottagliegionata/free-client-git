@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, open, readFile, readlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Commit, CommitDetail, CommitFile, DiffView, FileChange, Pending, Replaced, Seen, Signature } from '../../shared/api';
+import type { Commit, CommitDetail, CommitFile, DiffView, FileChange, Pending, Seen, Signature } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
 import { remember, workMark } from './marks';
 import { git, GitError } from './run';
@@ -173,72 +173,6 @@ export async function readLog(path: string, q: { ref: string | null; skip: numbe
     });
   }
   return { commits: commits.slice(0, q.limit), more: commits.length > q.limit };
-}
-
-const MAX_REPLACED = 100;
-
-/** Il commit è già stato la punta del branch locale. Senza reflog non si può dire: vale come mai passato. */
-export async function wasTipOf(path: string, ref: string, sha: string): Promise<boolean> {
-  try { return (await git(path, ['log', '-g', '--format=%H', '--end-of-options', ref, '--'])).split('\n').includes(sha); } catch { return false; }
-}
-
-/** Gli indirizzi con cui git firmerebbe adesso un commit; nessuno, se non sono configurati. */
-async function ownEmails(path: string): Promise<Set<string>> {
-  const found = await Promise.all(['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT'].map((name) => git(path, ['var', name]).then((text) => /<([^>]*)>/.exec(text)?.[1]?.toLowerCase(), () => undefined)));
-  return new Set(found.filter((email): email is string => !!email));
-}
-
-/**
- * Tra i commit che il remoto perderebbe, quelli con lavoro di altri. Uno è proprio se l'utente ne è autore e committer: un proprio
- * commit riscritto da un altro contiene anche il suo lavoro. Quello di un altro non si perde se il branch locale ha lo stesso
- * cambiamento dello stesso autore: con lo stesso contenuto, o con la stessa data e lo stesso titolo, come dopo un rebase.
- */
-async function readOwners(path: string, local: string, remote: string): Promise<{ others: Map<string, string>; total: Replaced['total'] }> {
-  const [own, out] = await Promise.all([ownEmails(path), git(path, [
-    'log', '-z', '--left-right', '--no-color', '--encoding=UTF-8', '--format=tformat:%H%x00%m%x00%ae%x00%ce%x00%at%x00%s%x00%an%x00%cn', `${local}...${remote}`, '--',
-  ])]);
-  const t = out.split('\0');
-  const all = [];
-  for (let i = 0; i + 7 < t.length; i += 8) {
-    const [sha, side, author, committer, date, subject, authorName, committerName] = t.slice(i, i + 8) as [string, string, string, string, string, string, string, string];
-    all.push({ sha, ours: side === '<', author: author.toLowerCase(), committer: committer.toLowerCase(), work: [author.toLowerCase(), date, subject].join('\0'), name: own.has(author.toLowerCase()) ? committerName || committer : authorName || author });
-  }
-  const [added, replaced] = [all.filter((c) => c.ours), all.filter((c) => !c.ours)];
-  const works = new Set(added.map((c) => c.work));
-  const suspects = replaced.filter((c) => {
-    if (own.has(c.author) && own.has(c.committer)) return false;
-    // Riscritto da qualcuno che non è né l'autore né l'utente: data e titolo sono rimasti, il contenuto forse no.
-    return (c.committer !== c.author && !own.has(c.committer)) || !works.has(c.work);
-  });
-  const same = suspects.length && added.length ? await samePatch(path, local, remote) : new Map<string, string>();
-  const kept = new Set(added.filter((c) => same.has(c.sha)).map((c) => `${c.author} ${same.get(c.sha)}`));
-  const others = suspects.filter((c) => !kept.has(`${c.author} ${same.get(c.sha)}`));
-  return { others: new Map(others.map((c) => [c.sha, c.name])), total: { added: added.length, replaced: replaced.length, others: others.length } };
-}
-
-/** I commit che hanno un gemello dall'altra parte, con l'impronta del loro cambiamento. */
-async function samePatch(path: string, local: string, remote: string): Promise<Map<string, string>> {
-  const twins = (await git(path, ['rev-list', '--left-right', '--cherry-mark', `${local}...${remote}`])).split('\n').filter((line) => line.startsWith('='));
-  if (!twins.length) return new Map();
-  const patches = await git(path, ['diff-tree', '--stdin', '-p', '--root', '--no-ext-diff', '--no-textconv', '--no-color'], { input: `${twins.map((line) => line.slice(1)).join('\n')}\n` });
-  return new Map((await git(path, ['patch-id', '--stable'], { input: patches })).split('\n').filter(Boolean).map((line) => { const [id, sha] = line.split(' '); return [sha!, id!]; }));
-}
-
-/**
- * Commit che un push forzato del branch toglierebbe dal remoto, e quelli che vi porterebbe, secondo l'ultimo fetch.
- * integrated: il commit remoto è già passato dal branch locale.
- */
-export async function readReplaced(path: string, ref: string): Promise<Omit<Replaced, 'destination'>> {
-  const refs = await readRefs(path);
-  const local = ref.startsWith('refs/heads/') ? refs.find((r) => r.ref === ref) : undefined;
-  if (!local) throw new GitError('invalid', 'Il branch indicato non esiste');
-  const remote = local.upstream?.startsWith('refs/remotes/') ? refs.find((r) => r.ref === local.upstream) : undefined;
-  if (!remote) throw new GitError('invalid', 'Il branch non segue un branch remoto esistente');
-  const only = async (of: string, not: string) => (await readLog(path, { ref: `${not}..${of}`, skip: 0, limit: MAX_REPLACED })).commits;
-  const [listed, added, { others, total }] = await Promise.all([only(remote.sha, local.sha), only(local.sha, remote.sha), readOwners(path, local.sha, remote.sha)]);
-  const commits = listed.map((c) => (others.has(c.sha) ? { ...c, other: others.get(c.sha)! } : c));
-  const integrated = commits.length === 0 || await wasTipOf(path, ref, remote.sha);
-  return { remoteSha: remote.sha, commits, integrated, sha: local.sha, added, total };
 }
 
 // Opzioni che rendono l'output indipendente dalla configurazione dell'utente e impediscono di scrivere l'index.

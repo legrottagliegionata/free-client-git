@@ -102,6 +102,7 @@ const forcing = async (page, name) => {
   await page.until(() => document.querySelector('.dialog section li'));
   await read(page);
 };
+const rewritten = async (page) => { await work(page, 'riscritto-da-altri'); await button(page, 'app-repo-actions', 'Push'); await page.until(() => document.querySelector('.strangers code')); await settled(page); };
 const cache = async (page) => {
   await home(page);
   for (const name of ['piattaforma-cache', 'portal in clienti', 'piattaforma-ui']) await page.click(row(name));
@@ -238,6 +239,8 @@ const SCENES = [
     await outcome(page);
   } },
   { name: 'push-diverged', server: 'graph', run: async (page) => { await work(page, 'divergente'); await button(page, 'app-repo-actions', 'Push'); await page.until(() => document.querySelector('.strangers')); } },
+  { name: 'push-rewritten', server: 'graph', run: rewritten },
+  { name: 'push-rewritten-dark', server: 'graph', dark: true, run: rewritten },
   { name: 'force-push', server: 'graph', run: (page) => forcing(page, 'corretto-dopo-il-push') },
   { name: 'force-push-dark', server: 'graph', dark: true, run: (page) => forcing(page, 'corretto-dopo-il-push') },
   { name: 'force-push-others', server: 'graph', run: (page) => forcing(page, 'divergente') },

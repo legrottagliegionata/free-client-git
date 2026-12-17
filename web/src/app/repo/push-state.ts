@@ -8,8 +8,11 @@ const PROTECTED = new Set(['develop', 'master', 'main']);
 export const isShielded = (name: string, integration: string | null): boolean => PROTECTED.has(name) || (integration !== null && shortRef(integration) === name);
 
 export interface PushState {
-  /** diverged: sul remoto c'è lavoro di altri che il branch non ha; premendo si spiega, e non parte nulla. */
-  kind: 'push' | 'publish' | 'force' | 'diverged';
+  /**
+   * force: tutto ciò che il remoto perderebbe è già stato nel branch, e non è lavoro di altri. Altrimenti premendo si spiega, e non
+   * parte nulla: diverged se qui c'è qualcosa da inviare, rewritten se il remoto è stato riscritto e il branch è solo rimasto indietro.
+   */
+  kind: 'push' | 'publish' | 'force' | 'diverged' | 'rewritten';
   label: string; count: number;
   /** Perché non si può premere. */
   why: string | null;
@@ -51,14 +54,31 @@ export function pushState(status: RepoStatus, info: BranchInfo | undefined, repl
   if (!behind) return known;
   if (shielded) return { ...known, kind: 'force', label: 'Push forzato…', count: 0, why: `Su ${isShielded(target, integration) ? target : branch} il push forzato non è permesso: riporta qui i commit del remoto, oppure sposta i tuoi su un altro branch` };
   if (replaced === null || replaced.sha !== status.head) return { ...known, why: 'Controllo che cosa c’è sul remoto' };
-  return replaced.total.others === 0 ? { ...known, kind: 'force', label: 'Push forzato…', count: 0 } : { ...known, kind: 'diverged' };
+  if (replaced.total.unsent === 0) return { ...known, kind: 'rewritten', count: 0 };
+  return replaced.integrated && replaced.total.others === 0 ? { ...known, kind: 'force', label: 'Push forzato…', count: 0 } : { ...known, kind: 'diverged' };
 }
 
-/** Di chi è il lavoro che un push forzato toglierebbe dal remoto. */
-export function ownersOf({ commits, total }: Replaced): string {
-  const listed = commits.flatMap((c) => (c.other === undefined ? [] : [c.other]));
-  const names = [...new Set(listed)];
+/** Di chi è il lavoro che un push forzato toglierebbe dal remoto. addresses: anche con l'indirizzo, che è ciò da cui si riconosce. */
+export function ownersOf({ commits, total }: Replaced, addresses = false): string {
+  const listed = commits.flatMap((c) => c.lost ?? []);
+  const names = [...new Set(listed.map(({ name, email }) => (addresses && name && email ? `${name} (${email})` : name || email)))];
   return new Intl.ListFormat('it').format(total.others > listed.length ? [...names, names.length ? 'altri' : 'altre persone'] : names);
+}
+
+/** Perché il push non è partito, quando sul remoto ci sono commit che il branch non ha. */
+export function whyNotSent(plan: Replaced, kind: 'diverged' | 'rewritten'): { text: string; command?: string } {
+  const { destination, total: { replaced, others, own } } = plan;
+  if (kind === 'rewritten') {
+    return {
+      text: `${destination} è stato riscritto e il tuo branch è rimasto indietro: ha ${replaced === 1 ? 'un commit che qui manca' : `${replaced} commit che qui mancano`}, e qui non c’è nulla di nuovo da inviare. Per allinearlo, dal terminale:`,
+      command: `git reset --keep ${destination}`,
+    };
+  }
+  const count = others || replaced;
+  const what = others ? `${others === 1 ? 'un commit' : `${others} commit`} di ${ownersOf(plan)} che il tuo branch non ha`
+    : own === replaced ? (replaced === 1 ? 'un tuo commit che non è mai passato da questo branch, forse inviato da un altro computer' : `${replaced} tuoi commit che non sono mai passati da questo branch, forse inviati da un altro computer`)
+    : `${replaced === 1 ? 'un commit che non è mai passato' : `${replaced} commit che non sono mai passati`} da questo branch`;
+  return { text: `${destination} ha ${what}. Il push non è partito: prima ${count === 1 ? 'riportalo nel tuo branch, oppure sostituiscilo apposta' : 'riportali nel tuo branch, oppure sostituiscili apposta'}.` };
 }
 
 export function pullState(status: RepoStatus, info: BranchInfo | undefined): { count: number; why: string | null } {
