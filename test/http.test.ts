@@ -414,6 +414,36 @@ describe('bozze dei messaggi', () => {
 });
 
 describe('operazioni finite', () => {
+  it.skipIf(IS_WINDOWS)('la bozza di un commit riuscito se ne va anche se la finestra si è chiusa prima dell\'esito; una diversa resta', async () => {
+    const repo = await makeRepo();
+    const mine = workspace([repo], { id: 'w8' });
+    await client.put('/api/workspaces', [ws, mine]);
+    const [info] = (await client.get('/api/repos?ws=w8')).body as RepoInfo[];
+    const go = join(base, 'parti');
+    mkdirSync(join(repo.path, '.git', 'hooks'), { recursive: true });
+    writeFileSync(join(repo.path, '.git', 'hooks', 'pre-commit'), `#!/bin/sh\n${waitFor(go)}\n`, { mode: 0o755 });
+    repo.write('a.txt', 'a\n');
+    repo.git('add', 'a.txt');
+    const draft = (text: string, amend: unknown = null) => ({ text, at: 1, amend });
+    const head = repo.git('rev-parse', 'HEAD').trim();
+    await client.put('/api/ui', { drafts: { [info!.id]: {
+      chiusa: draft('feat: uno\n'), altra: draft('feat: due'), corregge: draft('feat: uno\n', { head, text: 'correzione', on: true }),
+    }, altrove: { x: draft('feat: uno\n') } } });
+    // La finestra chiede il commit e si chiude.
+    await client.lines('/api/run', { ws: 'w8', repo: info!.id, operation: { op: 'commit', message: 'feat: uno\n', amend: false } }, () => true);
+    const drafts = async () => (await client.get('/api/ui')).body.drafts as Record<string, Record<string, { text: string }>>;
+    expect(Object.keys((await drafts())[info!.id]!).sort()).toEqual(['altra', 'chiusa', 'corregge']);
+    writeFileSync(go, '');
+    await vi.waitFor(async () => expect((await drafts())[info!.id]).toEqual({ altra: draft('feat: due'), corregge: draft('', { head, text: 'correzione', on: true }) }), 5_000);
+    expect((await drafts()).altrove).toEqual({ x: draft('feat: uno\n') });
+    // Lo stesso per una correzione: resta la bozza che c'era sotto.
+    repo.git('reset', '-q', '--soft', 'HEAD');
+    await client.put('/api/ui', { drafts: { [info!.id]: { corregge: { text: 'sotto', at: 2, amend: { head, text: 'correzione', on: true } } } } });
+    await client.lines('/api/run', { ws: 'w8', repo: info!.id, operation: { op: 'commit', message: 'correzione', amend: true } });
+    expect((await drafts())[info!.id]!.corregge).toEqual({ text: 'sotto', at: 2, amend: null });
+    await client.put('/api/workspaces', [ws]);
+  });
+
   it.skipIf(IS_WINDOWS)('chi ha perso la risposta trova l\'output mentre arriva e l\'esito vero; di quelle sull\'indice non resta nulla', async () => {
     const repo = await makeRepo();
     const mine = workspace([repo], { id: 'w9' });
@@ -435,6 +465,23 @@ describe('operazioni finite', () => {
       outcome: { ok: false, code: 'failed', message: expect.stringContaining('commit non è riuscito') }, output: 'controllo i file\nmanca un test',
     }), 5_000);
     await client.put('/api/workspaces', [ws]);
+  });
+});
+
+describe('un file solo', () => {
+  it('si sa se è cambiato senza rileggere lo stato', async () => {
+    const [info] = ((await client.get('/api/repos?ws=w1')).body as RepoInfo[]).filter((r) => r.path === repoB.path);
+    const ask = async (path: string) => client.get(`/api/file?ws=w1&repo=${info!.id}&path=${encodeURIComponent(path)}`);
+    repoB.write('uno solo.txt', 'a\n');
+    const line = (await client.lines(`/api/status?ws=w1&repo=${info!.id}`))[0] as RepoStatus;
+    const listed = line.files.find((f) => f.path === 'uno solo.txt')!.mark!;
+    const first = (await ask('uno solo.txt')).body as { work: string };
+    expect(listed.startsWith(`${first.work} `)).toBe(true);
+    repoB.write('uno solo.txt', 'più lungo\n');
+    expect((await ask('uno solo.txt')).body).not.toEqual(first);
+    rmSync(join(repoB.path, 'uno solo.txt'));
+    expect((await ask('uno solo.txt')).body).toEqual({ work: '-' });
+    for (const path of ['../fuori.txt', '/etc/passwd', 'a/../../b']) expect((await ask(path)).status).toBe(400);
   });
 });
 

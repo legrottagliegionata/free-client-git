@@ -3,6 +3,7 @@ import type { JobInfo, Operation, Outcome, RepoId } from '../../../../shared/api
 import { Api, ApiError } from './api';
 import { Drafts } from './drafts';
 import { Runs } from './runs';
+import { StartedJobs } from './started';
 import { Store } from './store';
 import { TerminalText } from './terminal';
 
@@ -11,7 +12,6 @@ const LOOK_MS = 2_000;
 const SLOW_MS = 500;
 /** Quanto si aspetta al massimo lo stato nuovo, prima di permettere un'altra operazione. */
 const REREAD_MS = 10_000;
-const STARTED_KEY = 'gitworkspaces-ops';
 
 /** Dove nella tab si è chiesta l'operazione: lì se ne mostra l'esito. */
 export type Place = 'top' | 'files' | 'commit' | 'diff';
@@ -46,6 +46,7 @@ export class OpRun {
 
 /** Ciò che basta a riconoscere dopo un ricaricamento un'operazione avviata da questa scheda. */
 interface Started { job: string; ws: string; repo: RepoId; place: Place; operation: Operation; at: number }
+const started = new StartedJobs<Started>('gitworkspaces-ops');
 
 /** Le operazioni sui singoli repository: una alla volta per ognuno. */
 @Service()
@@ -95,7 +96,7 @@ export class Ops {
     this.list.update((all) => all.filter((other) => other !== run));
     const job = run.job();
     if (job === null) return;
-    writeStarted(readStarted().filter((s) => s.job !== job));
+    started.forget(job);
     this.runs.forgetJob(job);
   }
 
@@ -105,7 +106,7 @@ export class Ops {
       for await (const line of this.api.run(run.ws, run.repo, operation)) {
         if (line.type === 'start') {
           run.job.set(line.job);
-          if (!INDEX_ONLY.includes(run.kind)) writeStarted([...readStarted(), { job: line.job, ws: run.ws, repo: run.repo, place: run.place, operation, at: run.started }]);
+          if (!INDEX_ONLY.includes(run.kind)) started.add({ job: line.job, ws: run.ws, repo: run.repo, place: run.place, operation, at: run.started });
           if (run.cancelling()) void this.stop(run, line.job);
         } else if (line.type === 'output') { text.add(line.text); run.output.set(text.read()); } else {
           const { type: _, ...outcome } = line;
@@ -189,10 +190,10 @@ export class Ops {
   /** Quelle che questa pagina non ha: in corso quando si è aperta, o avviate da questa scheda prima di ricaricarla. */
   private recover(jobs: readonly { ws: string; info: JobInfo }[], workspaces: ReadonlySet<string>): void {
     const have = new Set(this.list().map((run) => run.job()));
-    const started = readStarted();
+    const mine = started.read();
     const runs = [
-      ...started.filter((s) => workspaces.has(s.ws)).map((s) => [s.job, new OpRun(s.ws, s.repo, s.operation, s.place, s.at)] as const),
-      ...jobs.filter(({ info }) => info.ended === undefined && info.started < this.loadedAt && !started.some((s) => s.job === info.id))
+      ...mine.filter((s) => workspaces.has(s.ws)).map((s) => [s.job, new OpRun(s.ws, s.repo, s.operation, s.place, s.at)] as const),
+      ...jobs.filter(({ info }) => info.ended === undefined && info.started < this.loadedAt && !mine.some((s) => s.job === info.id))
         .map(({ ws, info }) => [info.id, new OpRun(ws, info.repos[0]!, null, PLACES[info.kind] ?? 'top', info.started, info.kind)] as const),
     ];
     for (const [job, run] of runs) {
@@ -207,15 +208,4 @@ export class Ops {
     if (info?.output) { const text = new TerminalText(); text.add(info.output); run.output.set(text.read()); }
     if (!info || info.ended !== undefined) void this.finish(run, info?.outcome ?? null);
   }
-}
-
-// Nella memoria della scheda, che sopravvive a un ricaricamento e non si divide con le altre finestre.
-function readStarted(): Started[] {
-  try {
-    const saved: unknown = JSON.parse(sessionStorage.getItem(STARTED_KEY) ?? '[]');
-    return Array.isArray(saved) ? saved as Started[] : [];
-  } catch { return []; }
-}
-function writeStarted(list: Started[]): void {
-  try { sessionStorage.setItem(STARTED_KEY, JSON.stringify(list)); } catch { /* piena o vietata: si perde solo il ricordo */ }
 }

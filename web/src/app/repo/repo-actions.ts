@@ -1,8 +1,9 @@
 import { Dialog } from '@angular/cdk/dialog';
-import { Component, computed, inject, input, output } from '@angular/core';
+import { Component, computed, inject, input, output, signal } from '@angular/core';
 import type { BranchInfo, Operation, Replaced, RepoStatus } from '../../../../shared/api';
 import { integrationName, missingText, shortRef } from '../core/branch-state';
-import { Ops } from '../core/ops';
+import { Api } from '../core/api';
+import { Ops, type OpRun } from '../core/ops';
 import { plural } from '../core/repos';
 import { Badge } from '../ui/badge';
 import { Busy } from '../ui/busy';
@@ -13,7 +14,7 @@ import { BranchMenu } from './branch-menu';
 import { FORCE_DIALOG, ForcePushDialog } from './force-push-dialog';
 import { NEW_BRANCH_DIALOG, NewBranch } from './new-branch';
 import { busyReason } from './op-words';
-import { pullState, pushState } from './push-state';
+import { ownersOf, pullState, pushState, type PushState } from './push-state';
 import type { RepoView } from './repo-view';
 
 let bars = 0;
@@ -56,6 +57,9 @@ export class RepoActions {
   readonly explain = output<void>();
   private readonly dialog = inject(Dialog);
   private readonly ops = inject(Ops);
+  private readonly api = inject(Api);
+  /** Si leggono i commit da confermare. */
+  private readonly reading = signal(false);
   protected readonly id = `actions-${++bars}`;
 
   private readonly run = computed(() => this.ops.current(this.view().ws, this.view().repo));
@@ -83,8 +87,8 @@ export class RepoActions {
     const where = push?.destination;
     switch (push?.kind) {
       case 'publish': return push.recreates ? `Crea di nuovo ${where}, che è stato eliminato dal remoto` : `Crea ${where} sul remoto e lo segue`;
-      case 'force': return `${where} ha la versione precedente dei tuoi commit\nPrima di sostituirla vedi che cosa cambia`;
-      case 'diverged': return `${where} ha commit che non sono mai passati da qui`;
+      case 'force': return `${where} ha ${this.view().outgoing.value()?.integrated ? 'la versione precedente degli stessi commit' : 'tuoi commit che il branch non ha'}\nPrima di sostituirli vedi che cosa cambia`;
+      case 'diverged': return `${where} ha commit di ${ownersOf(this.view().outgoing.value()!)} che il tuo branch non ha`;
       default: return `Invia a ${where}`;
     }
   });
@@ -100,28 +104,54 @@ export class RepoActions {
 
   protected async push(): Promise<void> {
     const [push, status] = [this.pushes(), this.status()];
-    if (this.pushing() || !push || !status?.branch || !status.head || this.dialog.openDialogs.length) return;
+    if (this.pushing() || this.reading() || !push || !status?.branch || !status.head || this.dialog.openDialogs.length) return;
     if (push.kind === 'force') { this.force(); return; }
     if (push.kind === 'diverged') { this.explain.emit(); return; }
     // Ciò che si conferma è ciò che si vede adesso: se intanto il branch si muove, il server si ferma.
     const operation: Operation = { op: 'push', ref: `refs/heads/${status.branch}`, sha: status.head, ...(push.destination ? { destination: push.destination } : {}) };
-    if (push.shielded && !await this.confirmDirect(push.destination!, status, push.count)) return;
+    if (push.shielded && !await this.confirmDirect(push, status)) return;
     if (push.recreates && !push.shielded && !await ask(this.dialog, { heading: `Creare di nuovo ${push.destination}?`, text: 'Il branch remoto è stato eliminato, di solito perché il suo lavoro è già stato integrato. Il push lo crea di nuovo con i commit che hai qui.', action: 'Crea e invia' })) return;
     this.start(operation);
   }
 
-  private confirmDirect(destination: string, status: RepoStatus, count: number): Promise<boolean> {
-    const [remote, ...rest] = destination.split('/');
+  /** Dopo un errore: lo stesso comando, con ciò che c'è adesso. */
+  again({ operation }: OpRun): void {
+    switch (operation?.op) {
+      case 'fetch': this.fetch(); break;
+      case 'pull': this.pull(); break;
+      case 'push': case 'forcePush': void this.push(); break;
+      case 'createBranch': this.create(); break;
+      // Dicono solo dove andare, o che cosa aprire.
+      case 'switch': if (!this.switching()) this.start(operation); break;
+      case 'mergetool': if (!this.locked()) this.start(operation); break;
+    }
+  }
+
+  private async confirmDirect({ destination, count, kind }: PushState, status: RepoStatus): Promise<boolean> {
+    const [remote, ...rest] = destination!.split('/');
     const target = rest.join('/');
-    const known: Replaced | null = this.view().outgoing.value();
-    const commits = known?.sha === status.head ? known.added : [];
+    const plan = kind === 'publish' ? null : await this.planOf(status);
+    if (this.dialog.openDialogs.length) return false;
+    const commits = plan?.added ?? [];
     const what = count ? plural(count, 'commit', 'commit') : 'il branch';
     const role = status.integration && shortRef(status.integration) === target ? `${integrationName(status.integration)} è il branch di integrazione` : `${target} è un branch protetto`;
+    const missing = plan ? '' : kind === 'publish' ? ` Su ${remote} non c’è ancora: partono tutti i commit che ha qui.` : ' L’elenco dei commit non si riesce a leggere: controllali nel grafo prima di inviare.';
     return ask(this.dialog, {
       heading: `Inviare ${what} direttamente su ${target}?`,
-      text: `${role}: il push arriva su ${remote} senza altri passaggi, e da lì a tutti.${status.branch === target ? '' : ` Il branch che invii è ${status.branch}.`}`,
+      text: `${role}: il push arriva su ${remote} senza altri passaggi, e da lì a tutti.${status.branch === target ? '' : ` Il branch che invii è ${status.branch}.`}${missing}`,
       items: [...commits.map((c) => c.subject), ...(commits.length && count > commits.length ? [`e altri ${count - commits.length}`] : [])],
       action: `Invia ${what} su ${destination}`,
     });
+  }
+
+  /** I commit da inviare, di ciò che si sta confermando e non di una lettura precedente; null se non si riescono a leggere. */
+  private async planOf({ branch, head }: RepoStatus): Promise<Replaced | null> {
+    const known = this.view().outgoing.value();
+    if (known?.sha === head) return known;
+    this.reading.set(true);
+    try {
+      const plan = await this.api.replaced(this.view().ws, this.view().repo, `refs/heads/${branch}`);
+      return plan.sha === head ? plan : null;
+    } catch { return null; } finally { this.reading.set(false); }
   }
 }

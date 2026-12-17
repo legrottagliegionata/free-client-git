@@ -3,6 +3,9 @@ import { afterRenderEffect, DestroyRef, inject, InjectionToken } from '@angular/
 /** Per quanto, dopo un cambio di fase, una finestra ignora i comandi. I test che non riguardano questo lo azzerano. */
 export const QUIET_MS = new InjectionToken<number>('QUIET_MS', { providedIn: 'root', factory: () => 500 });
 
+/** Per quanto, dopo che delle righe si sono spostate, i loro pulsanti non rispondono: sotto il puntatore ce n'è un'altra. Al più quanto QUIET_MS. */
+export const MOVED_MS = 200;
+
 const ACTIVATING = new Set(['Enter', ' ', 'Escape']);
 const CONTROLS = 'button, input, select, summary, a, label';
 

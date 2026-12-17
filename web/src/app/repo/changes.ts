@@ -1,9 +1,10 @@
 import { Component, computed, effect, ElementRef, inject, input, signal, untracked, viewChild, viewChildren } from '@angular/core';
 import type { BranchInfo, RepoStatus } from '../../../../shared/api';
-import { Ops } from '../core/ops';
+import { Ops, type OpRun } from '../core/ops';
 import { plural } from '../core/repos';
 import { Badge } from '../ui/badge';
 import { Empty } from '../ui/empty';
+import { QUIET_MS } from '../ui/phase-guard';
 import { CommitForm } from './commit-form';
 import { FileList, type FileAction } from './file-list';
 import { isNested, pathsOf, type FileItem } from './files';
@@ -35,19 +36,20 @@ interface Group { key: 'conflicts' | 'unstaged' | 'staged'; title: string; files
         <app-empty class="compact" icon="check" heading="Nessuna modifica"><p>{{ view().unborn() ? 'I file che aggiungi al repository compariranno qui.' : 'I file sono uguali all’ultimo commit.' }}</p></app-empty>
       }
     </div>
-    @for (run of said(); track run) { <app-job-output [run]="run" /> }
+    @for (run of said(); track run) { <app-job-output [run]="run" (again)="again($event)" /> }
     <app-commit-form [view]="view()" [status]="status()" [branch]="branch()" />
   `,
   styles: `
-    :host { display: flex; flex: 1; flex-direction: column; gap: 10px; min-height: 0; padding: 0 10px 10px; }
-    .lists { display: flex; flex: 1; flex-direction: column; min-height: 60px; margin: 0 -10px; padding: 0 10px 1px; overflow: hidden auto; }
+    :host { display: flex; flex: 1; flex-direction: column; gap: 10px; min-height: 0; padding: 0 10px 10px; overflow: hidden auto; }
+    /* Titolo e tre righe restano comunque: prima si accorcia l'output, poi il messaggio. */
+    .lists { display: flex; flex: 1 0 122px; flex-direction: column; margin: 0 -10px; padding: 0 10px 1px; overflow: hidden auto; }
     h2 { display: flex; flex: none; align-items: center; gap: 7px; height: 34px; padding: 0 0 0 2px; font-size: 12.5px; }
     app-file-list + h2 { margin-top: 6px; }
     h2 .button[aria-disabled=true] { opacity: .6; }
     .about { flex: none; margin: -2px 2px 8px; color: var(--muted); font-size: 12px; }
     app-file-list { flex: 0 1 auto; }
     app-empty { flex: 1; }
-    app-job-output { flex: 0 1 auto; }
+    app-job-output { flex: 0 100 auto; }
   `,
 })
 export class Changes {
@@ -55,6 +57,7 @@ export class Changes {
   readonly status = input.required<RepoStatus | null>();
   readonly branch = input.required<BranchInfo | undefined>();
   private readonly ops = inject(Ops);
+  private readonly quiet = inject(QUIET_MS);
   private readonly lists = viewChildren(FileList);
   private readonly form = viewChild.required(CommitForm);
 
@@ -79,10 +82,11 @@ export class Changes {
   private picked(group: Group): readonly FileItem[] { const picks = this.view().picks(); return this.stageable(group).filter((f) => picks.has(f.key)); }
   /** Con più file scelti il pulsante del titolo vale per loro, e lo dice. */
   protected several(group: Group): string { const { length } = this.picked(group); return length > 1 ? `${group.action!.verb} ${plural(length, 'file', 'file')}` : ''; }
-  protected actOn(group: Group): void { this.send(group, this.several(group) ? this.picked(group) : this.stageable(group)); }
+  protected actOn(group: Group): void { if (!this.view().unsettled('list', this.quiet)) this.send(group, this.several(group) ? this.picked(group) : this.stageable(group)); }
   protected act(group: Group, keys: readonly string[], typed: boolean): void {
     // Chi preme Spazio in fretta è già al file dopo: si aspetta che quello prima sia entrato, e si agisce su ciò che è scelto allora.
     if (typed && this.run()?.place === 'files') { this.waiting.update((w) => ({ key: group.key, count: w?.key === group.key ? w.count + 1 : 1 })); return; }
+    if (typed && this.view().unsettled('list', this.quiet)) return;
     this.send(group, group.files.filter((f) => keys.includes(f.key)));
   }
   private readonly waiting = signal<{ key: Group['key']; count: number } | null>(null);
@@ -105,8 +109,19 @@ export class Changes {
 
   /** Solo i percorsi indicati, mai "tutto": ciò che è comparso dopo l'ultima lettura l'utente non l'ha visto. */
   private send(group: Group, files: readonly FileItem[]): void {
-    const paths = pathsOf(files);
-    if (paths.length) this.ops.start(this.view().ws, this.view().repo, { op: group.key === 'staged' ? 'unstage' : 'stage', paths }, 'files');
+    const view = this.view();
+    const some = files.filter((f) => !isNested(f));
+    const paths = pathsOf(some);
+    if (!paths.length) return;
+    view.act(paths);
+    this.ops.start(view.ws, view.repo, { op: group.key === 'staged' ? 'unstage' : 'stage', paths, seen: some.map((f) => view.seen(f)) }, 'files');
+  }
+
+  /** Riprova con gli stessi file, se ci sono ancora, e come si vedono adesso. */
+  protected again({ operation }: OpRun): void {
+    if (operation?.op !== 'stage' && operation?.op !== 'unstage') return;
+    const group = this.groups().find((g) => g.key === (operation.op === 'stage' ? 'unstaged' : 'staged'));
+    if (group) this.send(group, group.files.filter((f) => operation.paths.includes(f.path)));
   }
 
   focus(): void { this.lists()[0]?.focus(); }

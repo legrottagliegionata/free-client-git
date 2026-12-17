@@ -13,7 +13,8 @@ export interface RepoInfo {
   main: RepoId | null;                           // valorizzato per i worktree collegati
   favorite: boolean;
 }
-export interface FileChange { path: string; old?: string; index: string; worktree: string } // codici di porcelain v2, '.' = invariato
+/** Codici di porcelain v2, '.' = invariato. mark: segno del contenuto, "cartella indice": se è uguale, il file è ancora quello. */
+export interface FileChange { path: string; old?: string; index: string; worktree: string; mark?: string }
 export type Pending = 'rebase' | 'merge' | 'cherry-pick' | 'revert' | null;
 export interface RepoStatus {
   id: RepoId; error?: string; head: string | null; branch: string | null; // branch null = HEAD staccato
@@ -50,16 +51,19 @@ export interface DiffView { digest: string; binary: boolean; truncated: boolean;
   header: string; hunks: { header: string; lines: string[] }[] }
 /** Che cosa cambierebbe sul remoto con un push del branch, secondo l'ultimo fetch. commits: quelli che un push forzato toglierebbe. */
 export interface Replaced {
-  remoteSha: string; commits: Commit[]; integrated: boolean;
+  remoteSha: string; integrated: boolean;       // integrated: il commit remoto è già passato dal branch locale
+  commits: (Commit & { other?: string })[];      // other: di chi è il lavoro che si perderebbe, se non è dell'utente
   sha: string; added: Commit[];                  // il branch locale, e i suoi commit che il remoto non ha
-  total: { added: number; replaced: number };    // gli elenchi hanno al massimo 100 voci
+  total: { added: number; replaced: number; others: number }; // gli elenchi hanno al massimo 100 voci
   destination: string;                           // dove andrebbe il push: "origin/x"
 }
+/** Com'era un file quando l'utente lo ha scelto: l'impronta delle differenze che vedeva, o il segno che ne dava l'elenco. old: si muove con lui. */
+export interface SeenFile { path: string; old?: string; digest?: string; mark?: string }
 /** Ciò che mostrava l'interfaccia quando l'utente ha chiesto il commit: se non è più così, il commit non si fa. */
 export interface Seen { head: string | null; branch: string | null; pending: Pending; staged: string | null }
 
 export type Operation =
-  | { op: 'stage' | 'unstage'; paths: string[] }
+  | { op: 'stage' | 'unstage'; paths: string[]; seen?: SeenFile[] }
   | { op: 'hunk'; path: string; staged: boolean; hunk: number; digest: string }
   | { op: 'commit'; message: string; amend: boolean; seen?: Seen }
   | { op: 'fetch' } | { op: 'pull' }
@@ -70,7 +74,7 @@ export type Operation =
   | { op: 'mergetool' };
 export type ErrorCode = 'locked' | 'stale' | 'rejected' | 'diverged' | 'protected' | 'dirty' | 'auth' | 'noRemote' | 'cancelled' | 'invalid' | 'failed';
 /** check: l'esito va letto e controllato. È riuscito con una riserva, oppure non si sa se sul remoto è cambiato qualcosa. */
-export interface Outcome { ok: boolean; code?: ErrorCode; message: string; check?: true }
+export interface Outcome { ok: boolean; code?: ErrorCode; message: string; check?: true; files?: string[] } // files: quelli di cui parla il messaggio
 export type JobLine =
   | { type: 'start'; job: string } | { type: 'output'; text: string }
   | { type: 'end' } & Outcome;
@@ -108,6 +112,10 @@ export type ChangeKind = 'index' | 'tags' | 'shared' | 'refs' | 'worktrees';
 /** what assente: può essere cambiato tutto. */
 export type ServerEvent = { type: 'changed'; repo: RepoId; what?: ChangeKind } | { type: 'workspaces' } | { type: 'alive'; build?: string };
 /** Il messaggio di commit che si sta scrivendo. amend: quello con cui si corregge il commit head, se lo si è cominciato; on: la correzione è attiva. */
-export interface SavedDraft { text: string; at: number; amend: { head: string; text: string; on: boolean } | null }
+export interface SavedDraft {
+  text: string; at: number;
+  branch?: string | null;                        // il branch su cui la si è cominciata; null con HEAD staccato
+  amend: { head: string; text: string; on: boolean; branch?: string | null } | null;
+}
 /** Bozze per repository e per finestra: due finestre sullo stesso repository non si cancellano a vicenda. */
 export type Drafts = Record<RepoId, Record<string, SavedDraft>>;

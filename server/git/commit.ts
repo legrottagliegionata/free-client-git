@@ -1,8 +1,8 @@
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Operation, RepoInfo, Seen } from '../../shared/api';
+import type { Operation, RepoInfo, Seen, SeenFile } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
-import { readDiff, readSeen } from './read';
+import { readDiff, readFiles, readSeen } from './read';
 import { git, GitError, LOCK_MESSAGE } from './run';
 import type { Context } from './write';
 
@@ -23,16 +23,41 @@ function explain(error: unknown, failed: string): never {
   throw new GitError(error.code, message, error.stderr);
 }
 
+/** Con così pochi percorsi conviene chiedere a git solo quelli: sulla riga di comando ci stanno ovunque. */
+const FEW_PATHS = 40;
+
+/** I file che non sono più come l'utente li ha visti. Togliere dallo stage riguarda solo lo stage: la cartella può essere cambiata. */
+async function changedSince(repo: RepoInfo, staging: boolean, seen: readonly SeenFile[]): Promise<SeenFile[]> {
+  const marked = seen.filter((f) => f.mark !== undefined);
+  const names = marked.flatMap((f) => [f.path, ...(f.old === undefined ? [] : [f.old])]);
+  const now = new Map(marked.length ? (await readFiles(repo.path, names.length <= FEW_PATHS ? names : [])).files.map((f) => [f.path, f.mark!]) : []);
+  const part = (mark: string | undefined) => (staging ? mark : mark?.split(' ')[1]);
+  const changed = [];
+  for (const file of seen) {
+    const same = file.digest === undefined ? now.has(file.path) && part(now.get(file.path)) === part(file.mark)
+      : await readDiff(repo.path, { staged: !staging }, file.old === undefined ? { path: file.path } : { path: file.path, old: file.old }).then((view) => view.digest === file.digest, () => false);
+    if (!same) changed.push(file);
+  }
+  return changed;
+}
+
+const CHANGED = (files: readonly string[]) => (files.length === 1 ? 'È cambiato dopo che l\'hai visto: controllalo e riprova' : 'Sono cambiati dopo che li hai visti: controllali e riprova');
+
 export async function pathspecOperation(ctx: Context, op: Extract<Operation, { op: 'stage' | 'unstage' }>): Promise<string> {
   const staging = op.op === 'stage';
   const args = staging ? ['add', '-A'] : ['reset', '-q'];
-  const input = `${op.paths.join('\0')}\0`;
+  const changed = op.seen ? await changedSince(ctx.repo, staging, op.seen) : [];
+  const refused = changed.map((f) => f.path);
+  const skipped = new Set(changed.flatMap((f) => [f.path, f.old]));
+  const paths = op.paths.filter((path) => !skipped.has(path));
+  if (refused.length && paths.length === 0) throw Object.assign(new GitError('stale', CHANGED(refused)), { files: refused });
+  const input = `${paths.join('\0')}\0`;
   const run = (extra: string[], onOutput?: (text: string) => void) =>
     git(ctx.repo.path, ['--literal-pathspecs', ...args, ...extra, '--pathspec-from-file=-', '--pathspec-file-nul'], { mode: 'write', input, signal: ctx.signal, onOutput });
   if (!staging) {
     // Niente percorsi sulla riga di comando: i limiti degli argomenti (circa 32 000 caratteri su Windows) si superano con poche centinaia di file.
     const names = unmergedNames(await git(ctx.repo.path, ['ls-files', '-u', '-z']))
-      .filter((name) => op.paths.some((p) => p === '.' || name === p || name.startsWith(`${p}/`)));
+      .filter((name) => paths.some((p) => p === '.' || name === p || name.startsWith(`${p}/`)));
     if (names.length) return invalid(`Il file è in conflitto (${names.join(', ')}): toglierlo dallo stage perderebbe il conflitto. Risolvilo e mettilo in stage, oppure annulla il merge`);
   }
   try {
@@ -47,8 +72,11 @@ export async function pathspecOperation(ctx: Context, op: Extract<Operation, { o
   } catch (error) {
     explain(error, staging ? 'Impossibile mettere in stage: controlla il percorso e leggi l\'output di git' : 'Impossibile togliere dallo stage: leggi l\'output di git');
   }
-  const n = op.paths.length;
-  return staging ? (n === 1 ? 'File messo in stage' : `${n} file messi in stage`) : (n === 1 ? 'File tolto dallo stage' : `${n} file tolti dallo stage`);
+  const n = op.seen ? op.seen.length - refused.length : paths.length;
+  const done = staging ? (n === 1 ? 'File messo in stage' : `${n} file messi in stage`) : (n === 1 ? 'File tolto dallo stage' : `${n} file tolti dallo stage`);
+  if (!refused.length) return done;
+  ctx.caution?.(refused);
+  return `${done}, ${refused.length} no. ${CHANGED(refused)}`;
 }
 
 interface Range { start: number; count: number; explicit: boolean }
@@ -204,6 +232,19 @@ async function requireUnchanged(repo: RepoInfo, seen: Seen): Promise<void> {
   if (now.staged !== seen.staged) throw stale('Ciò che è in stage è cambiato');
 }
 
+/** Percorsi cambiati tra un commit (null: nessuno) e l'indice, o un altro commit. */
+async function changedPaths(path: string, from: string | null, to: string | null): Promise<string[]> {
+  const base = from ?? (await git(path, ['hash-object', '-t', 'tree', '--stdin'], { input: '' })).trim();
+  return (await git(path, ['diff', '--name-only', '--no-renames', '--ignore-submodules=none', '-z', ...(to === null ? ['--cached', base] : [base, to]), '--'])).split('\0').filter(Boolean);
+}
+
+/** File che il commit contiene ma che non erano in stage quando l'utente lo ha chiesto: li ha aggiunti un hook. */
+async function addedByHook(repo: RepoInfo, parent: string | null, chosen: readonly string[]): Promise<string[]> {
+  const head = await headOf(repo.path);
+  const known = new Set(chosen);
+  return head === null ? [] : (await changedPaths(repo.path, parent, head)).filter((file) => !known.has(file));
+}
+
 export async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commit' }>): Promise<string> {
   const { repo } = ctx;
   if (op.seen) await requireUnchanged(repo, op.seen);
@@ -229,6 +270,8 @@ export async function commitOperation(ctx: Context, op: Extract<Operation, { op:
   } catch {
     return invalid('Git non sa chi sei: imposta user.name e user.email (git config --global user.name "Nome" e git config --global user.email "indirizzo"), poi riprova');
   }
+  const parent = expectedParents[0] ?? null;
+  const chosen = await changedPaths(repo.path, parent, null);
   let outcome: string | null = null;
   try {
     await git(repo.path, ['commit', ...(op.amend ? ['--amend'] : []), '--cleanup=whitespace', '-F', '-'], {
@@ -247,6 +290,13 @@ export async function commitOperation(ctx: Context, op: Extract<Operation, { op:
   const label = op.amend ? 'Commit corretto' : 'Commit creato';
   if (outcome !== null) return `${label}: ${outcome}`;
   let short = '';
-  try { short = (await git(repo.path, ['rev-parse', '--short', 'HEAD'])).trim(); } catch { /* il commit è comunque riuscito */ }
-  return `${label}${short ? `: ${short}` : ''}`;
+  let extra: string[] = [];
+  try {
+    short = (await git(repo.path, ['rev-parse', '--short', 'HEAD'])).trim();
+    extra = await addedByHook(repo, parent, chosen);
+  } catch { /* il commit è comunque riuscito */ }
+  const text = `${label}${short ? `: ${short}` : ''}`;
+  if (!extra.length) return text;
+  ctx.caution?.(extra);
+  return `${text}. Contiene anche ${extra.length} file che non avevi scelto: li ha aggiunti un hook`;
 }

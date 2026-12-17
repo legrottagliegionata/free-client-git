@@ -132,7 +132,8 @@ export async function perform(
   const { signal } = ctx;
   const order = ++requests; // subito: leggere il percorso può durare di più per chi ha chiesto prima
   let started = false;
-  let caution = false;
+  let caution: { files?: string[] } | null = null;
+  const reserve = () => (caution ? { check: true as const, ...caution } : {});
   try {
     if (signal.aborted) throw cancelled();
     let key: string;
@@ -143,15 +144,15 @@ export async function perform(
       await check?.();
       if (signal.aborted) throw cancelled();
       started = true;
-      return execute({ ...ctx, caution: () => { caution = true; } }, operation);
+      return execute({ ...ctx, caution: (files) => { caution = files?.length ? { files } : {}; } }, operation);
     };
     background.get(key)?.abort();
     // Lo strumento di merge resta aperto finché l'utente lo usa: in coda bloccherebbe tutto il resto.
     const message = operation.op === 'mergetool' ? await unqueued(key, work)
       : await inTurn({ key, priority: NETWORK_OPERATIONS.has(operation.op) ? priority : null, order, signal }, work);
-    return { ok: true, message, started, ...(caution ? { check: true as const } : {}) };
+    return { ok: true, message, started, ...reserve() };
   } catch (error) {
-    if (error instanceof GitError) return { ok: false, code: error.code, message: error.message, started, ...(error.uncertain ? { check: true as const } : {}) };
+    if (error instanceof GitError) return { ok: false, code: error.code, message: error.message, started, ...(error.uncertain ? { check: true as const } : {}), ...(error.files ? { files: error.files } : {}) };
     process.stderr.write(`Errore di un'operazione: ${error instanceof Error ? error.message : String(error)}\n`);
     return { ok: false, code: 'failed', message: 'Operazione non riuscita per un errore interno', started };
   }

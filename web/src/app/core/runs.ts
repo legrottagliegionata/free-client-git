@@ -1,10 +1,10 @@
 import { computed, DestroyRef, effect, inject, Service, signal, untracked } from '@angular/core';
 import type { GroupAction, GroupResult, GroupRow, GroupTarget, JobInfo } from '../../../../shared/api';
 import { Api, ApiError } from './api';
+import { StartedJobs } from './started';
 import { Store } from './store';
 
 const LOOK_MS = 2_000;
-const STARTED_KEY = 'gitworkspaces-runs';
 
 /** Riconosce una riga tra anteprima ed esito: il server rimanda il bersaglio com'era. */
 export const targetKey = ({ repo, ref }: GroupTarget): string => `${repo}:${ref ?? ''}`;
@@ -48,6 +48,7 @@ export interface FoundJob { ws: string; info: JobInfo; ended: boolean }
 
 /** Ciò che basta a riconoscere dopo un ricaricamento un'azione avviata da questa scheda, e a rifarne l'anteprima. */
 interface Started { job: string; ws: string; action: GroupAction; scope: string; rows: GroupRow[] }
+const startedHere = new StartedJobs<Started>('gitworkspaces-runs');
 
 /** Riga di un'azione di cui si hanno solo i bersagli. */
 const rowOf = (target: GroupTarget): GroupRow => ({ target, commits: 0, selected: true, skip: null, warning: target.warning ?? null, destination: target.destination ?? null });
@@ -105,7 +106,7 @@ export class Runs {
 
   /** Azioni di gruppo che questa pagina non ha: già in corso quando si è aperta, oppure avviate da questa scheda e mai guardate. */
   private recover(jobs: readonly { ws: string; info: JobInfo }[]): void {
-    const started = readStarted();
+    const started = startedHere.read();
     const have = new Set(this.mine().map((run) => run.job()));
     const found = jobs.flatMap(({ ws, info }) => {
       const own = started.find((s) => s.job === info.id);
@@ -143,7 +144,7 @@ export class Runs {
       for await (const line of this.api.groupRun(run.ws, run.action, run.rows.map((row) => row.target))) {
         if ('type' in line) {
           run.job.set(line.job);
-          writeStarted([...readStarted(), { job: line.job, ws: run.ws, action: run.action, scope: run.scope, rows: [...run.rows] }]);
+          startedHere.add({ job: line.job, ws: run.ws, action: run.action, scope: run.scope, rows: [...run.rows] });
           if (run.cancelling()) void this.stop(run, line.job);
         } else run.add([line]);
       }
@@ -187,18 +188,7 @@ export class Runs {
   /** Il suo esito è stato visto, o non interessa. */
   forget(run: GroupRun): void {
     this.mine.update((all) => all.filter((other) => other !== run));
-    writeStarted(readStarted().filter((s) => s.job !== run.job()));
+    startedHere.forget(run.job());
   }
   forgetJob(id: string): void { this.others.update((all) => all.filter((job) => job.info.id !== id)); }
-}
-
-// Nella memoria della scheda, che sopravvive a un ricaricamento e non si divide con le altre finestre. Se non è disponibile si perde solo il ricordo.
-function readStarted(): Started[] {
-  try {
-    const saved: unknown = JSON.parse(sessionStorage.getItem(STARTED_KEY) ?? '[]');
-    return Array.isArray(saved) ? saved as Started[] : [];
-  } catch { return []; }
-}
-function writeStarted(list: Started[]): void {
-  try { sessionStorage.setItem(STARTED_KEY, JSON.stringify(list)); } catch { /* piena o vietata */ }
 }

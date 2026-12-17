@@ -4,14 +4,14 @@ import { join } from 'node:path';
 import type { ChangeKind, ErrorCode, GroupLine, GroupResult, GroupTarget, JobInfo, JobLine, LogPage, Operation, Outcome, RepoId, RepoInfo, ServerEvent, Workspace } from '../../shared/api';
 import { touchesBranches, touchesFiles } from '../../shared/change';
 import { integrationRef, readBranches } from '../git/branches';
-import { readCommit, readDiff, readLog, readLogState, readRefs, readTrunk } from '../git/read';
+import { readCommit, readDiff, readLog, readLogState, readRefs, readTrunk, workMark } from '../git/read';
 import { readOutgoing } from '../git/sync';
 import { perform, type Priority } from '../git/queue';
 import { GitError } from '../git/run';
 import { insideRepo, parseOperation, type Context } from '../git/write';
 import { watchRepos, type Watching } from '../watch';
 import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../workspace/autofetch';
-import { mergeDrafts } from '../workspace/drafts';
+import { committedDrafts, mergeDrafts } from '../workspace/drafts';
 import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
 import { discover, propose } from '../workspace/discover';
 import { outputTail, parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
@@ -260,6 +260,16 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     } catch { return {}; }
   }
   let uiWriting: Promise<unknown> = Promise.resolve();
+  /** Una modifica alla volta dello stato dell'interfaccia: ognuna parte da ciò che ha lasciato quella prima. */
+  function updateUi(change: (saved: Record<string, unknown>) => Record<string, unknown>): Promise<Record<string, unknown>> {
+    const done = uiWriting.then(async () => {
+      const next = change(await readUi());
+      await writeFileAtomic(uiFile(), JSON.stringify(next));
+      return next;
+    });
+    uiWriting = done.catch(() => {});
+    return done;
+  }
 
   const routes: Route[] = [
     {
@@ -449,6 +459,16 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       },
     },
     {
+      // Senza git: serve a sapere ogni pochi secondi se il file che si sta guardando è cambiato.
+      method: 'GET', path: '/api/file',
+      async handler({ query }) {
+        const { repo } = await context(query);
+        const path = required(query, 'path');
+        if (!insideRepo(path)) throw new HttpError(400, 'Percorso non valido', 'invalid');
+        return { work: await workMark(repo.path, path) };
+      },
+    },
+    {
       method: 'GET', path: '/api/replaced',
       async handler({ query }) {
         const { ws, repo } = await context(query);
@@ -469,7 +489,9 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
         const tail = outputTail();
         await startJob(stream, { ws: ws.id, kind: operation.op, repos: [repo.id] }, async (out, signal) => {
           const onOutput = (text: string) => { tail.add(text); out.write({ type: 'output', text } satisfies JobLine); };
-          return runOperation({ repo, ws, signal, onOutput }, operation);
+          const outcome = await runOperation({ repo, ws, signal, onOutput }, operation);
+          if (outcome.ok && operation.op === 'commit') await updateUi((ui) => ({ ...ui, drafts: committedDrafts(ui.drafts, repo.id, operation.message, operation.amend) })).catch(() => {});
+          return outcome;
         }, tail.read);
         return undefined;
       },
@@ -526,15 +548,10 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       async handler({ body }) {
         if (!isRecord(body) || (body.workspaces !== undefined && !isRecord(body.workspaces)) || (body.drafts !== undefined && !isRecord(body.drafts))) throw new HttpError(400, 'Atteso un oggetto JSON', 'invalid');
         const { workspaces, drafts, ...general } = body;
-        const done = uiWriting.then(async () => {
-          const saved = await readUi();
+        return updateUi((saved) => {
           const merged = workspaces === undefined ? {} : { workspaces: { ...(isRecord(saved.workspaces) ? saved.workspaces : {}), ...workspaces } };
-          const next = { ...saved, ...general, ...merged, ...(drafts === undefined ? {} : { drafts: mergeDrafts(saved.drafts, drafts) }) };
-          await writeFileAtomic(uiFile(), JSON.stringify(next));
-          return next;
+          return { ...saved, ...general, ...merged, ...(drafts === undefined ? {} : { drafts: mergeDrafts(saved.drafts, drafts) }) };
         });
-        uiWriting = done.catch(() => {});
-        return done;
       },
     },
     {

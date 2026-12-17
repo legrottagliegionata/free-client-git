@@ -1,5 +1,6 @@
 import { Component, computed, DestroyRef, effect, ElementRef, inject, input, signal, untracked, viewChild } from '@angular/core';
 import type { RepoId } from '../../../../shared/api';
+import { Api } from '../core/api';
 import { Ops } from '../core/ops';
 import { titleOf } from '../core/repos';
 import { Store } from '../core/store';
@@ -13,7 +14,7 @@ import { FileDiff } from './file-diff';
 import { Graph } from './graph';
 import { JobOutput } from './job-output';
 import { PendingBanner } from './pending-banner';
-import { pushState } from './push-state';
+import { ownersOf, pushState } from './push-state';
 import { RepoActions } from './repo-actions';
 import { RepoViews, type Panel } from './repo-view';
 
@@ -22,7 +23,9 @@ const DIFF = { start: 0.36, min: 110 };
 /** Ciò che deve restare al grafo. */
 const GRAPH = { width: 450, height: 130 };
 
-const names = new Intl.ListFormat('it');
+/** Ogni quanto si controlla se il file che si sta guardando è cambiato: scriverci non dà eventi. */
+const LOOK_MS = 5_000;
+
 const within = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 
 /** Tab di un repository: il grafo, le differenze del file scelto e, a destra, le modifiche o i dettagli di un commit. */
@@ -39,7 +42,7 @@ const within = (value: number, min: number, max: number) => Math.max(min, Math.m
           <div class="strangers" role="alert"><app-icon name="warn" /><p>{{ text }}</p><button type="button" class="button small" (click)="actions().force()">Push forzato…</button>
             <button type="button" class="button bare small" aria-label="Chiudi l’avviso" appHint="Chiudi" (click)="explained.set('')"><app-icon class="small" name="x" /></button></div>
         }
-        @if (top(); as run) { <app-job-output class="flat" [run]="run" /> }
+        @if (top(); as run) { <app-job-output class="flat" [run]="run" (again)="actions().again($event)" /> }
         <app-graph [view]="view()" [branch]="status()?.branch ?? null" [head]="status()?.head ?? null" (scope)="scope($event)" (enter)="toFiles()" />
         @if (hasDiff()) {
           <app-splitter direction="horizontal" label="Altezza delle differenze" [value]="diffHeight()" [min]="diffLimits().min" [max]="diffLimits().max" (moved)="store.setLayout({ diff: $event })" />
@@ -47,7 +50,7 @@ const within = (value: number, min: number, max: number) => Math.max(min, Math.m
         }
       </div>
       <app-splitter direction="vertical" label="Larghezza del riquadro a destra" [value]="sideWidth()" [min]="sideLimits().min" [max]="sideLimits().max" (moved)="store.setLayout({ side: $event })" />
-      <aside [style.width.px]="sideWidth()" aria-label="Modifiche e dettagli">
+      <aside [style.width.px]="sideWidth()" aria-label="Modifiche e dettagli" (pointerenter)="look()">
         <app-segments label="Riquadro" [options]="panels()" [value]="view().panel() ?? 'changes'" (valueChange)="view().panel.set($any($event))" />
         @if (view().panel() === 'commit') { <app-commit-detail [view]="view()" [branch]="status()?.branch ?? null" (reach)="reach($event)" /> }
         @else if (view().panel() === 'changes') { <app-changes [view]="view()" [status]="status()" [branch]="branch()" /> }
@@ -71,6 +74,7 @@ export class RepoTab {
   readonly repo = input.required<RepoId>();
   protected readonly store = inject(Store);
   protected readonly ops = inject(Ops);
+  private readonly api = inject(Api);
   private readonly views = inject(RepoViews);
   private readonly work = viewChild.required<ElementRef<HTMLElement>>('work');
   private readonly graph = viewChild.required(Graph);
@@ -97,10 +101,9 @@ export class RepoTab {
   protected readonly strangers = computed(() => {
     const [status, plan] = [this.status(), this.view().outgoing.value()];
     if (!status || !plan || this.explained() !== this.situation() || pushState(status, this.branch(), plan).kind !== 'diverged') return '';
-    const { replaced } = plan.total;
-    const who = names.format(new Set(plan.commits.map((c) => c.author)));
-    const what = replaced === 1 ? `un commit di ${who} che non è mai passato da qui` : `${replaced} commit di ${who} che non sono mai passati da qui`;
-    const how = replaced === 1 ? 'riportalo nel tuo branch, oppure sostituiscilo apposta' : 'riportali nel tuo branch, oppure sostituiscili apposta';
+    const { others } = plan.total;
+    const what = `${others === 1 ? 'un' : others} commit di ${ownersOf(plan)} che il tuo branch non ha`;
+    const how = others === 1 ? 'riportalo nel tuo branch, oppure sostituiscilo apposta' : 'riportali nel tuo branch, oppure sostituiscili apposta';
     return `${plan.destination} ha ${what}. Il push non è partito: prima ${how}.`;
   });
   /** Di che cosa serve sapere i commit: solo se c'è da scegliere o da confermare. */
@@ -133,6 +136,8 @@ export class RepoTab {
     const measure = new ResizeObserver(() => { const { clientWidth: width, clientHeight: height } = this.work().nativeElement; this.size.set({ width, height }); });
     effect(() => measure.observe(this.work().nativeElement));
     inject(DestroyRef).onDestroy(() => measure.disconnect());
+    const looking = setInterval(() => void this.look(), LOOK_MS);
+    inject(DestroyRef).onDestroy(() => clearInterval(looking));
     effect((clean) => { const view = this.view(); clean(() => view.leave()); });
 
     effect(() => { const [view, status] = [this.view(), this.status()]; untracked(() => view.follow(status)); });
@@ -177,6 +182,22 @@ export class RepoTab {
     effect(() => { if (this.view().log.gone() !== null) untracked(() => this.store.setGraphRef(this.repo(), null)); });
   }
 
+  private looking = false;
+  /** Se il file aperto è cambiato nella cartella rilegge lo stato, e con lui le differenze: quelle sullo schermo devono essere le ultime. */
+  protected async look(): Promise<void> {
+    const view = this.view();
+    const open = view.opened();
+    if (this.looking || !open || this.current() || document.visibilityState !== 'visible' || this.api.expired()) return;
+    this.looking = true;
+    try {
+      const { work } = await this.api.file(view.ws, view.repo, open.path);
+      // Intanto lo stato può essere stato riletto.
+      const now = view.opened();
+      if (now?.path === open.path && now.work !== work) await this.store.reread(view.ws, view.repo, 'files');
+      else if (view.diff.stale() !== null) view.readDiff(true);
+    } catch { /* si riprova tra poco; se il server non risponde lo dice già l'avviso di connessione */ } finally { this.looking = false; }
+  }
+
   protected scope(ref: string | null): void {
     const { log } = this.view();
     this.store.setGraphRef(this.repo(), ref);
@@ -193,6 +214,7 @@ export class RepoTab {
     const view = this.view();
     const diff = view.diff.value();
     if (!diff || !view.diffReady() || view.diff.busy() || !('staged' in diff.file.source)) return;
+    view.act([diff.file.path]);
     this.ops.start(view.ws, view.repo, { op: 'hunk', path: diff.file.path, staged: diff.file.source.staged, hunk, digest: diff.view.digest }, 'diff');
   }
 

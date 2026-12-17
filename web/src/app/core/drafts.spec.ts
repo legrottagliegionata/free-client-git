@@ -31,6 +31,17 @@ describe('bozze dei messaggi', () => {
     expect(next.of('a').text).toBe('feat: uno');
   });
 
+  it('prima di un commit la bozza si salva subito: se la finestra si chiude, il server la sa riconoscere', async () => {
+    const drafts = open();
+    drafts.write('a', { text: 'feat: uno', branch: 'x' });
+    drafts.flush();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(saved()).toEqual(['feat: uno']);
+    hide();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.count('saveUi')).toBe(1);
+  });
+
   it('ricaricando prima del salvataggio non si perde nulla, e resta la bozza della stessa finestra', async () => {
     const first = open();
     first.write('a', { text: 'feat: uno' });

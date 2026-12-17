@@ -1,4 +1,4 @@
-import { afterRenderEffect, Component, computed, DestroyRef, effect, ElementRef, inject, input, signal, untracked, viewChild } from '@angular/core';
+import { afterRenderEffect, Component, computed, DestroyRef, effect, ElementRef, inject, input, output, signal, untracked, viewChild } from '@angular/core';
 import { Ops, type OpRun } from '../core/ops';
 import { Busy } from '../ui/busy';
 import { Hint } from '../ui/hint';
@@ -28,7 +28,7 @@ const ICONS: Record<'ok' | 'bad' | 'doubt', IconName> = { ok: 'check', bad: 'war
           @if (it.next) { <p>{{ it.next }}</p> }
           @if ((!plain() && (it.retry || it.fetch)) || run().output()) {
             <p class="acts">
-              @if (!plain() && it.retry && run().operation) { <button type="button" class="button small" (click)="retry()"><app-icon name="reload" />Riprova</button> }
+              @if (!plain() && it.retry && run().operation) { <button type="button" class="button small" (click)="again.emit(run())"><app-icon name="reload" />Riprova</button> }
               @if (!plain() && it.fetch) { <button type="button" class="button small" (click)="fetch()"><app-icon name="sync" />Fetch</button> }
               @if (run().output()) { <button type="button" class="link" [attr.aria-expanded]="open()" (click)="run().open.set(!open())">Output di git<app-icon class="small" [name]="open() ? 'expand' : 'right'" /></button> }
             </p>
@@ -38,17 +38,19 @@ const ICONS: Record<'ok' | 'bad' | 'doubt', IconName> = { ok: 'check', bad: 'war
       </div>
     } @else {
       <div class="line running">
-        <span class="ring" aria-hidden="true"></span>
-        <p class="title" role="status">{{ doing() }}<span class="since" aria-hidden="true">{{ since() }}</span></p>
+        <div class="doing"><span class="ring" aria-hidden="true"></span><p class="title" role="status">{{ doing() }}</p><span class="since" aria-hidden="true">{{ since() }}</span></div>
+        <div class="controls">
         @if (run().output()) { <button type="button" class="link" [attr.aria-expanded]="open()" (click)="run().open.set(!open())">Output<app-icon class="small" [name]="open() ? 'expand' : 'right'" /></button> }
-        <button type="button" class="button small" [appBusy]="run().cancelling()" (click)="ops.cancel(run())"><app-icon class="small" name="x" />Interrompi</button>
+        <button type="button" class="button small" [appBusy]="run().cancelling()" (click)="ops.cancel(run())"><app-icon class="small" name="x" />Interrompi</button></div>
       </div>
       @if (run().problem(); as text) { <p class="problem" role="alert">{{ text }}</p> }
     }
     @if (open() && run().output()) { <pre #text tabindex="0" aria-label="Output di git" (scroll)="scrolled()">{{ run().output() }}</pre> }
   `,
   styles: `
-    :host { --tint: var(--accent); display: flex; flex: none; flex-direction: column; min-height: 0; overflow: hidden; border-radius: 9px; background: var(--panel); box-shadow: 0 0 0 1px var(--line); font-size: 12px; }
+    :host { --tint: var(--accent); display: flex; flex: none; flex-direction: column; min-height: 36px; overflow: hidden auto; border-radius: 9px; background: var(--panel); box-shadow: 0 0 0 1px var(--line); font-size: 12px; }
+    /* L'output si accorcia, ma qualche riga resta. */
+    :host(:has(pre)) { min-height: 104px; }
     :host(.flat) { border-bottom: 1px solid var(--line); border-radius: 0; box-shadow: none; }
     .line { display: flex; flex: none; align-items: flex-start; gap: 9px; padding: 9px 8px 9px 12px; }
     .line > app-icon { margin-top: 1px; }
@@ -66,14 +68,17 @@ const ICONS: Record<'ok' | 'bad' | 'doubt', IconName> = { ok: 'check', bad: 'war
     .bad .close, .doubt .close { color: inherit; }
     .link { display: inline-flex; flex: none; align-items: center; gap: 4px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--accent); font-weight: 600; white-space: nowrap; }
     .link:hover { text-decoration: underline; }
-    .running { align-items: center; padding: 5px 8px 5px 12px; }
-    .running .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .since { margin-left: 7px; color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+    /* Dove non c'è posto per tutto i comandi vanno sotto: che cosa è in corso e da quanto si legge sempre. */
+    .running { flex-wrap: wrap; align-items: center; gap: 4px 9px; padding: 5px 8px 5px 12px; }
+    .doing { display: flex; flex: 1 1 auto; align-items: center; gap: 9px; min-width: 0; max-width: 100%; min-height: 26px; }
+    .controls { display: flex; flex: none; align-items: center; gap: 9px; margin-left: auto; }
+    .running .title { min-width: 0; overflow-wrap: anywhere; }
+    .since { flex: none; margin-left: -2px; color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
     .ring { flex: none; width: 13px; height: 13px; border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent); border-top-color: var(--accent); border-radius: 50%; }
     @media (prefers-reduced-motion: no-preference) { .ring { animation: spin .8s linear infinite; } }
     @keyframes spin { to { transform: rotate(1turn); } }
     .problem { padding: 0 12px 8px; color: var(--bad); }
-    pre { flex: 0 1 auto; min-height: 44px; max-height: 190px; margin: 0; overflow: auto; padding: 8px 12px; border-top: 1px solid var(--line); background: var(--panel2); color: var(--text); font: 11.5px/17px var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+    pre { flex: 0 1 auto; min-height: 38px; max-height: 190px; margin: 0; overflow: auto; padding: 8px 12px; border-top: 1px solid var(--line); background: var(--panel2); color: var(--text); font: 11.5px/17px var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
   `,
   host: { '(mouseenter)': 'held.set(true)', '(mouseleave)': 'held.set(false)', '(focusin)': 'held.set(true)', '(focusout)': 'held.set(false)' },
 })
@@ -81,6 +86,8 @@ export class JobOutput {
   readonly run = input.required<OpRun>();
   /** In una finestra, che ha già i propri pulsanti per chiudere e riprovare. */
   readonly plain = input(false);
+  /** Si vuole riprovare. Che cosa mandare lo decide chi lo mostra, da ciò che c'è adesso: la richiesta di prima può essere vecchia. */
+  readonly again = output<OpRun>();
   protected readonly ops = inject(Ops);
   protected readonly icons = ICONS;
   /** Lo si sta leggendo: non se ne va. */
@@ -113,6 +120,5 @@ export class JobOutput {
 
   protected scrolled(): void { const { scrollTop, scrollHeight, clientHeight } = this.text()!.nativeElement; this.following = scrollTop + clientHeight >= scrollHeight - 8; }
   protected close(): void { this.ops.dismiss(this.run()); }
-  protected retry(): void { const { ws, repo, operation, place } = this.run(); if (operation) this.ops.start(ws, repo, operation, place); }
   protected fetch(): void { const { ws, repo, place } = this.run(); this.ops.start(ws, repo, { op: 'fetch' }, place); }
 }

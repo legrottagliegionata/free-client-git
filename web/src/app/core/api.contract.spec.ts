@@ -94,6 +94,8 @@ describe('Api con il server vero', () => {
     const id = await idOf(core);
     core.write('README.md', 'cambiato\n');
     expect((await api.diff('w1', id, { path: 'README.md' }, { staged: false })).hunks.length).toBe(1);
+    const [line] = await collect(api.status('w1', [id]));
+    expect(`${(await api.file('w1', id, 'README.md')).work} `).toBe(line!.files[0]!.mark!.replace(/[^ ]*$/, ''));
     const staged = await collect<JobLine>(api.run('w1', id, { op: 'stage', paths: ['README.md'] }));
     expect([staged[0]!.type, staged.at(-1)]).toEqual(['start', expect.objectContaining({ type: 'end', ok: true })]);
     const amended = await collect<JobLine>(api.run('w1', id, { op: 'commit', message: 'S3-1 rifatto', amend: true }));

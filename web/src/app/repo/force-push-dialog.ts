@@ -17,10 +17,10 @@ import { JobOutput } from './job-output';
 import { refName } from './labels';
 import { busyReason } from './op-words';
 import { personOf } from './people';
+import { ownersOf } from './push-state';
 import type { RepoView } from './repo-view';
 
 export const FORCE_DIALOG = { panelClass: 'dialog', backdropClass: 'shade', width: '640px', maxWidth: '94vw', ariaLabelledBy: 'force-title', autoFocus: 'first-heading' } as const;
-const list = new Intl.ListFormat('it');
 
 /**
  * Push forzato: che cosa sparisce dal remoto e che cosa ne prende il posto. Si invia solo ciò che qui si è letto: se il branch o il
@@ -43,14 +43,14 @@ const list = new Intl.ListFormat('it');
         @if (it.total.replaced === 0) {
           <app-empty class="compact" icon="check" heading="Non c’è nulla da sostituire"><p>Il remoto non ha commit che qui mancano: basta un push normale.</p></app-empty>
         } @else {
-          @if (!it.integrated && !job()) {
+          @if (it.total.others && !job()) {
             <div class="others"><app-icon name="warn" /><div>
-              <p class="strong">{{ it.total.replaced === 1 ? 'Questo commit non è mai passato' : 'Questi commit non sono mai passati' }} dal tuo branch: {{ it.total.replaced === 1 ? 'è' : 'sono' }} di {{ authors() }}.</p>
-              <p>Con il push forzato {{ it.total.replaced === 1 ? 'sparisce' : 'spariscono' }} dal remoto, anche per chi ci sta lavorando. Di solito conviene {{ it.total.replaced === 1 ? 'riportarlo' : 'riportarli' }} qui prima.</p>
-              <label><input class="check" type="checkbox" [checked]="sure()" (change)="sure.set(!sure())">Ho controllato: il lavoro di {{ authors() }} si può togliere dal remoto</label>
+              <p class="strong">{{ which(it) }} lavoro di {{ owners() }}, e il tuo branch non {{ it.total.others === 1 ? 'lo ha' : 'li ha' }}.</p>
+              <p>Con il push forzato {{ it.total.others === 1 ? 'sparisce' : 'spariscono' }} dal remoto, anche per chi ci sta lavorando. Di solito conviene {{ it.total.others === 1 ? 'riportarlo' : 'riportarli' }} qui prima.</p>
+              <label><input class="check" type="checkbox" [checked]="sure()" (change)="sure.set(!sure())">Ho controllato: il lavoro di {{ owners() }} si può togliere dal remoto</label>
             </div></div>
           }
-          <section><h2>Spariscono dal remoto<app-badge tone="bad">{{ it.total.replaced }}</app-badge>@if (it.integrated) { <span class="note">la versione precedente dei tuoi commit</span> }</h2>
+          <section><h2>Spariscono dal remoto<app-badge tone="bad">{{ it.total.replaced }}</app-badge><span class="note">{{ whose(it) }}</span></h2>
             <ng-container [ngTemplateOutlet]="commits" [ngTemplateOutletContext]="{ $implicit: rows(it.commits), more: it.total.replaced - it.commits.length, gone: true }" /></section>
           <section><h2>Prendono il loro posto<app-badge tone="up">{{ it.total.added }}</app-badge></h2>
             @if (it.added.length) { <ng-container [ngTemplateOutlet]="commits" [ngTemplateOutletContext]="{ $implicit: rows(it.added), more: it.total.added - it.added.length }" /> }
@@ -63,14 +63,14 @@ const list = new Intl.ListFormat('it');
       @if (failed()) { <button type="button" class="button" (click)="again()"><app-icon name="sync" />Fetch e ricontrolla</button> }
       <p class="muted grow">{{ running() ? 'Puoi chiudere: continua da solo.' : waiting() }}</p>
       @if (plan() && plan()!.total.replaced && !failed()) {
-        <button type="button" class="button primary" [appBusy]="running()" [disabled]="waiting() !== '' || (!plan()!.integrated && !sure())" (click)="confirm()"><app-icon name="up" />Sostituisci {{ commitsOf(plan()!.total.replaced) }} su {{ plan()!.destination }}</button>
+        <button type="button" class="button primary" [appBusy]="running()" [disabled]="waiting() !== '' || (plan()!.total.others > 0 && !sure())" (click)="confirm()"><app-icon name="up" />Sostituisci {{ commitsOf(plan()!.total.replaced) }} su {{ plan()!.destination }}</button>
       }
     </footer>
 
     <ng-template #commits let-rows let-more="more" let-gone="gone">
       <ul [class.gone]="gone">
         @for (row of rows; track row.sha) {
-          <li><span class="mark face" aria-hidden="true" [attr.data-color]="row.person.color">{{ row.person.initials }}</span><span class="subject">{{ row.subject }}</span><span class="who">{{ row.author }}</span><span class="when" [appHint]="row.exact">{{ row.when }}</span><span class="mono">{{ row.sha.slice(0, 8) }}</span></li>
+          <li><span class="mark face" aria-hidden="true" [attr.data-color]="row.person.color">{{ row.person.initials }}</span><span class="subject">{{ row.subject }}</span><span class="who" [class.other]="row.other !== undefined">{{ row.other ?? row.author }}</span><span class="when" [appHint]="row.exact">{{ row.when }}</span><span class="mono">{{ row.sha.slice(0, 8) }}</span></li>
         }
         @if (more > 0) { <li class="more">e altri {{ more }}</li> }
       </ul>
@@ -92,6 +92,7 @@ const list = new Intl.ListFormat('it');
     .gone .subject { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--bad) 60%, transparent); }
     .who, .when, li .mono { flex: none; color: var(--muted); font-size: 12px; }
     .who { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .who.other { color: var(--bad); font-weight: 620; }
     .more { color: var(--muted); font-size: 12px; }
     .nothing { color: var(--muted); }
     .others { display: flex; gap: 10px; padding: 12px 14px; border-radius: 9px; background: var(--bad-bg); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 35%, transparent); }
@@ -124,7 +125,15 @@ export class ForcePushDialog {
   /** Perché la conferma deve aspettare: nel repository c'è un'altra operazione. */
   protected readonly waiting = computed(() => { const run = this.ops.current(this.view.ws, this.view.repo); return run !== this.job() ? busyReason(run) : ''; });
   protected readonly failed = computed(() => { const run = this.job(); return run !== null && !run.busy() && !run.outcome()?.ok; });
-  protected readonly authors = computed(() => list.format(new Set(this.plan()?.commits.map((c) => c.author))));
+  protected readonly owners = computed(() => { const plan = this.plan(); return plan ? ownersOf(plan) : ''; });
+  protected which({ total }: Replaced): string {
+    if (total.others === total.replaced) return total.others === 1 ? 'Questo commit è' : 'Questi commit sono';
+    return total.others === 1 ? 'Uno di questi commit è' : `${total.others} di questi commit sono`;
+  }
+  protected whose({ total, integrated }: Replaced): string {
+    if (total.others) return total.others === total.replaced ? '' : `${total.others} di altri, ${total.replaced - total.others} ${total.replaced - total.others === 1 ? 'tuo' : 'tuoi'}`;
+    return integrated ? 'la versione precedente degli stessi commit' : `${total.replaced === 1 ? 'tuo, ma mai passato' : 'tuoi, ma mai passati'} da questo branch: forse da un altro computer`;
+  }
   protected readonly summary = computed(() => {
     if (this.running()) return this.job()!.kind === 'fetch' ? 'Fetch in corso' : 'In corso';
     if (this.failed()) return 'Non è andata come previsto: leggi perché, e ricontrolla prima di riprovare';
@@ -147,7 +156,7 @@ export class ForcePushDialog {
     });
   }
 
-  protected rows(commits: readonly Commit[]) { return commits.map((c) => ({ ...c, person: personOf(c.author), when: shortDate(c.date, this.clock.now()), exact: exactDate(c.date) })); }
+  protected rows(commits: readonly (Commit & { other?: string })[]) { return commits.map((c) => ({ ...c, person: personOf(c.author), when: shortDate(c.date, this.clock.now()), exact: exactDate(c.date) })); }
 
   protected async read(): Promise<void> {
     const turn = ++this.turn;
@@ -163,7 +172,7 @@ export class ForcePushDialog {
 
   protected confirm(): void {
     const plan = this.plan();
-    if (!plan || this.job() || !this.guard.ready() || !(plan.integrated || this.sure())) return;
+    if (!plan || this.job() || !this.guard.ready() || (plan.total.others > 0 && !this.sure())) return;
     const { sha, remoteSha, destination } = plan;
     this.job.set(this.ops.start(this.view.ws, this.view.repo, { op: 'forcePush', ref: this.ref, sha, remoteSha, destination }, 'top'));
     this.focusTitle();

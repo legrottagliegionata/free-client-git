@@ -7,6 +7,7 @@ import { Shell } from '../shell/shell';
 import { branch, repo, status, workspace } from '../testing/fake-api';
 import { commit, diffOf, FakeGit, history, sha } from '../testing/fake-git';
 import { cleanup, render, textOf, type Page } from '../testing/render';
+import { QUIET_MS } from '../ui/phase-guard';
 
 const REF = 'refs/heads/feature/x';
 const M = (path: string): FileChange => ({ path, index: '.', worktree: 'M' });
@@ -47,11 +48,21 @@ describe('lavorare nella tab di un repository', () => {
   });
   afterEach(() => { cleanup(); sessionStorage.clear(); });
 
-  const open = async () => { page = await render(Shell, api); await page.settle(); await page.settle(); };
+  const open = async (quiet = 0) => { page = await render(Shell, api, [{ provide: QUIET_MS, useValue: quiet }]); await page.settle(); await page.settle(); };
   /** Senza modifiche la tab si apre sui dettagli del commit. */
   const openChanges = async () => { await open(); await page.click(page.all('aside app-segments input')[0]!); };
   const until = (check: () => void) => vi.waitFor(async () => { await page.settle(); check(); }, 5_000);
-  const asked = (): Operation[] => api.operations.map((o) => o.operation);
+  /** Le operazioni arrivate. Di ogni file che entra o esce dallo stage si controlla che sia detto com'era, e qui non si ripete. */
+  const asked = (): Operation[] => api.operations.map(({ operation }) => {
+    if (operation.op !== 'stage' && operation.op !== 'unstage') return operation;
+    const { seen = [], ...rest } = operation;
+    expect(seen.flatMap((f) => [f.path, ...(f.old === undefined ? [] : [f.old])])).toEqual(operation.paths);
+    for (const { digest, mark } of seen) expect([digest, mark].filter(Boolean).length).toBe(1);
+    return rest;
+  });
+  const seen = (n: number) => { const { operation } = api.operations[n]!; return 'seen' in operation ? operation.seen : undefined; };
+  /** Qualcun altro cambia il repository. */
+  const changed = async () => { api.emit({ type: 'changed', repo: 'a', what: 'index' }); await new Promise((ok) => setTimeout(ok, 200)); await page.settle(); };
   const idle = () => until(() => expect(page.all('app-repo-tab [aria-busy=true], app-changes .going').length).toBe(0));
 
   const list = (title: string) => page.all('app-changes app-file-list .scroller').find((l) => l.getAttribute('aria-label') === title);
@@ -180,7 +191,6 @@ describe('lavorare nella tab di un repository', () => {
       await page.click(row('Non in stage', 'b.ts'));
       await write('feat: in corso');
       field().focus();
-      const changed = async () => { api.emit({ type: 'changed', repo: 'a', what: 'index' }); await new Promise((ok) => setTimeout(ok, 200)); await page.settle(); };
       files(M('0.ts'), M('a.ts'), M('b.ts'), M('c.ts'), S('z.ts'));
       await changed();
       expect([chosen('Non in stage'), field().value, document.activeElement]).toEqual([['b.ts'], 'feat: in corso', field()]);
@@ -198,9 +208,125 @@ describe('lavorare nella tab di un repository', () => {
       expect(said('app-changes')).toContain('Un altro programma sta usando questo repository');
       expect(names('Non in stage')).toEqual(['a.ts']);
       api.ends.clear();
+      // Riprova manda i file come si vedono adesso, non come la prima volta.
+      api.works.set('a.ts', 'w2');
+      api.diffs.set('a.ts', diffOf('+nuovo'));
+      await changed();
       await page.click(page.byText('app-changes app-job-output button', 'Riprova'));
       await idle();
+      expect([seen(0), seen(1)]).toEqual([[{ path: 'a.ts', digest: '+contenuto di a.ts' }], [{ path: 'a.ts', digest: '+nuovo' }]]);
       expect([names('In stage'), page.all('app-changes app-job-output').length]).toEqual([['a.ts'], 0]);
+    });
+  });
+
+  describe('in stage va solo ciò che si è visto', () => {
+    const inView = () => textOf(page.all('app-diff-view code')[0]);
+    const enter = async () => { page.all('aside')[0]!.dispatchEvent(new PointerEvent('pointerenter')); await page.settle(); await page.settle(); };
+
+    it('del file aperto si manda l\'impronta di ciò che si vede, degli altri il segno che ne dava l\'elenco', async () => {
+      files({ path: 'a.ts', index: 'M', worktree: 'M' }, M('b.ts'), NEW('c.ts'));
+      api.works.set('b.ts', 'w7');
+      await open();
+      await page.click(page.byText('app-changes h2 button', 'Tutti in stage'));
+      await idle();
+      expect(seen(0)).toEqual([{ path: 'a.ts', digest: '+contenuto di a.ts' }, { path: 'b.ts', mark: 'w7 .' }, { path: 'c.ts', mark: 'w1 ?' }]);
+      expect(asked().length).toBe(1);
+    });
+
+    it('se si guarda il lato in stage, o le differenze non sono arrivate, vale il segno', async () => {
+      files({ path: 'a.ts', index: 'M', worktree: 'M' }, M('b.ts'));
+      await open();
+      await page.click(row('In stage', 'a.ts'));
+      row('Non in stage', 'a.ts').querySelector('button')!.click();
+      await idle();
+      api.hold('diff:b.ts');
+      await page.click(row('Non in stage', 'b.ts'));
+      await page.key(list('Non in stage')!, { key: ' ' });
+      await idle();
+      expect([seen(0), seen(1)]).toEqual([[{ path: 'a.ts', mark: 'w1 M' }], [{ path: 'b.ts', mark: 'w1 .' }]]);
+      expect(asked().length).toBe(2);
+    });
+
+    it('i file rifiutati si leggono per nome, e le differenze si rileggono', async () => {
+      files(M('a.ts'), M('b.ts'));
+      api.ends.set('stage', { ok: true, check: true, files: ['a.ts'], message: 'File messo in stage, 1 no. È cambiato dopo che l\'hai visto: controllalo e riprova' });
+      await open();
+      api.effect = () => {};
+      api.diffs.set('a.ts', diffOf('+testo di un agente'));
+      await page.click(page.byText('app-changes h2 button', 'Tutti in stage'));
+      await idle();
+      expect(said('app-changes')).toMatch(/File messo in stage, 1 no .*È cambiato dopo che l'hai visto/);
+      expect([page.all('app-changes app-job-output li').map(textOf), inView()]).toEqual([['a.ts'], 'testo di un agente']);
+    });
+
+    it('se il file aperto cambia lo si rilegge quando il puntatore entra nel riquadro, e ogni 5 secondi; se è uguale non si rilegge nulla', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      try {
+        files(M('a.ts'));
+        await open();
+        await enter();
+        const reads = () => [api.count('file'), api.statusReads.length];
+        const [asks, status] = reads();
+        expect(asks).toBe(1);
+        api.works.set('a.ts', 'w2');
+        api.diffs.set('a.ts', diffOf('+di un agente'));
+        await enter();
+        await until(() => expect(inView()).toBe('di un agente'));
+        expect(reads()).toEqual([asks! + 1, status! + 1]);
+        api.works.set('a.ts', 'w3');
+        api.diffs.set('a.ts', diffOf('+ancora'));
+        vi.advanceTimersByTime(5_000);
+        await until(() => expect(inView()).toBe('ancora'));
+        const before = reads();
+        const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        vi.advanceTimersByTime(10_000);
+        await page.settle();
+        expect(reads()).toEqual(before);
+        hidden.mockRestore();
+        await page.click(page.all('aside app-segments input')[1]!);
+        vi.advanceTimersByTime(10_000);
+        await page.settle();
+        expect(reads()).toEqual(before);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('anche tornando alla finestra', async () => {
+      files(M('a.ts'));
+      await open();
+      api.diffs.set('a.ts', diffOf('+di un agente'));
+      window.dispatchEvent(new Event('focus'));
+      await until(() => expect(inView()).toBe('di un agente'));
+    });
+
+    it('freccia e Spazio nello stesso istante valgono per il file nuovo', async () => {
+      files(M('a.ts'), M('b.ts'));
+      await open();
+      const press = (key: string) => list('Non in stage')!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      list('Non in stage')!.focus();
+      press('ArrowDown');
+      press(' ');
+      await idle();
+      expect(asked()).toEqual([{ op: 'stage', paths: ['b.ts'] }]);
+    });
+
+    it('appena l\'elenco o lo stage cambiano per mano di altri, Spazio e Commit aspettano un momento; dopo le proprie azioni no', async () => {
+      files(M('a.ts'), M('b.ts'), M('c.ts'), M('d.ts'), S('z.ts'));
+      await open(700);
+      await write('feat: uno');
+      list('Non in stage')!.focus();
+      files(M('b.ts'), M('c.ts'), M('d.ts'), S('y.ts'), S('z.ts'));
+      await changed();
+      await page.key(list('Non in stage')!, { key: ' ' });
+      await page.click(commitButton());
+      expect(asked()).toEqual([]);
+      await new Promise((ok) => setTimeout(ok, 750));
+      await page.key(list('Non in stage')!, { key: ' ' });
+      await idle();
+      await page.key(list('Non in stage')!, { key: ' ' });
+      await idle();
+      await page.click(commitButton());
+      await idle();
+      expect(asked().map((o) => o.op)).toEqual(['stage', 'stage', 'commit']);
     });
   });
 
@@ -337,6 +463,80 @@ describe('lavorare nella tab di un repository', () => {
       expect([field().value, enabled(commitButton())]).toEqual(['commit 5, corretto', true]);
     });
 
+    it('della propria correzione non si dice che l\'ultimo commit è cambiato', async () => {
+      await openChanges();
+      await page.click(amend());
+      await until(() => expect(field().value).toBe('commit 5'));
+      await write('commit 5, corretto');
+      const release = api.hold('end:commit');
+      api.effect = () => {};
+      await page.click(commitButton());
+      // Il commit c'è già, ma un hook successivo è ancora in corso.
+      set({ head: sha(6) });
+      await page.store.refresh(['a']);
+      await page.settle();
+      expect(textOf(page.all('app-commit-form')[0])).not.toContain('è cambiato');
+      release();
+      await idle();
+      expect([field().value, textOf(page.all('app-commit-form')[0]).includes('è cambiato')]).toEqual(['', false]);
+    });
+
+    describe('il branch è cambiato sotto la tab', () => {
+      const away = async (name: string | null) => { set({ branch: name, upstream: name && `origin/${name}` }); await page.store.refresh(['a']); await page.settle(); };
+      const form = () => textOf(page.all('app-commit-form')[0]);
+
+      it('accanto al pulsante si leggono tutti e due, il pulsante dice dove, e la prima volta si conferma', async () => {
+        files(S('a.ts'), S('b.ts'));
+        await open();
+        await write('feat: per x');
+        expect(textOf(commitButton())).toBe('Commit di 2 file');
+        await away('altro');
+        expect([form(), textOf(commitButton())]).toEqual([expect.stringMatching(/cominciato questo messaggio su feature\/x.*altro/), 'Commit di 2 file su altro']);
+        await page.click(commitButton());
+        expect([asked(), textOf(dialog())]).toEqual([[], expect.stringMatching(/altro.*feature\/x/)]);
+        await page.click(page.byText('[role=dialog] button', 'Annulla'));
+        expect([asked(), field().value]).toEqual([[], 'feat: per x']);
+        await page.click(commitButton());
+        api.ends.set('commit', { ok: false, code: 'failed', message: 'No' });
+        await page.click(page.byText('[role=dialog] button', 'su altro'));
+        await idle();
+        expect(asked()).toEqual([expect.objectContaining({ op: 'commit', seen: expect.objectContaining({ branch: 'altro' }) })]);
+        // Confermato una volta, non lo si chiede più.
+        expect([form().includes('feature/x'), textOf(commitButton())]).toEqual([false, 'Commit di 2 file']);
+        await page.click(commitButton());
+        await idle();
+        expect(asked().length).toBe(2);
+      });
+
+      it('tornando al branch di prima l\'avviso se ne va; un messaggio cominciato dopo è del branch nuovo; resta dopo un riavvio', async () => {
+        files(S('a.ts'));
+        await open();
+        await write('feat: per x');
+        await away('altro');
+        await away('feature/x');
+        expect(form()).not.toContain('cominciato');
+        await away('altro');
+        await write('');
+        await write('feat: per altro');
+        expect(form()).not.toContain('cominciato');
+        await until(() => expect(api.saved['drafts']).toMatchObject({ a: expect.anything() }));
+        expect(Object.values((api.saved['drafts'] as Record<string, object>)['a']!)).toEqual([expect.objectContaining({ text: 'feat: per altro', branch: 'altro' })]);
+      });
+
+      it('con HEAD staccato si dice che il commit non sta su nessun branch, e si conferma', async () => {
+        files(S('a.ts'));
+        set({ branch: null, upstream: null });
+        await open();
+        await write('feat: nel nulla');
+        expect([form(), textOf(commitButton())]).toEqual([expect.stringMatching(/nessun branch/), 'Commit di 1 file senza branch']);
+        await page.click(commitButton());
+        expect(asked()).toEqual([]);
+        await page.click(page.byText('[role=dialog] button', 'senza branch'));
+        await idle();
+        expect(asked()).toEqual([expect.objectContaining({ op: 'commit', seen: expect.objectContaining({ branch: null }) })]);
+      });
+    });
+
     it('la bozza del messaggio sopravvive al cambio di tab', async () => {
       await openChanges();
       await write('feat: di a');
@@ -361,6 +561,8 @@ describe('lavorare nella tab di un repository', () => {
       expect(said('app-changes')).toContain('Commit non riuscito');
       expect(textOf(page.all('app-changes pre')[0])).toBe('manca un <b>test</b>');
       expect(page.all('app-changes pre b').length).toBe(0);
+      // Si riprova dal pulsante, che registra ciò che si vede: l'avviso non ripete il commit di prima.
+      expect([said('app-changes').includes('qui sotto'), page.all('app-changes app-job-output button').some((b) => b.textContent!.includes('Riprova'))]).toEqual([true, false]);
     });
 
     it('durante un commit lungo si vede l\'output e il resto della tab si usa; i pulsanti dicono perché sono fermi', async () => {
@@ -443,7 +645,7 @@ describe('lavorare nella tab di un repository', () => {
 
     it('un push diretto su un branch protetto si conferma, leggendo branch, remoto e commit', async () => {
       ready({ branch: 'develop', upstream: 'origin/develop', ahead: 2 }, { missing: 0 });
-      api.replacedBy.set('refs/heads/develop', { sha: sha(5), added: [commit(5), commit(4)], total: { added: 2, replaced: 0 }, destination: 'origin/develop' });
+      api.replacedBy.set('refs/heads/develop', { sha: sha(5), added: [commit(5), commit(4)], total: { added: 2, replaced: 0, others: 0 }, destination: 'origin/develop' });
       await open();
       await page.click(top('Push'));
       expect(asked()).toEqual([]);
@@ -454,6 +656,44 @@ describe('lavorare nella tab di un repository', () => {
       await page.click(page.byText('[role=dialog] button', 'Invia 2 commit su origin/develop'));
       await idle();
       expect(asked()).toEqual([{ op: 'push', ref: 'refs/heads/develop', sha: sha(5), destination: 'origin/develop' }]);
+    });
+
+    it('la conferma di un push diretto ha sempre i suoi commit, o dice che l\'elenco manca', async () => {
+      ready({ branch: 'develop', upstream: 'origin/develop', ahead: 2 }, { missing: 0 });
+      api.replacedBy.set('refs/heads/develop', { sha: sha(5), added: [commit(5), commit(4)], total: { added: 2, replaced: 0, others: 0 }, destination: 'origin/develop' });
+      const release = api.hold('replaced');
+      await open();
+      await page.click(top('Push'));
+      await page.click(top('Push'));
+      expect(page.all('[role=dialog]').length).toBe(0);
+      release();
+      await until(() => expect(page.all('[role=dialog]').length).toBe(1));
+      expect(textOf(dialog())).toContain('commit 5');
+      await page.click(page.byText('[role=dialog] button', 'Annulla'));
+      // Letto di un altro commit: si chiede di nuovo, e se non si riesce lo si dice.
+      set({ head: sha(6), ahead: 3 });
+      api.errors.set('replaced', new ApiError('Non riesco', 500));
+      await page.store.refresh(['a']);
+      await page.settle();
+      expect(page.all('[role=dialog]').length).toBe(0);
+      await page.click(top('Push'));
+      await until(() => expect(page.all('[role=dialog]').length).toBe(1));
+      expect(textOf(dialog())).toMatch(/elenco dei commit non si riesce a leggere/);
+      expect(textOf(dialog())).not.toContain('commit 5');
+    });
+
+    it('Riprova di un push manda ciò che il branch è adesso', async () => {
+      ready({ ahead: 1 });
+      api.ends.set('push', { ok: false, code: 'auth', message: 'Accesso rifiutato' });
+      await open();
+      await page.click(top('Push'));
+      await idle();
+      set({ head: sha(6), ahead: 2 });
+      await page.store.refresh(['a']);
+      await page.settle();
+      await page.click(page.byText('.left app-job-output button', 'Riprova'));
+      await idle();
+      expect(asked().map((o) => 'sha' in o && o.sha)).toEqual([sha(5), sha(6)]);
     });
 
     it('un push annullato si dice incerto, e propone un fetch', async () => {
@@ -486,7 +726,7 @@ describe('lavorare nella tab di un repository', () => {
     describe('push forzato', () => {
       const amended = (over = {}) => {
         ready({ ahead: 1, behind: 1 });
-        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(9), commits: [commit(9, { subject: 'versione vecchia' })], added: [commit(5, { subject: 'versione nuova' })], total: { added: 1, replaced: 1 }, ...over });
+        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(9), commits: [commit(9, { subject: 'versione vecchia' })], added: [commit(5, { subject: 'versione nuova' })], total: { added: 1, replaced: 1, others: 0 }, ...over });
       };
 
       it('dopo un amend di un commit già inviato il pulsante diventa "Push forzato…" e apre il dialogo', async () => {
@@ -508,28 +748,41 @@ describe('lavorare nella tab di un repository', () => {
         expect([text.includes('versione vecchia'), text.includes('versione nuova'), dialog().querySelectorAll('input[type=checkbox]').length]).toEqual([true, true, 0]);
         expect(document.activeElement?.tagName).toBe('H1');
         // Ciò che si sa dopo l'apertura non cambia ciò che si conferma.
-        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(8), commits: [commit(8)], total: { added: 1, replaced: 1 } });
+        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(8), commits: [commit(8)], total: { added: 1, replaced: 1, others: 0 } });
         await page.click(page.byText('[role=dialog] button', 'Sostituisci 1 commit'));
         await idle();
         expect(asked()).toEqual([{ op: 'forcePush', ref: REF, sha: sha(5), remoteSha: sha(9), destination: 'origin/feature/x' }]);
       });
 
-      it('il dialogo elenca i commit sostituiti e, se integrated è false, avvisa che sono di altri', async () => {
-        amended({ integrated: false, commits: [commit(9, { author: 'Marco Riva' }), commit(8, { author: 'Sara Conti' }), commit(7, { author: 'Marco Riva' })], total: { added: 1, replaced: 3 } });
+      const theirs = (n: number, author: string) => ({ ...commit(n, { author }), other: author });
+
+      it('se c\'è lavoro di altri il push non parte; il dialogo dice di chi e quanto, e vuole una conferma in più', async () => {
+        // Passati da qui e poi tolti: sono di altri lo stesso.
+        amended({ integrated: true, commits: [theirs(9, 'Marco Riva'), theirs(8, 'Sara Conti'), commit(7)], total: { added: 1, replaced: 3, others: 2 } });
         await open();
-        // Da qui il push normale non può riuscire: si spiega, e il push forzato si sceglie apposta.
         await until(() => expect(enabled(top('Push'))).toBe(true));
+        expect(textOf(top('Push'))).toBe('Push 1');
         await page.click(top('Push'));
         expect(asked()).toEqual([]);
-        expect(textOf(page.all('.left [role=alert]')[0])).toContain('non sono mai passati da qui');
+        expect(textOf(page.all('.left [role=alert]')[0])).toContain('ha 2 commit di Marco Riva e Sara Conti che il tuo branch non ha');
         await page.click(page.byText('.left button', 'Push forzato…'));
         await page.settle();
-        expect(textOf(dialog())).toMatch(/non sono mai passati dal tuo branch: sono di Marco Riva e Sara Conti/);
+        expect(textOf(dialog())).toMatch(/2 di questi commit sono lavoro di Marco Riva e Sara Conti, e il tuo branch non li ha/);
+        expect(textOf(dialog())).not.toContain('versione precedente');
         for (const subject of ['commit 9', 'commit 8', 'commit 7']) expect(textOf(dialog())).toContain(subject);
         const confirm = page.byText('[role=dialog] button', 'Sostituisci 3 commit') as HTMLButtonElement;
         expect(confirm.disabled).toBe(true);
         await page.click(dialog().querySelector('input')!);
         expect(confirm.disabled).toBe(false);
+      });
+
+      it('i propri commit mai passati da qui si sostituiscono, ma lo si legge', async () => {
+        amended({ integrated: false });
+        await open();
+        await until(() => expect(textOf(top('Push'))).toBe('Push forzato…'));
+        await page.click(top('Push forzato…'));
+        await page.settle();
+        expect([dialog().querySelectorAll('input').length, textOf(dialog())]).toEqual([0, expect.stringContaining('tuo, ma mai passato da questo branch')]);
       });
 
       it('se nel frattempo il remoto è cambiato lo dice, e per riprovare si ricontrolla tutto', async () => {
@@ -541,7 +794,7 @@ describe('lavorare nella tab di un repository', () => {
         await page.click(page.byText('[role=dialog] button', 'Sostituisci 1 commit'));
         await until(() => expect(textOf(dialog())).toContain('non è più al commit mostrato'));
         expect([...dialog().querySelectorAll('button')].some((b) => b.textContent!.includes('Sostituisci'))).toBe(false);
-        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(8), integrated: false, commits: [commit(8, { author: 'Marco Riva' })], total: { added: 1, replaced: 1 } });
+        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(8), integrated: false, commits: [theirs(8, 'Marco Riva')], total: { added: 1, replaced: 1, others: 1 } });
         await page.click(page.byText('[role=dialog] button', 'Fetch e ricontrolla'));
         await until(() => expect(textOf(dialog())).toContain('Marco Riva'));
         expect(asked().map((o) => o.op)).toEqual(['forcePush', 'fetch']);

@@ -1,13 +1,16 @@
+import { Dialog } from '@angular/cdk/dialog';
 import { Component, computed, effect, ElementRef, inject, input, signal, untracked, viewChild } from '@angular/core';
-import type { BranchInfo, RepoStatus } from '../../../../shared/api';
+import type { BranchInfo, Operation, RepoStatus } from '../../../../shared/api';
 import { Api } from '../core/api';
 import { integrationName, shortRef } from '../core/branch-state';
 import { Drafts, MAX_DRAFT } from '../core/drafts';
 import { Ops } from '../core/ops';
 import { plural } from '../core/repos';
 import { Busy } from '../ui/busy';
+import { ask } from '../ui/confirm';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
+import { QUIET_MS } from '../ui/phase-guard';
 import { refName } from './labels';
 import { busyReason } from './op-words';
 import { isShielded } from './push-state';
@@ -42,14 +45,16 @@ let forms = 0;
     </div>
     @if (warning(); as why) { <p class="note warn"><app-icon name="warn" /><span>{{ why }}</span></p> }
     @if (kept(); as why) { <p class="note warn" role="status"><app-icon name="info" /><span>{{ why }}</span></p> }
-    <button type="button" class="button primary" [appBusy]="committing()" [attr.aria-disabled]="why() ? true : null" [attr.aria-describedby]="id + '-why'" [appHint]="why() || 'Registra ciò che è in stage\\n' + keys" (click)="commit()"><app-icon name="check" />{{ label() }}</button>
+    @if (away(); as it) { <p class="note warn" role="status"><app-icon name="branch" /><span>{{ it.why }}</span></p> }
+    <button type="button" class="button primary" [appBusy]="committing()" [attr.aria-disabled]="why() ? true : null" [attr.aria-describedby]="id + '-why'" [appHint]="why() || 'Registra ciò che è in stage\\n' + keys" (click)="commit()"><app-icon name="check" /><span class="label">{{ label() }}</span></button>
     <span class="unseen" [id]="id + '-why'">{{ why() }}</span>
   `,
   styles: `
-    :host { display: flex; flex: none; flex-direction: column; gap: 10px; }
-    .box { display: flex; flex-direction: column; min-height: 0; border-radius: 9px; background: var(--panel); box-shadow: 0 0 0 1px var(--line); }
+    :host { display: flex; flex: 0 1 auto; flex-direction: column; gap: 10px; min-height: 0; }
+    :host > * { flex: none; }
+    :host > .box { display: flex; flex: 0 1 auto; flex-direction: column; min-height: 110px; border-radius: 9px; background: var(--panel); box-shadow: 0 0 0 1px var(--line); }
     .box:has(textarea:focus-visible) { outline: 2px solid var(--accent); outline-offset: 0; }
-    .scroller { min-height: 84px; max-height: 26vh; overflow: hidden auto; padding: 10px 12px 0; scrollbar-gutter: auto; }
+    .scroller { flex: 0 1 auto; min-height: 48px; max-height: 26vh; overflow: hidden auto; padding: 10px 12px 0; scrollbar-gutter: auto; }
     .paper { position: relative; min-height: 74px; }
     /* Il testo si disegna sotto il campo, che è trasparente: così il titolo si distingue dal resto senza spostare una lettera. */
     .ink, textarea { width: 100%; margin: 0; padding: 0; border: 0; font: 13px/19px var(--font); letter-spacing: normal; overflow-wrap: break-word; white-space: pre-wrap; word-break: normal; tab-size: 4; }
@@ -72,7 +77,8 @@ let forms = 0;
     .acts { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 2px; }
     .link { padding: 0; border: 0; border-radius: 4px; background: none; color: var(--accent); font-weight: 600; text-align: left; }
     .link:hover { text-decoration: underline; }
-    .button.primary { height: 36px; }
+    .button.primary { height: 36px; min-width: 0; }
+    .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     @media (forced-colors: active) { .ink { visibility: hidden; } textarea { color: CanvasText; } }
   `,
 })
@@ -83,6 +89,8 @@ export class CommitForm {
   protected readonly drafts = inject(Drafts);
   private readonly api = inject(Api);
   private readonly ops = inject(Ops);
+  private readonly dialog = inject(Dialog);
+  private readonly quiet = inject(QUIET_MS);
   private readonly field = viewChild.required<ElementRef<HTMLTextAreaElement>>('field');
   private readonly box = viewChild.required<ElementRef<HTMLInputElement>>('box');
   protected readonly id = `commit-${++forms}`;
@@ -100,8 +108,8 @@ export class CommitForm {
   protected readonly committing = computed(() => this.running()?.kind === 'commit');
   private readonly draft = computed(() => this.drafts.of(this.view().repo));
   protected readonly amending = computed(() => { const { amend } = this.draft(); return amend?.on ? amend : null; });
-  /** Il commit che si stava correggendo non è più l'ultimo: correggere quello nuovo cambierebbe il lavoro di un altro. */
-  protected readonly moved = computed(() => { const [amend, status] = [this.amending(), this.status()]; return amend !== null && status !== null && status.error === undefined && amend.head !== status.head; });
+  /** Il commit che si stava correggendo non è più l'ultimo: correggere quello nuovo cambierebbe il lavoro di un altro. Durante la propria correzione è normale. */
+  protected readonly moved = computed(() => { const [amend, status] = [this.amending(), this.status()]; return !this.committing() && amend !== null && status !== null && status.error === undefined && amend.head !== status.head; });
   private readonly merging = computed(() => this.status()?.pending === 'merge');
   protected readonly text = computed(() => {
     const amend = this.amending();
@@ -114,7 +122,27 @@ export class CommitForm {
   protected readonly long = computed(() => this.length() > TITLE);
   private readonly staged = computed(() => this.view().changes().staged.length);
 
-  protected readonly label = computed(() => {
+  /** HEAD staccato su cui l'utente ha già confermato di voler fare commit. */
+  private readonly agreed = signal<string | null>(null);
+  /** Il commit non andrebbe dove si è cominciato a scriverlo, o non starebbe su nessun branch. */
+  protected readonly away = computed(() => {
+    const status = this.status();
+    if (!status || status.error !== undefined || status.head === null || (status.pending !== null && status.pending !== 'merge')) return null;
+    const { branch } = status;
+    const amend = this.amending();
+    const draft = this.draft();
+    const begun = amend ? amend.branch : draft.text.trim() === '' ? undefined : draft.branch;
+    if (branch === null) {
+      if (!this.text().trim() && !this.staged()) return null;
+      const lost = 'il commit non starebbe su nessun branch, e passando a un altro lo si perderebbe di vista. Di solito conviene prima creare un branch.';
+      return { agreed: this.agreed() === this.view().repo, where: 'senza branch', why: begun ? `Hai cominciato questo messaggio su ${begun}, ma adesso nessun branch è attivo (HEAD staccato): ${lost}` : `Nessun branch è attivo (HEAD staccato): ${lost}` };
+    }
+    if (begun === undefined || begun === branch) return null;
+    return { agreed: false, where: `su ${branch}`, why: begun === null ? `Hai cominciato questo messaggio con nessun branch attivo, ma adesso sei su ${branch}.` : `Hai cominciato questo messaggio su ${begun}, ma il branch attivo adesso è ${branch}.` };
+  });
+
+  protected readonly label = computed(() => { const away = this.away(); return away ? `${this.plainLabel()} ${away.where}` : this.plainLabel(); });
+  private readonly plainLabel = computed(() => {
     const count = this.staged();
     const files = plural(count, 'file', 'file');
     if (this.amending()) return count ? `Correggi il commit e aggiungi ${files}` : 'Correggi il commit';
@@ -168,7 +196,7 @@ export class CommitForm {
     const amend = this.amending();
     if (amend) { this.drafts.write(repo, { amend: { ...amend, text } }); return; }
     this.refused.set(text === '' ? this.status()?.message ?? null : null);
-    this.drafts.write(repo, { text });
+    this.drafts.write(repo, { text, ...(this.draft().text.trim() === '' ? { branch: this.status()?.branch } : {}) });
   }
 
   protected async toggle(on: boolean): Promise<void> {
@@ -189,7 +217,7 @@ export class CommitForm {
       const { body } = await this.api.commit(ws, repo, head);
       this.original = { text: body };
       // Se intanto si è passati a un altro repository, la scelta resta di questo.
-      this.drafts.write(repo, { amend: { head, text: body, on: true } });
+      this.drafts.write(repo, { amend: { head, text: body, on: true, branch: this.status()?.branch } });
     } catch (error) { this.problem.set(`Il messaggio dell’ultimo commit non si riesce a leggere. ${error instanceof Error ? error.message : String(error)}`); } finally {
       this.reading.set(false);
       // Il clic l'ha già segnata: se non è riuscito il segno va tolto.
@@ -200,19 +228,32 @@ export class CommitForm {
   /** Il testo scritto vale per il commit che adesso è l'ultimo. */
   protected follow(): void {
     const [amend, head] = [this.amending(), this.status()?.head];
-    if (amend && head) this.drafts.write(this.view().repo, { amend: { ...amend, head } });
+    if (amend && head) this.drafts.write(this.view().repo, { amend: { ...amend, head, branch: this.status()?.branch } });
   }
 
   protected key(event: KeyboardEvent): void {
     if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey)) return;
     event.preventDefault();
-    if (!event.repeat && !event.isComposing) this.commit();
+    if (!event.repeat && !event.isComposing) void this.commit();
   }
 
-  protected commit(): void {
+  protected async commit(): Promise<void> {
     const status = this.status();
-    if (!status || this.why()) return;
+    const view = this.view();
+    // Appena lo stage è cambiato per mano di altri il pulsante dice già un'altra cosa: si lascia il tempo di leggerla.
+    if (!status || this.why() || view.unsettled('stage', this.quiet) || this.dialog.openDialogs.length) return;
     const { head, branch, pending, staged = null } = status;
-    this.ops.start(this.view().ws, this.view().repo, { op: 'commit', message: this.text(), amend: this.amending() !== null, seen: { head, branch, pending, staged } }, 'commit');
+    // Deciso adesso: se mentre si conferma cambia qualcosa, il server si ferma.
+    const operation: Operation = { op: 'commit', message: this.text(), amend: this.amending() !== null, seen: { head, branch, pending, staged } };
+    const away = this.away();
+    if (away && !away.agreed) {
+      if (!await ask(this.dialog, { heading: `Fare il commit ${away.where}?`, text: away.why, action: this.label() })) return;
+      const { amend } = this.drafts.of(view.repo);
+      if (branch === null) this.agreed.set(view.repo);
+      else this.drafts.write(view.repo, amend?.on ? { amend: { ...amend, branch } } : { branch });
+    }
+    this.drafts.flush();
+    view.act(view.changes().staged.map((f) => f.path));
+    this.ops.start(view.ws, view.repo, operation, 'commit');
   }
 }

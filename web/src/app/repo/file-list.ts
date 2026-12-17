@@ -1,16 +1,14 @@
-import { Component, computed, effect, ElementRef, inject, input, output, viewChild } from '@angular/core';
+import { Component, computed, effect, ElementRef, inject, input, linkedSignal, output, viewChild } from '@angular/core';
 import { plural } from '../core/repos';
 import { Hint } from '../ui/hint';
 import { Icon, type IconName } from '../ui/icon';
-import { QUIET_MS } from '../ui/phase-guard';
+import { MOVED_MS, QUIET_MS } from '../ui/phase-guard';
 import { RowWindow, WindowScroller } from '../ui/window';
 import { FileLetter } from './file-letter';
 import { isNested, shortFolder, splitPath, type FileItem } from './files';
 import { rowFor } from './list-keys';
 
 const HEIGHT = 29;
-/** Per quanto, dopo che le righe si sono spostate, il pulsante di una riga non risponde: sotto il puntatore ce n'è un'altra. */
-const MOVED_MS = 200;
 let lists = 0;
 
 /** Ciò che si può fare ai file di un elenco: il pulsante di ogni riga, e la barra spaziatrice per quelli scelti. */
@@ -30,7 +28,7 @@ export interface FileAction { icon: IconName; /** "Metti in stage". */ verb: str
       <div class="sheet" role="presentation" [style.height.px]="rows.total()">
         <div role="presentation" [style.transform]="'translateY(' + rows.start() + 'px)'">
           @for (row of shown(); track row.key) {
-            <div class="file" role="option" [id]="id + '-' + row.index" [class.chosen]="isChosen(row.key)" [class.lead]="row.key === chosen()" [class.going]="going().has(row.path)" [attr.aria-selected]="isChosen(row.key)" [attr.aria-label]="row.label" [attr.aria-posinset]="row.index + 1" [attr.aria-setsize]="files().length"
+            <div class="file" role="option" [id]="id + '-' + row.index" [class.chosen]="isChosen(row.key)" [class.lead]="row.key === choice().lead" [class.going]="going().has(row.path)" [attr.aria-selected]="isChosen(row.key)" [attr.aria-label]="row.label" [attr.aria-posinset]="row.index + 1" [attr.aria-setsize]="files().length"
               (click)="click($event, row.index)">
               <span class="what" [appHint]="row.hint"><app-file-letter [letter]="row.letter" [tone]="row.tone" /><span class="name">{{ row.name }}</span><span class="folder">{{ row.folder }}</span></span>
               @if (row.added !== null) { <span class="count">@if (row.added) { <span class="added">+{{ row.added }}</span> } @if (row.removed) { <span class="removed">−{{ row.removed }}</span> }</span> }
@@ -92,7 +90,9 @@ export class FileList {
   private readonly quiet = Math.min(MOVED_MS, inject(QUIET_MS));
   private readonly scroller = viewChild.required(WindowScroller);
   protected readonly rows = new RowWindow(() => this.files().length, (n) => n * HEIGHT);
-  private readonly at = computed(() => this.files().findIndex((f) => f.key === this.chosen()));
+  /** La scelta vale subito, anche per un tasto che arriva prima che la pagina si ridisegni. */
+  protected readonly choice = linkedSignal(() => ({ lead: this.chosen(), keys: this.picked() }));
+  private readonly at = computed(() => this.files().findIndex((f) => f.key === this.choice().lead));
   protected readonly active = computed(() => { const { first, last } = this.rows.range(); return this.at() >= first && this.at() < last ? `${this.id}-${this.at()}` : null; });
   protected readonly shown = computed(() => {
     const { first, last } = this.rows.range();
@@ -120,9 +120,9 @@ export class FileList {
 
   focus(): void { this.host.nativeElement.querySelector<HTMLElement>('.scroller')!.focus(); }
 
-  protected isChosen(key: string): boolean { return key === this.chosen() || (this.picked().has(key)); }
+  protected isChosen(key: string): boolean { const { lead, keys } = this.choice(); return key === lead || keys.has(key); }
   /** Il pulsante di una riga scelta insieme ad altre vale per tutte, e lo dice. */
-  private keysFor(key: string): string[] { return this.picked().size > 1 && this.picked().has(key) ? [...this.picked()] : [key]; }
+  private keysFor(key: string): string[] { const { keys } = this.choice(); return keys.size > 1 && keys.has(key) ? [...keys] : [key]; }
   protected many(row: { key: string; name: string }): string { const { length } = this.keysFor(row.key); return length > 1 ? `i ${length} file scelti` : row.name; }
 
   protected arrive(): void {
@@ -131,25 +131,26 @@ export class FileList {
   }
 
   private select(keys: string[], lead: string): void {
+    this.choice.set({ lead, keys: new Set(this.action() ? keys : []) });
     if (this.action()) this.pick.emit({ keys, lead }); else this.choose.emit(lead);
   }
 
   /** Dalla riga da cui si è cominciato a quella data. */
   private range(to: number): string[] {
-    const from = this.files().findIndex((f) => f.key === (this.anchor ?? this.chosen()));
+    const from = this.files().findIndex((f) => f.key === (this.anchor ?? this.choice().lead));
     const [low, high] = from < 0 ? [to, to] : [Math.min(from, to), Math.max(from, to)];
     return this.files().slice(low, high + 1).map((f) => f.key);
   }
 
   protected click(event: MouseEvent, index: number): void {
     const { key } = this.files()[index]!;
-    if (this.action() && event.shiftKey) { this.anchor ??= this.chosen(); this.select(this.range(index), key); return; }
+    if (this.action() && event.shiftKey) { this.anchor ??= this.choice().lead; this.select(this.range(index), key); return; }
     this.anchor = key;
-    const picked = [...this.picked()];
+    const picked = [...this.choice().keys];
     if (!this.action() || !(event.metaKey || event.ctrlKey) || this.at() < 0) { this.select([key], key); return; }
     if (!picked.includes(key)) { this.select([...picked, key], key); return; }
     const rest = picked.filter((k) => k !== key);
-    if (rest.length) this.select(rest, this.chosen() === key ? rest.at(-1)! : this.chosen()!);
+    if (rest.length) this.select(rest, this.choice().lead === key ? rest.at(-1)! : this.choice().lead!);
   }
 
   protected press(event: MouseEvent, key: string): void {
@@ -170,7 +171,7 @@ export class FileList {
       }
       if (event.key.toLowerCase() === 'a' && (event.metaKey || event.ctrlKey) && !event.shiftKey) {
         event.preventDefault();
-        this.select(files.map((f) => f.key), this.at() < 0 ? files[0]!.key : this.chosen()!);
+        this.select(files.map((f) => f.key), this.at() < 0 ? files[0]!.key : this.choice().lead!);
         return;
       }
     }
@@ -179,7 +180,7 @@ export class FileList {
     if (to === null) { if (event.key === ' ') event.preventDefault(); return; }
     event.preventDefault();
     const { key } = files[to]!;
-    if (widen) { this.anchor ??= this.chosen(); this.select(this.range(to), key); } else { this.anchor = key; this.select([key], key); }
+    if (widen) { this.anchor ??= this.choice().lead; this.select(this.range(to), key); } else { this.anchor = key; this.select([key], key); }
     this.scroller().scrollToRow(to);
   }
 }

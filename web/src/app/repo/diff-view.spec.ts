@@ -2,6 +2,7 @@ import { Component, signal } from '@angular/core';
 import type { DiffView as Diff } from '../../../../shared/api';
 import { FakeApi } from '../testing/fake-api';
 import { cleanup, render, textOf, type Page } from '../testing/render';
+import { QUIET_MS } from '../ui/phase-guard';
 import { DiffView } from './diff-view';
 
 const diff = (over: Partial<Diff> = {}): Diff => ({ digest: 'd', binary: false, truncated: false, hunkable: true, header: '', hunks: [{ header: '@@ -1,2 +1,2 @@ class A {', lines: [' uno', '-due', '+tre'] }, { header: '@@ -9 +9 @@', lines: ['-x', '+<b>y</b>'] }], ...over });
@@ -40,6 +41,32 @@ describe('app-diff-view', () => {
     expect(page.all('button').length).toBe(2);
     await page.click(page.all('button')[1]!);
     expect(host.chosen).toEqual([1]);
+  });
+
+  it('il secondo clic di un doppio clic, o un tasto tenuto premuto, non sceglie un altro blocco', async () => {
+    host.action.set('Metti in stage il blocco');
+    await page.settle();
+    const press = (detail: number) => page.all('button')[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true, detail }));
+    press(1);
+    press(2);
+    expect(host.chosen).toEqual([0]);
+    expect([(await page.key(page.all('button')[0]!, { key: 'Enter' })).defaultPrevented, (await page.key(page.all('button')[0]!, { key: 'Enter', repeat: true })).defaultPrevented]).toEqual([false, true]);
+  });
+
+  it('appena i blocchi si sono spostati un clic non vale: sotto il puntatore ce n\'è un altro', async () => {
+    cleanup();
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
+    page = await render(Host, new FakeApi(), [{ provide: QUIET_MS, useValue: 500 }]);
+    host = page.fixture.componentInstance;
+    host.action.set('Metti in stage il blocco');
+    await new Promise((ok) => setTimeout(ok, 250));
+    await page.click(page.all('button')[0]!);
+    await show({ digest: 'e', hunks: [{ header: '@@ -9 +9 @@', lines: ['-x', '+y'] }] });
+    await page.click(page.all('button')[0]!);
+    expect(host.chosen).toEqual([0]);
+    await new Promise((ok) => setTimeout(ok, 250));
+    await page.click(page.all('button')[0]!);
+    expect(host.chosen).toEqual([0, 0]);
   });
 
   it('mentre qualcosa è in corso i pulsanti dei blocchi si vedono ma non fanno nulla, né con il clic né con Invio', async () => {

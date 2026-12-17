@@ -8,6 +8,8 @@ export interface FileItem {
   source: DiffSource;
   letter: string; tone: Tone; word: string;
   added: number | null; removed: number | null; // null: non si sa, o è binario
+  /** Di un file modificato: com'era quando si è letto l'elenco. */
+  mark?: string;
 }
 
 const CODES: Record<string, { letter: string; tone: Tone; word: string }> = {
@@ -35,7 +37,7 @@ export interface ChangedFiles { conflicts: FileItem[]; unstaged: FileItem[]; sta
 export function changedFiles(files: readonly FileChange[]): ChangedFiles {
   const item = (file: FileChange, code: string, staged: boolean): FileItem => ({
     key: `${staged ? 'stage' : 'worktree'} ${file.path}`, path: file.path, ...(file.old !== undefined && (code === 'R' || code === 'C') ? { old: file.old } : {}),
-    source: { staged }, ...look(code), added: null, removed: null,
+    source: { staged }, ...look(code), added: null, removed: null, ...(file.mark === undefined ? {} : { mark: file.mark }),
   });
   return {
     conflicts: files.filter(conflicting).map((f) => item(f, 'conflict', false)),
@@ -47,7 +49,9 @@ export function changedFiles(files: readonly FileChange[]): ChangedFiles {
 /** Un repository dentro questo: git ne registrerebbe solo un riferimento, quindi da qui non si mette in stage. */
 export const isNested = (file: FileItem): boolean => file.path.endsWith('/');
 /** I percorsi da mandare al server: togliere dallo stage una rinomina riguarda tutti e due i nomi. */
-export const pathsOf = (files: readonly FileItem[]): string[] => files.filter((f) => !isNested(f)).flatMap((f) => (f.old !== undefined && f.letter === 'R' ? [f.path, f.old] : [f.path]));
+export const pathsOf = (files: readonly FileItem[]): string[] => files.flatMap((f) => [f.path, ...(movesWith(f) ?? [])]);
+/** Il nome di prima di una rinomina, che si muove con lei. */
+export const movesWith = (f: FileItem): [string] | null => (f.old !== undefined && f.letter === 'R' ? [f.old] : null);
 
 /** Nome e cartella di un percorso. Un repository annidato finisce con la barra. */
 export function splitPath(path: string): { name: string; folder: string } {

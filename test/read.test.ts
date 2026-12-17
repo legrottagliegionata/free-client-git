@@ -36,8 +36,8 @@ describe('letture', () => {
     expect(status.stash).toBe(1);
     expect(status.hasRemote).toBe(true);
     expect(status.head).toBe(repo.git('rev-parse', 'HEAD').trim());
-    expect(status.files).toContainEqual({ path: 'README.md', index: '.', worktree: 'M' });
-    expect(status.files).toContainEqual({ path: 'nuovo-file.txt', index: '?', worktree: '?' });
+    expect(status.files).toContainEqual({ path: 'README.md', index: '.', worktree: 'M', mark: expect.any(String) });
+    expect(status.files).toContainEqual({ path: 'nuovo-file.txt', index: '?', worktree: '?', mark: expect.any(String) });
   });
 
   it('segnala un file rinominato', async () => {
@@ -45,7 +45,7 @@ describe('letture', () => {
     repo.commit('aggiunta', { 'vecchio.txt': 'contenuto abbastanza lungo\nsu più righe\nper il rilevamento\n' });
     repo.git('mv', 'vecchio.txt', 'nuovo.txt');
     const status = await readStatus(await info(repo));
-    expect(status.files).toEqual([{ path: 'nuovo.txt', old: 'vecchio.txt', index: 'R', worktree: '.' }]);
+    expect(status.files).toEqual([{ path: 'nuovo.txt', old: 'vecchio.txt', index: 'R', worktree: '.', mark: expect.any(String) }]);
   });
 
   it('HEAD staccato', async () => {
@@ -63,7 +63,7 @@ describe('letture', () => {
     const status = await readStatus(await info(repo));
     expect(status.head).toBeNull();
     expect(status.branch).toBe('main');
-    expect(status.files).toEqual([{ path: 'a.txt', index: '?', worktree: '?' }]);
+    expect(status.files).toEqual([{ path: 'a.txt', index: '?', worktree: '?', mark: expect.any(String) }]);
     expect(await readLog(repo.path, { ref: null, skip: 0, limit: 10 })).toEqual({ commits: [], more: false });
     expect(await readRefs(repo.path)).toEqual([]);
   });
@@ -300,6 +300,43 @@ describe('letture', () => {
     expect(await mark()).not.toBe(two);
   });
 
+  it('il segno di un file cambia con il suo contenuto e con ciò che ne è in stage, e resta uguale se non cambia nulla', async () => {
+    const repo = await makeRepo();
+    repo.commit('base', { 'a.txt': 'a\n', 'via.txt': 'v\n' });
+    const marks = async () => Object.fromEntries((await readStatus(await info(repo))).files.map((f) => [f.path, f.mark!]));
+    repo.write('a.txt', 'uno\n');
+    repo.write('nuovo.txt', 'n\n');
+    rmSync(join(repo.path, 'via.txt'));
+    const first = await marks();
+    expect(new Set(Object.values(first)).size).toBe(3);
+    expect(await marks()).toEqual(first);
+    repo.write('a.txt', 'due\n'); // stessa lunghezza
+    const second = await marks();
+    expect([second['a.txt'] === first['a.txt'], second['nuovo.txt'] === first['nuovo.txt']]).toEqual([false, true]);
+    repo.git('add', 'a.txt');
+    const third = await marks();
+    expect(third['a.txt']!.split(' ')[0]).toBe(second['a.txt']!.split(' ')[0]);
+    expect(third['a.txt']).not.toBe(second['a.txt']);
+  });
+
+  it('l\'impronta delle differenze cambia anche per un file binario, uno troppo grande e uno con le righe troncate', async () => {
+    const repo = await makeRepo();
+    const big = (end: string) => `${'riga di testo abbastanza lunga\n'.repeat(200_000)}${end}\n`;
+    const wide = (end: string) => `${'x'.repeat(50_000)}${end}\n`;
+    const kinds: [string, (end: string) => string][] = [['binario.bin', (end) => `\0\u0001${end}`], ['grande.txt', big], ['largo.txt', wide]];
+    repo.commit('base', Object.fromEntries(kinds.map(([file, text]) => [file, text('0')])));
+    for (const tracked of [true, false]) {
+      for (const [file, text] of kinds) {
+        const name = tracked ? file : `nuovo-${file}`;
+        repo.write(name, text('1'));
+        const first = (await readDiff(repo.path, { staged: false }, { path: name })).digest;
+        expect((await readDiff(repo.path, { staged: false }, { path: name })).digest, name).toBe(first);
+        repo.write(name, text('2')); // stessa lunghezza
+        expect((await readDiff(repo.path, { staged: false }, { path: name })).digest, name).not.toBe(first);
+      }
+    }
+  });
+
   it('di un merge in sospeso dà il messaggio che git ha preparato, senza i commenti', async () => {
     const repo = await makeRepo();
     repo.git('switch', '-q', '-c', 'altro');
@@ -369,7 +406,7 @@ describe('letture fedeli ai byte e alla struttura di git', () => {
     rmSync(join(repo.path, 'cfg'));
     symlinkSync('altro', join(repo.path, 'cfg'));
     const status = await readStatus(await info(repo));
-    expect(status.files).toContainEqual({ path: 'cfg', index: '.', worktree: 'T' });
+    expect(status.files).toContainEqual({ path: 'cfg', index: '.', worktree: 'T', mark: expect.any(String) });
     const d = await readDiff(repo.path, { staged: false }, { path: 'cfg' });
     expect(d.hunkable).toBe(false);
     expect(d.hunks.flatMap((h) => h.lines)).toEqual(['-ciao', '+altro', '\\ No newline at end of file']);
@@ -509,7 +546,7 @@ describe('letture fedeli ai byte e alla struttura di git', () => {
       });
     };
     const expected = await snapshot();
-    expect(JSON.parse(expected).status.files).toContainEqual({ path: 'rinominato.txt', old: 'è.txt', index: 'R', worktree: '.' });
+    expect(JSON.parse(expected).status.files).toContainEqual({ path: 'rinominato.txt', old: 'è.txt', index: 'R', worktree: '.', mark: expect.any(String) });
     for (const [key, value] of SETTINGS) {
       repo.git('config', key, value);
       expect(await snapshot(), `${key}=${value}`).toBe(expected);

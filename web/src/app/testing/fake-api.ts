@@ -91,6 +91,8 @@ export class FakeApi implements Shape {
   effect: (repo: string, operation: Operation) => void = () => {};
   /** La risposta di run si interrompe dopo l'output, mentre il lavoro continua. */
   cutRun = false;
+  /** Segno del contenuto di un file nella cartella: cambiarlo è come scriverci, e non dà eventi. */
+  works = new Map<string, string>();
   replacedBy = new Map<string, Partial<Replaced>>();
   /** Repository indicati da ogni lettura dello stato che non è di tutti. */
   statusReads: { full: string[]; shared: string[] }[] = [];
@@ -171,7 +173,7 @@ export class FakeApi implements Shape {
   async repos(ws: string, signal?: AbortSignal) { await this.enter(`repos:${ws}`, signal); this.known(ws); return structuredClone(this.reposBy.get(ws) ?? []); }
   /** Una riga alla volta e non nell'ordine dell'elenco, come arrivano dal server. */
   async *status(ws: string, full?: readonly string[], signal?: AbortSignal, shared: readonly string[] = []) {
-    const all = structuredClone(this.statusBy.get(ws) ?? []).map((line) => this.integrated(ws, line)).reverse();
+    const all = structuredClone(this.statusBy.get(ws) ?? []).map((line) => this.integrated(ws, line)).map((line) => ({ ...line, files: line.files.map((f) => ({ ...f, mark: f.mark ?? `${this.works.get(f.path) ?? 'w1'} ${f.index}` })) })).reverse();
     const asked = full && [...full, ...shared];
     if (full) this.statusReads.push({ full: [...full], shared: [...shared] });
     // Trattenere un repository trattiene solo le richieste che lo comprendono.
@@ -199,10 +201,11 @@ export class FakeApi implements Shape {
     return { sha, parents: [], refs: [], author: nobody, committer: nobody, body: this.bodies.get(sha) ?? '', files: [] };
   }
   async diff(..._asked: Parameters<Api['diff']>): Promise<DiffView> { return { digest: '', binary: false, truncated: false, hunkable: false, header: '', hunks: [] }; }
+  async file(_ws: string, _repo: string, path: string): Promise<{ work: string }> { await this.enter('file'); return { work: this.works.get(path) ?? 'w1' }; }
   async replaced(_ws: string, _repo: string, ref: string): Promise<Replaced> {
     await this.enter('replaced');
     const name = ref.replace('refs/heads/', '');
-    return structuredClone({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, sha: 'a'.repeat(40), added: [], total: { added: 0, replaced: 0 }, destination: `origin/${name}`, ...this.replacedBy.get(ref) });
+    return structuredClone({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, sha: 'a'.repeat(40), added: [], total: { added: 0, replaced: 0, others: 0 }, destination: `origin/${name}`, ...this.replacedBy.get(ref) });
   }
   async *run(ws: string, repo: string, operation: Operation): AsyncGenerator<JobLine, void, undefined> {
     this.operations.push(structuredClone({ repo, operation }));

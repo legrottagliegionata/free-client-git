@@ -9,7 +9,7 @@ const RETRY_MS = 5_000;
 const NAME_KEY = 'gitworkspaces-window';
 
 export type Amending = NonNullable<SavedDraft['amend']>;
-export interface Draft { text: string; amend: Amending | null }
+export interface Draft { text: string; amend: Amending | null; /** Il branch su cui la si è cominciata: null con HEAD staccato, assente se non si sa. */ branch?: SavedDraft['branch'] }
 interface From { window: string; at: number }
 /** Ciò che si scrive in questa finestra. from: la bozza di un'altra da cui si è partiti, che non serve più appena la propria è salvata. */
 interface Own extends Draft { from: From | null }
@@ -65,8 +65,8 @@ export class Drafts {
 
   /** Dalle bozze salvate: quella di questa finestra, o l'ultima scritta altrove. */
   private readonly starting = computed(() => new Map(Object.entries(this.saved()).map(([repo, windows]): [RepoId, Own] => {
-    const [window, { text, amend, at }] = Object.entries(windows).sort((a, b) => Number(b[0] === this.name) - Number(a[0] === this.name) || b[1].at - a[1].at)[0]!;
-    return [repo, { text, amend, from: window === this.name ? null : { window, at } }];
+    const [window, { text, amend, at, branch }] = Object.entries(windows).sort((a, b) => Number(b[0] === this.name) - Number(a[0] === this.name) || b[1].at - a[1].at)[0]!;
+    return [repo, { text, amend, branch, from: window === this.name ? null : { window, at } }];
   })));
   private find(repo: RepoId): Own | undefined { return this.own().get(repo) ?? this.starting().get(repo); }
 
@@ -90,12 +90,19 @@ export class Drafts {
   takeOther(repo: RepoId): void {
     const found = this.others(repo)[0];
     if (!found) return;
-    const [window, { text, at }] = found;
+    const [window, { text, at, branch }] = found;
     const before = this.find(repo);
-    if (before?.text.trim()) this.add(repo, crypto.randomUUID(), { text: kept(before.text), at: Date.now(), amend: null });
+    if (before?.text.trim()) this.add(repo, crypto.randomUUID(), { text: kept(before.text), at: Date.now(), branch: before.branch, amend: null });
     if (before?.from) this.add(repo, before.from.window, { gone: before.from.at });
-    this.own.update((all) => new Map(all).set(repo, { text, amend: null, from: { window, at } }));
+    this.own.update((all) => new Map(all).set(repo, { text, amend: null, branch, from: { window, at } }));
     this.touch(repo);
+  }
+
+  /** Salva subito: il server riconosce la bozza di un commit riuscito solo se l'ha già, e la finestra può chiudersi prima dell'esito. */
+  flush(): void {
+    if (!this.unsaved.size) return;
+    clearTimeout(this.timer);
+    void this.inTurn(() => this.save());
   }
 
   /** Un commit con questo messaggio è riuscito: la sua bozza non serve più, nemmeno dove era stata copiata. Un testo cambiato nel frattempo resta. */
@@ -110,7 +117,7 @@ export class Drafts {
       if (current?.amend?.text === message) this.write(repo, { amend: null });
       return;
     }
-    if (current?.text === message) this.write(repo, { text: '' });
+    if (current?.text === message) this.write(repo, { text: '', branch: undefined });
     for (const [window, d] of Object.entries(this.saved()[repo] ?? {})) {
       if (window === this.name || d.text !== message || d.amend !== null) continue;
       this.add(repo, window, { gone: d.at });
@@ -157,7 +164,7 @@ export class Drafts {
       const own = this.own().get(repo);
       const change: DraftChange[string] = { ...this.extra.get(repo) };
       if (own?.from) change[own.from.window] = { gone: own.from.at };
-      if (own && !blank(own)) change[this.name] = { text: kept(own.text), at, amend: own.amend && { ...own.amend, text: kept(own.amend.text) } };
+      if (own && !blank(own)) change[this.name] = { text: kept(own.text), at, branch: own.branch, amend: own.amend && { ...own.amend, text: kept(own.amend.text) } };
       else if (own && this.mine.has(repo)) change[this.name] = { gone: this.mine.get(repo)! };
       return [repo, change];
     }));

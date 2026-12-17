@@ -96,6 +96,8 @@ export class Api {
     const from = 'sha' in source ? { sha: source.sha } : { staged: String(source.staged) };
     return this.json('GET', '/api/diff', { query: { ws, repo, path: file.path, old: file.old, ...from }, signal });
   }
+  /** Com'è adesso un file della cartella: la prima parte del suo segno. Costa pochissimo. */
+  file(ws: string, repo: RepoId, path: string, signal?: AbortSignal): Promise<{ work: string }> { return this.json('GET', '/api/file', { query: { ws, repo, path }, signal }); }
   replaced(ws: string, repo: RepoId, ref: string, signal?: AbortSignal): Promise<Replaced> { return this.json('GET', '/api/replaced', { query: { ws, repo, ref }, signal }); }
 
   run(ws: string, repo: RepoId, operation: Operation): AsyncIterable<JobLine> { return this.lines('POST', '/api/run', { body: { ws, repo, operation } }); }

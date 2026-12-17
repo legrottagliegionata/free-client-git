@@ -1,8 +1,9 @@
-import { afterRenderEffect, Component, computed, effect, input, output, signal, untracked, viewChild } from '@angular/core';
+import { afterRenderEffect, Component, computed, effect, inject, input, output, signal, untracked, viewChild } from '@angular/core';
 import type { DiffView as Diff } from '../../../../shared/api';
 import { plural } from '../core/repos';
 import { Empty } from '../ui/empty';
 import { Icon, type IconName } from '../ui/icon';
+import { MOVED_MS, QUIET_MS } from '../ui/phase-guard';
 import { RowWindow, WindowScroller } from '../ui/window';
 import { diffRows, partsOf, type LineRow } from './diff-rows';
 import { languageOf } from './syntax/languages';
@@ -43,7 +44,7 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
             @for (row of shown(); track row.index) {
               @if (row.hunk; as hunk) {
                 <div class="hunk" [class.first]="row.index === 0"><div class="title"><span class="range">{{ hunk.range }}</span><span class="where">{{ hunk.context }}</span>
-                  @if (hunkAction(); as action) { @if (diff().hunkable) { <button type="button" class="button small" [attr.aria-disabled]="busy() || null" (click)="choose(hunk.hunk)"><app-icon [name]="hunkIcon()" />{{ action }}</button> } }
+                  @if (hunkAction(); as action) { @if (diff().hunkable) { <button type="button" class="button small" [attr.aria-disabled]="busy() || null" (click)="choose($event, hunk.hunk)" (keydown)="held($event)"><app-icon [name]="hunkIcon()" />{{ action }}</button> } }
                 </div></div>
               } @else if (row.line; as line) {
                 <div class="line" [class]="line.kind"><span class="gutter"><i>{{ line.old }}</i><i>{{ line.now }}</i><b>{{ signs[line.kind] }}</b></span><code>@for (part of row.parts; track $index) {<span [class]="part.look">{{ part.text }}</span>}</code>@if (line.ending) {<em>{{ line.ending }}</em>}</div>
@@ -110,6 +111,9 @@ export class DiffView {
   readonly hunk = output<number>();
 
   protected readonly signs = SIGNS;
+  private readonly quiet = Math.min(MOVED_MS, inject(QUIET_MS));
+  /** Quando sono cambiate le righe: sotto il puntatore può esserci un altro blocco. */
+  private movedAt = -Infinity;
   private readonly scroller = viewChild(WindowScroller);
   protected readonly model = computed(() => diffRows(this.diff()));
   protected readonly count = computed(() => { const { rows, hunks } = this.model(); return plural(rows.length - hunks.length, 'riga', 'righe').replace(/\d+/, (n) => Number(n).toLocaleString('it')); });
@@ -132,6 +136,8 @@ export class DiffView {
   });
 
   constructor() {
+    let shown: Diff | undefined;
+    effect(() => { const diff = this.diff(); if (shown) this.movedAt = performance.now(); shown = diff; });
     effect((clean) => {
       const { rows } = this.model();
       const language = languageOf(this.path());
@@ -154,5 +160,9 @@ export class DiffView {
     } });
   }
 
-  protected choose(hunk: number): void { if (!this.busy()) this.hunk.emit(hunk); }
+  /** Un Invio tenuto premuto sceglierebbe un blocco dopo l'altro. */
+  protected held(event: KeyboardEvent): void { if (event.repeat && event.key === 'Enter') event.preventDefault(); }
+  protected choose(event: MouseEvent, hunk: number): void {
+    if (!this.busy() && event.detail < 2 && performance.now() - this.movedAt >= this.quiet) this.hunk.emit(hunk);
+  }
 }

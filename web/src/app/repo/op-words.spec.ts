@@ -8,9 +8,25 @@ const no = (code: Outcome['code'], message = 'Messaggio'): Outcome => ({ ok: fal
 
 describe('che cosa si dice di un\'operazione finita', () => {
   it('"locked" dice che un altro programma sta usando il repository, e si può riprovare', () => {
-    expect(say(commit, no('locked'))).toMatchObject({ tone: 'bad', title: 'Un altro programma sta usando questo repository', retry: true });
+    expect(say({ op: 'fetch' }, no('locked'))).toMatchObject({ tone: 'bad', title: 'Un altro programma sta usando questo repository', retry: true });
     // Se qualcosa può essere cambiato, si legge.
     expect(say({ op: 'switch', ref: 'r' }, no('locked', 'Un altro processo git sta usando il repository. Il branch corrente potrebbe essere cambiato')).text).toContain('potrebbe essere cambiato');
+  });
+
+  it('un commit non si ripete dall\'avviso, che manda al pulsante; un blocco nemmeno', () => {
+    for (const code of ['locked', 'auth', 'failed'] as const) {
+      expect(say(commit, no(code))).toMatchObject({ retry: false, next: expect.stringMatching(/messaggio è ancora qui.*pulsante.*qui sotto/) });
+    }
+    expect(say({ op: 'hunk', path: 'a', staged: false, hunk: 0, digest: 'd' }, no('locked')).retry).toBe(false);
+  });
+
+  it('i file di cui parla un esito si elencano', () => {
+    const files = ['a.ts', 'b.ts'];
+    expect(say(commit, { ok: true, check: true, files, message: 'Commit creato: abc. Contiene anche 2 file che non avevi scelto: li ha aggiunti un hook' }, 'hook')).toMatchObject({ tone: 'doubt', title: 'Commit creato: abc', text: 'Contiene anche 2 file che non avevi scelto: li ha aggiunti un hook.', files, openOutput: false });
+    const stage: Operation = { op: 'stage', paths: files };
+    expect(say(stage, { ok: true, check: true, files, message: '3 file messi in stage, 2 no. Sono cambiati dopo che li hai visti: controllali e riprova' })).toMatchObject({ tone: 'doubt', title: '3 file messi in stage, 2 no', text: 'Sono cambiati dopo che li hai visti: controllali e riprova.', next: '', files });
+    expect(say(stage, { ...no('stale', 'È cambiato dopo che l\'hai visto: controllalo e riprova'), files: ['a.ts'] })).toMatchObject({ title: 'File non messo in stage', text: 'È cambiato dopo che l\'hai visto: controllalo e riprova.', files: ['a.ts'], retry: false });
+    expect(say({ op: 'unstage', paths: files }, { ...no('stale'), files }).title).toBe('File non tolti dallo stage');
   });
 
   it('"diverged" spiega che rebase e merge arriveranno in seguito', () => {

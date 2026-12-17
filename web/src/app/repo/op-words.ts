@@ -25,6 +25,9 @@ const NAMES: Record<string, string> = {
 type Doing = Pick<About, 'operation' | 'kind'>;
 const nameOf = ({ operation, kind }: Doing) => (operation?.op === 'commit' && operation.amend ? 'Correzione' : NAMES[kind] ?? 'Operazione');
 const SENDS = new Set(['push', 'forcePush']);
+/** Si ripetono dal loro pulsante, che manda ciò che si vede: l'avviso rifarebbe ciò che si vedeva prima. */
+const FROM_BUTTON = new Set(['commit', 'hunk']);
+const STILL_HERE = 'Il messaggio è ancora qui, e il pulsante del commit è qui sotto.';
 
 /** Che cosa è in corso: "Push su origin/x". */
 export function runningText(about: Doing): string {
@@ -59,13 +62,13 @@ function unknown(about: About): Partial<Said> {
   };
 }
 
-function failure(about: About, { code, message }: Outcome, output: string): Partial<Said> {
+function failure(about: About, { code, message, files = [] }: Outcome, output: string): Partial<Said> {
   const name = nameOf(about);
   const commit = about.kind === 'commit';
   const text = sentence(message);
   switch (code) {
     case 'locked': return {
-      title: 'Un altro programma sta usando questo repository', retry: true, next: 'Aspetta che finisca, poi riprova.',
+      title: 'Un altro programma sta usando questo repository', retry: true, next: commit ? `Aspetta che finisca. ${STILL_HERE}` : 'Aspetta che finisca, poi riprova.',
       text: /potrebbe/.test(message) ? sentence(message.replace(/^Un altro processo git sta usando il repository\.? */, '')) : '',
     };
     case 'diverged': return { title: 'Il branch e il remoto sono divergenti', text, next: 'Da qui il pull fa solo avanzamenti diretti: rebase e merge arriveranno in seguito. Per ora integra i commit dal terminale.' };
@@ -75,12 +78,13 @@ function failure(about: About, { code, message }: Outcome, output: string): Part
       return files.length ? { title: `${what} sovrascriverebbe ${plural(files.length, 'file modificato', 'file modificati')}`, files, text: '', next: 'Non è cambiato nulla. Metti al sicuro le modifiche con un commit, uno stash o una copia, poi riprova.' }
         : { title: `${what} sovrascriverebbe le tue modifiche`, text };
     }
-    case 'auth': return commit ? { title: 'La firma del commit non è riuscita', text, openOutput: true, next: 'Il messaggio è ancora qui.', retry: true } : { title: `${name}: accesso rifiutato`, text, retry: true };
+    case 'auth': return commit ? { title: 'La firma del commit non è riuscita', text, openOutput: true, next: STILL_HERE } : { title: `${name}: accesso rifiutato`, text, retry: true };
     case 'rejected': return { title: `${name} rifiutato`, text: text.replace(': leggi l\'output di git', ''), fetch: /fetch/.test(message) };
     case 'cancelled': return { tone: 'doubt', title: `${name} ${name === 'Correzione' ? 'interrotta' : 'interrotto'}`, text: commit ? 'Non è stato creato nessun commit. Il messaggio è ancora qui.' : text === 'Operazione annullata.' ? '' : text };
-    case 'stale': return about.kind === 'hunk' ? { title: 'Blocco non applicato: il file è cambiato nel frattempo', next: 'Le differenze sono già quelle nuove: ricontrolla il blocco e riprova.' } : { title: 'Nel frattempo qualcosa è cambiato', text };
+    case 'stale': if (files.length) return { title: `File non ${about.kind === 'stage' ? (files.length === 1 ? 'messo in stage' : 'messi in stage') : files.length === 1 ? 'tolto dallo stage' : 'tolti dallo stage'}`, text, files };
+      return about.kind === 'hunk' ? { title: 'Blocco non applicato: il file è cambiato nel frattempo', next: 'Le differenze sono già quelle nuove: ricontrolla il blocco e riprova.' } : { title: 'Nel frattempo qualcosa è cambiato', text };
     case 'protected': return { title: 'Push forzato non permesso', text };
-    case 'failed': return commit ? { title: name === 'Correzione' ? 'Correzione non riuscita' : 'Commit non riuscito', text: output ? 'Git, o un hook del repository, lo ha rifiutato: il motivo è nell’output.' : text, next: 'Il messaggio è ancora qui.', openOutput: true }
+    case 'failed': return commit ? { title: name === 'Correzione' ? 'Correzione non riuscita' : 'Commit non riuscito', text: output ? 'Git, o un hook del repository, lo ha rifiutato: il motivo è nell’output.' : text, next: STILL_HERE, openOutput: true }
       : { title: `${name} non riuscito`, text, openOutput: true };
     default: return { title: sentence(message).replace(/\.$/, '') };
   }
@@ -90,10 +94,14 @@ function failure(about: About, { code, message }: Outcome, output: string): Part
 export function describeRun(about: About, outcome: Outcome | null, output: string): Said {
   const said: Said = { tone: 'bad', title: '', text: '', next: '', remote: '', files: [], openOutput: false, retry: false, fetch: false };
   if (outcome === null) return { ...said, ...unknown(about) };
+  if (outcome.ok && outcome.files) {
+    const [title = '', ...rest] = outcome.message.split('. ');
+    return { ...said, tone: 'doubt', title, text: sentence(rest.join('. ')), files: outcome.files, next: about.kind === 'commit' ? 'Controllali: se non li volevi, correggi l’ultimo commit.' : '' };
+  }
   if (outcome.ok) return { ...said, tone: outcome.check ? 'doubt' : 'ok', title: outcome.message, openOutput: outcome.check === true && output !== '', next: outcome.check ? 'È riuscito, ma leggi com’è andata.' : '' };
   const remote = remoteWords({ ok: false, code: outcome.code, output });
   // Né riuscito né fallito: lo sa solo il remoto.
   if (outcome.check) return { ...said, tone: 'doubt', title: `${nameOf(about)}: esito da controllare`, text: sentence(outcome.message), fetch: true, remote };
   const found = { ...said, ...failure(about, outcome, output), remote };
-  return { ...found, openOutput: found.openOutput && output !== '' && remote === '' };
+  return { ...found, retry: found.retry && !FROM_BUTTON.has(about.kind), openOutput: found.openOutput && output !== '' && remote === '' };
 }

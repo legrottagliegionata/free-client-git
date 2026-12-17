@@ -5,7 +5,8 @@ import { pullState, pushState } from './push-state';
 const HEAD = 'a'.repeat(40);
 const line = (over: Partial<RepoStatus> = {}) => status('a', { head: HEAD, branch: 'feature/x', upstream: 'origin/feature/x', ...over });
 const info = (over: Partial<BranchInfo> = {}) => branch('feature/x', { sha: HEAD, ...over });
-const replaced = (over: Partial<Replaced> = {}): Replaced => ({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, sha: HEAD, added: [], total: { added: 1, replaced: 1 }, destination: 'origin/feature/x', ...over });
+const replaced = (over: Partial<Replaced> = {}): Replaced => ({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, sha: HEAD, added: [], total: { added: 1, replaced: 1, others: 0 }, destination: 'origin/feature/x', ...over });
+const LOST = { total: { added: 1, replaced: 1, others: 1 } };
 const brief = (...args: Parameters<typeof pushState>) => { const s = pushState(...args); return [s.kind, s.label, s.count, s.why === null]; };
 
 describe('il pulsante Push segue lo stato del branch', () => {
@@ -32,8 +33,9 @@ describe('il pulsante Push segue lo stato del branch', () => {
     expect(brief(line({ ahead: 1, behind: 1 }), info(), replaced())).toEqual(['force', 'Push forzato…', 0, true]);
   });
 
-  it('il remoto ha commit che qui non sono mai passati: "Push" spiega, e non parte', () => {
-    expect(pushState(line({ ahead: 1, behind: 1 }), info(), replaced({ integrated: false }))).toMatchObject({ kind: 'diverged', label: 'Push', count: 1, why: null });
+  it('il remoto ha lavoro di altri che qui non c\'è, anche se ci era passato: "Push" spiega, e non parte', () => {
+    expect(brief(line({ ahead: 1, behind: 1 }), info(), replaced({ integrated: false }))).toEqual(['force', 'Push forzato…', 0, true]);
+    expect(pushState(line({ ahead: 1, behind: 1 }), info(), replaced({ integrated: true, ...LOST }))).toMatchObject({ kind: 'diverged', label: 'Push', count: 1, why: null });
   });
 
   it('finché non si sa di chi sono i commit sul remoto, o si sa di un branch che non è più quello, non si può premere', () => {
@@ -59,6 +61,9 @@ describe('il pulsante Push segue lo stato del branch', () => {
     expect(pushState(line({ head: null }), undefined, null).why).toContain('commit');
     expect(pushState(line({ hasRemote: false }), undefined, null).why).toContain('remoto');
     expect(pushState(line({ ahead: 1, pending: 'rebase' }), info(), null).why).toContain('rebase');
+    // Durante un rebase HEAD è staccato: conta ciò che va concluso.
+    expect(pushState(line({ branch: null, pending: 'rebase' }), undefined, null).why).toContain('rebase');
+    expect(pullState(line({ branch: null, pending: 'rebase' }), undefined).why).toContain('rebase');
   });
 });
 

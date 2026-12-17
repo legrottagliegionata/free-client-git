@@ -1,5 +1,5 @@
 import { isAbsolute, posix } from 'node:path';
-import type { Operation, RepoInfo, Seen, Workspace } from '../../shared/api';
+import type { Operation, RepoInfo, Seen, SeenFile, Workspace } from '../../shared/api';
 import { createBranchOperation, mergetoolOperation, switchOperation } from './branch-ops';
 import { commitOperation, hunkOperation, invalid, pathspecOperation } from './commit';
 import { fetchOperation, pullOperation, pushOperation } from './sync';
@@ -12,7 +12,7 @@ export interface Context {
   /** Da chiamare se l'output serve anche quando l'esito è positivo. */
   keepOutput?(): void;
   /** Da chiamare se l'operazione riesce con una riserva che l'utente deve leggere. */
-  caution?(): void;
+  caution?(files?: string[]): void;
   /** Nessuno ha chiesto l'operazione: git non deve aprire richieste di credenziali. */
   unattended?: boolean;
 }
@@ -54,6 +54,24 @@ function seenOf(value: unknown): Seen {
   return value as unknown as Seen;
 }
 
+/** Ogni percorso deve dire com'era: uno dimenticato passerebbe senza controllo. */
+function seenFiles(value: unknown, paths: readonly string[]): SeenFile[] {
+  const wrong = () => invalid('Il campo "seen" dell\'operazione non è valido');
+  if (!Array.isArray(value)) return wrong();
+  const files = value.map((item: unknown): SeenFile => {
+    if (!isRecord(item)) return wrong();
+    exact(item, ['path', 'old', 'digest', 'mark']);
+    const { path, old, digest, mark } = item;
+    const clean = typeof path === 'string' ? canonical(path) : null;
+    const before = old === undefined ? undefined : typeof old === 'string' ? canonical(old) : null;
+    if (clean === null || before === null || [digest, mark].filter((v) => typeof v === 'string').length !== 1 || [digest, mark].some((v) => v !== undefined && typeof v !== 'string')) return wrong();
+    return { path: clean, ...(before === undefined ? {} : { old: before }), ...(digest === undefined ? { mark: mark as string } : { digest: digest as string }) };
+  });
+  const covered = new Set(files.flatMap((f) => [f.path, ...(f.old === undefined ? [] : [f.old])]));
+  const asked = new Set(paths);
+  return paths.every((path) => covered.has(path)) && files.every((f) => asked.has(f.path)) ? files : wrong();
+}
+
 /** La destinazione di un push che l'utente ha visto, se indicata. */
 const shown = (value: Record<string, unknown>) => (value.destination === undefined ? {} : { destination: text(value, 'destination') });
 
@@ -63,7 +81,7 @@ export function parseOperation(value: unknown): Operation {
   switch (value.op) {
     case 'stage':
     case 'unstage': {
-      exact(value, ['op', 'paths']);
+      exact(value, ['op', 'paths', 'seen']);
       const paths = value.paths;
       if (!Array.isArray(paths) || paths.length === 0) return invalid('Indica almeno un file');
       const normalized: string[] = [];
@@ -72,7 +90,7 @@ export function parseOperation(value: unknown): Operation {
         if (clean === null) return invalid('Un percorso non è valido: deve essere interno al repository');
         normalized.push(clean);
       }
-      return { op: value.op, paths: normalized };
+      return { op: value.op, paths: normalized, ...(value.seen === undefined ? {} : { seen: seenFiles(value.seen, normalized) }) };
     }
     case 'hunk': {
       exact(value, ['op', 'path', 'staged', 'hunk', 'digest']);

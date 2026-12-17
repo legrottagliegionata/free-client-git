@@ -4,6 +4,7 @@ import type { Drafts, SavedDraft } from '../../shared/api';
 const WINDOWS = 5;
 const REPOS = 200;
 const MAX_TEXT = 8_000;
+const MAX_BRANCH = 1_000;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === 'string' && value.length <= MAX_TEXT;
@@ -12,7 +13,8 @@ function draftOf(value: unknown): SavedDraft | null {
   if (!isRecord(value) || !text(value.text) || typeof value.at !== 'number') return null;
   const { amend } = value;
   if (amend !== null && !(isRecord(amend) && typeof amend.head === 'string' && text(amend.text) && typeof amend.on === 'boolean')) return null;
-  return { text: value.text, at: value.at, amend: amend === null ? null : { head: amend.head as string, text: amend.text as string, on: amend.on as boolean } };
+  const begun = (branch: unknown) => (branch === null || (typeof branch === 'string' && branch.length <= MAX_BRANCH) ? { branch } : {});
+  return { text: value.text, at: value.at, ...begun(value.branch), amend: amend === null ? null : { head: amend.head as string, text: amend.text as string, on: amend.on as boolean, ...begun(amend.branch) } };
 }
 
 const newest = (drafts: Record<string, SavedDraft>) => Math.max(...Object.values(drafts).map((d) => d.at));
@@ -35,4 +37,16 @@ export function mergeDrafts(saved: unknown, change: Record<string, unknown>): Dr
     if (kept.length) all.set(repo, Object.fromEntries(kept)); else all.delete(repo);
   }
   return Object.fromEntries([...all].sort((a, b) => newest(b[1]) - newest(a[1])).slice(0, REPOS));
+}
+
+/** Le bozze senza quelle di un commit riuscito: la finestra che lo ha chiesto può essersi chiusa prima di saperlo. */
+export function committedDrafts(saved: unknown, repo: string, message: string, amend: boolean): Drafts {
+  const { [repo]: windows, ...others } = isRecord(saved) ? saved as Drafts : {};
+  // Di un messaggio molto lungo la bozza ha solo l'inizio.
+  const same = (text: string | undefined) => text === message || (text !== undefined && text.length >= MAX_TEXT - 1 && message.startsWith(text));
+  const kept = Object.entries(windows ?? {}).flatMap(([name, draft]): [string, SavedDraft][] => {
+    const next = amend ? (same(draft.amend?.text) ? { ...draft, amend: null } : draft) : same(draft.text) ? { ...draft, text: '' } : draft;
+    return next.text.trim() === '' && next.amend === null ? [] : [[name, next]];
+  });
+  return kept.length ? { ...others, [repo]: Object.fromEntries(kept) } : others;
 }

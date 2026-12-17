@@ -1,12 +1,16 @@
 import { computed, effect, inject, Service, signal } from '@angular/core';
-import type { BranchInfo, Commit, CommitDetail, DiffView, Replaced, RepoId, RepoStatus } from '../../../../shared/api';
+import type { BranchInfo, Commit, CommitDetail, DiffView, FileChange, Replaced, RepoId, RepoStatus, SeenFile } from '../../../../shared/api';
 import { Api } from '../core/api';
 import { Reader } from '../core/reader';
 import { Store } from '../core/store';
 import { CommitLog, type LogRow } from './commit-log';
-import { changedFiles, commitFiles, type FileItem } from './files';
+import { changedFiles, commitFiles, movesWith, type FileItem } from './files';
 
 const sameFile = (a: FileItem | null, b: FileItem | null) => a?.key === b?.key && a?.letter === b?.letter && JSON.stringify(a?.source) === JSON.stringify(b?.source);
+
+/** Ciò che un file ha in stage, in una parola; vuoto se niente. */
+const stagedPart = (f: FileChange | undefined) => (!f || f.index === '.' || f.index === '?' ? '' : `${f.index} ${f.mark?.split(' ')[1]}`);
+const codes = (f: FileChange | undefined) => (f ? f.index + f.worktree : '');
 
 export type Panel = 'changes' | 'commit';
 /** Attesa prima di leggere un commit mentre si tiene premuta una freccia. */
@@ -83,7 +87,42 @@ export class RepoView {
     if (now !== undefined) this.pick(now);
   }
 
+  /** Percorsi che l'utente sta cambiando da qui: se cambia altro, è stato qualcun altro. */
+  private acting: ReadonlySet<string> = new Set();
+  private movedAt = { list: -Infinity, stage: -Infinity };
+  act(paths: Iterable<string>): void { this.acting = new Set(paths); }
+  /** L'elenco dei file, o ciò che è in stage, è appena cambiato senza che l'utente lo chiedesse: un comando può riguardare ciò che c'era prima. */
+  unsettled(what: 'list' | 'stage', quiet: number): boolean { return performance.now() - this.movedAt[what] < quiet; }
+
+  private notice(before: RepoStatus | null, after: RepoStatus | null): void {
+    if (!before || !after || before === after) return;
+    const [old, now] = [before, after].map((s) => new Map(s.files.map((f) => [f.path, f]))) as [Map<string, FileChange>, Map<string, FileChange>];
+    let arrived = false;
+    for (const path of new Set([...old.keys(), ...now.keys()])) {
+      const [was, is] = [old.get(path), now.get(path)];
+      if (this.acting.has(path)) { arrived ||= codes(was) !== codes(is); continue; }
+      if (codes(was) !== codes(is)) this.movedAt.list = performance.now();
+      if (stagedPart(was) !== stagedPart(is)) this.movedAt.stage = performance.now();
+    }
+    // Ciò che si era chiesto è arrivato: da qui in poi, se quei file cambiano ancora, è qualcun altro.
+    if (arrived) this.acting = new Set();
+  }
+
+  /** Com'era un file per chi lo sceglie adesso: le differenze che sta guardando, o ciò che ne dice l'elenco. */
+  seen(file: FileItem): SeenFile {
+    const diff = this.diff.value();
+    const old = movesWith(file);
+    return { path: file.path, ...(old ? { old: old[0] } : {}), ...(diff && sameFile(diff.file, file) ? { digest: diff.view.digest } : { mark: file.mark ?? '' }) };
+  }
+  /** Il file aperto, se è uno di quelli modificati, e com'era nella cartella quando si è letto lo stato. */
+  opened(): { path: string; work: string } | null {
+    const file = this.file();
+    const listed = file && 'staged' in file.source ? this.status()?.files.find((f) => f.path === file.path) : undefined;
+    return listed?.mark === undefined ? null : { path: listed.path, work: listed.mark.split(' ')[0]! };
+  }
+
   follow(status: RepoStatus | null): void {
+    this.notice(this.status(), status);
     const before = this.groups();
     const lead = this.chosen().changes ?? before.flat()[0]?.key;
     this.status.set(status);

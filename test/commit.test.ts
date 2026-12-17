@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { JobLine, Operation, RepoStatus, Workspace } from '../shared/api';
+import type { DiffView, JobLine, Operation, RepoStatus, Workspace } from '../shared/api';
 import { startServer } from '../server/http/server';
 import { repoId } from '../server/workspace/discover';
 import { saveWorkspaces } from '../server/workspace/config';
@@ -107,6 +107,88 @@ describe('stage e unstage', () => {
     expect(last(await run(repo, { op: 'unstage', paths: [name] }))).toMatchObject({ ok: true });
     expect(staged(repo)).toEqual(['a.txt', 'capo']);
     expect(readFileSync(join(repo.path, name), 'utf8')).toBe('uno\n');
+  });
+
+  describe('solo il contenuto che l\'utente ha visto', () => {
+    const listed = async (repo: TestRepo) => Object.fromEntries(((await client.lines(`/api/status?ws=w1&repo=${await idOf(repo.path)}`))[0] as RepoStatus).files.map((f) => [f.path, f.mark!]));
+    const shown = async (repo: TestRepo, path: string, isStaged = false) => ((await client.get(`/api/diff?ws=w1&repo=${await idOf(repo.path)}&staged=${isStaged}&path=${encodeURIComponent(path)}`)).body as DiffView).digest;
+    const index = (repo: TestRepo, path: string) => repo.git('show', `:${path}`);
+
+    it('un file riscritto dopo che se ne erano viste le differenze non va in stage; gli altri sì, e lo si dice', async () => {
+      const repo = await fresh();
+      repo.commit('base', { 'a.txt': 'a\n', 'b.txt': 'b\n', 'c.txt': 'c\n' });
+      for (const f of ['a', 'b', 'c']) repo.write(`${f}.txt`, `visto ${f}\n`);
+      const marks = await listed(repo);
+      const digest = await shown(repo, 'a.txt');
+      repo.write('a.txt', 'testo di un agente\n');
+      repo.write('b.txt', 'altro b\n'); // come prima, solo il segno lo sa
+      const seen = [{ path: 'a.txt', digest }, { path: 'b.txt', mark: marks['b.txt'] }, { path: 'c.txt', mark: marks['c.txt'] }];
+      const end = last(await run(repo, { op: 'stage', paths: ['a.txt', 'b.txt', 'c.txt'], seen }));
+      expect(end).toMatchObject({ ok: true, check: true, files: ['a.txt', 'b.txt'], message: expect.stringMatching(/File messo in stage.*cambiati dopo che li hai visti/) });
+      expect(staged(repo)).toEqual(['c.txt']);
+      const again = last(await run(repo, { op: 'stage', paths: ['a.txt'], seen: [{ path: 'a.txt', digest }] }));
+      expect(again).toEqual({ type: 'end', ok: false, code: 'stale', files: ['a.txt'], message: 'È cambiato dopo che l\'hai visto: controllalo e riprova' });
+      expect(last(await run(repo, { op: 'stage', paths: ['a.txt'], seen: [{ path: 'a.txt', digest: await shown(repo, 'a.txt') }] }))).toEqual({ type: 'end', ok: true, message: 'File messo in stage' });
+      expect(index(repo, 'a.txt')).toBe('testo di un agente\n');
+    });
+
+    it('vale per file nuovi, eliminati e rinominati, e per nomi con spazi e accenti', async () => {
+      const repo = await fresh();
+      repo.commit('base', { 'via.txt': 'v\n', 'perché no.txt': 'p\n' });
+      rmSync(join(repo.path, 'via.txt'));
+      repo.write('perché no.txt', 'visto\n');
+      repo.write('nuovo.txt', 'n\n');
+      const marks = await listed(repo);
+      const all = Object.entries(marks).map(([path, mark]) => ({ path, mark }));
+      repo.write('via.txt', 'tornato\n');
+      repo.write('nuovo.txt', 'm\n');
+      expect(last(await run(repo, { op: 'stage', paths: all.map((f) => f.path), seen: all }))).toMatchObject({ ok: true, check: true, files: expect.arrayContaining(['nuovo.txt', 'via.txt']) });
+      expect(staged(repo)).toEqual(['perché no.txt']);
+    });
+
+    it('lo stage cambiato da altri non si sovrascrive, e non si toglie ciò che non si era visto', async () => {
+      const repo = await fresh();
+      repo.commit('base', { 'a.txt': 'a\n' });
+      repo.write('a.txt', 'mio\n');
+      const before = await listed(repo);
+      repo.git('add', 'a.txt');
+      repo.write('a.txt', 'mio\n'); // la cartella è uguale, lo stage no
+      expect(last(await run(repo, { op: 'stage', paths: ['a.txt'], seen: [{ path: 'a.txt', mark: before['a.txt'] }] }))).toMatchObject({ ok: false, code: 'stale' });
+      const marks = await listed(repo);
+      const digest = await shown(repo, 'a.txt', true);
+      repo.write('a.txt', 'scritto da un agente\n'); // per togliere dallo stage conta solo lo stage
+      expect(last(await run(repo, { op: 'unstage', paths: ['a.txt'], seen: [{ path: 'a.txt', mark: marks['a.txt'] }] }))).toMatchObject({ ok: true });
+      repo.git('add', 'a.txt');
+      for (const seen of [{ path: 'a.txt', mark: marks['a.txt'] }, { path: 'a.txt', digest }]) {
+        expect(last(await run(repo, { op: 'unstage', paths: ['a.txt'], seen: [seen] }))).toMatchObject({ ok: false, code: 'stale', files: ['a.txt'] });
+      }
+      expect(staged(repo)).toEqual(['a.txt']);
+    });
+
+    it('di una rinomina si tolgono tutti e due i nomi, o nessuno', async () => {
+      const repo = await fresh();
+      repo.commit('base', { 'vecchio.txt': 'uno\ndue\ntre\nquattro\n' });
+      repo.git('mv', 'vecchio.txt', 'nuovo.txt');
+      const marks = await listed(repo);
+      const seen = [{ path: 'nuovo.txt', old: 'vecchio.txt', mark: marks['nuovo.txt'] }];
+      repo.write('nuovo.txt', 'uno\ndue\ntre\nquattro\ncinque\n');
+      repo.git('add', 'nuovo.txt');
+      const both = { op: 'unstage', paths: ['nuovo.txt', 'vecchio.txt'] };
+      expect(last(await run(repo, { ...both, seen }))).toMatchObject({ ok: false, code: 'stale', files: ['nuovo.txt'] });
+      expect(staged(repo)).toEqual(['nuovo.txt']);
+      const now = await listed(repo);
+      expect(last(await run(repo, { ...both, seen: [{ ...seen[0], mark: now['nuovo.txt'] }] }))).toMatchObject({ ok: true });
+      expect(staged(repo)).toEqual([]);
+    });
+
+    it('la forma di "seen" si controlla, e ogni percorso deve averlo', async () => {
+      const repo = await fresh();
+      repo.write('a.txt', 'a\n');
+      for (const seen of [1, {}, [], ['a.txt'], [{ path: 'a.txt' }], [{ path: 'b.txt', mark: 'x' }], [{ path: 'a.txt', mark: 1 }], [{ path: '../a.txt', mark: 'x' }], [{ path: 'a.txt', mark: 'x', altro: 1 }]]) {
+        expect((await client.post('/api/run', { ws: 'w1', repo: await idOf(repo.path), operation: { op: 'stage', paths: ['a.txt'], seen } })).status, JSON.stringify(seen)).toBe(400);
+      }
+      expect(staged(repo)).toEqual([]);
+    });
   });
 
   it('stage di un file eliminato registra l\'eliminazione', async () => {
@@ -418,6 +500,23 @@ describe('blocchi sulle righe giuste', () => {
 });
 
 describe('commit', () => {
+  it.skipIf(IS_WINDOWS).each([false, true])('un commit con file che un hook ha aggiunto lo dice, e li elenca (amend: %s)', async (amend) => {
+    const repo = await fresh();
+    repo.commit('prima', { 'vecchio.txt': 'v\n' });
+    repo.write('mio.txt', 'm\n');
+    repo.write('altro lavoro.txt', 'non ancora\n');
+    repo.git('add', 'mio.txt');
+    hook(repo, 'pre-commit', 'git add -A');
+    const end = last(await run(repo, { op: 'commit', message: 'mio', amend }));
+    expect(end).toMatchObject({ ok: true, check: true, files: ['altro lavoro.txt'], message: expect.stringMatching(/1 file che non avevi scelto.*un hook/) });
+    // Un hook che riscrive solo i file scelti non c'entra.
+    hook(repo, 'pre-commit', 'echo formattato > mio.txt; git add mio.txt');
+    repo.write('mio.txt', 'x\n');
+    repo.git('add', 'mio.txt');
+    const clean = last(await run(repo, { op: 'commit', message: 'ancora', amend }));
+    expect([clean.ok, clean.check, clean.files]).toEqual([true, undefined, undefined]);
+  });
+
   describe('si registra solo ciò che l\'utente ha visto', () => {
     /** Ciò che mostra l'interfaccia: lo stato letto adesso. */
     const seen = async (repo: TestRepo) => {

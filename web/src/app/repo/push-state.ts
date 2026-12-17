@@ -8,7 +8,7 @@ const PROTECTED = new Set(['develop', 'master', 'main']);
 export const isShielded = (name: string, integration: string | null): boolean => PROTECTED.has(name) || (integration !== null && shortRef(integration) === name);
 
 export interface PushState {
-  /** diverged: il remoto ha commit che qui non sono mai passati; premendo si spiega, e non parte nulla. */
+  /** diverged: sul remoto c'è lavoro di altri che il branch non ha; premendo si spiega, e non parte nulla. */
   kind: 'push' | 'publish' | 'force' | 'diverged';
   label: string; count: number;
   /** Perché non si può premere. */
@@ -24,9 +24,10 @@ export interface PushState {
 /** Ciò che impedisce insieme push e pull. */
 function blocked({ branch, head, hasRemote, pending }: RepoStatus): string | null {
   if (!hasRemote) return 'Il repository non ha un remoto';
+  // Prima di tutto: durante un rebase HEAD è staccato, ma non serve un branch, serve concluderlo.
+  if (pending) return `C’è un ${pending} in sospeso: prima va concluso`;
   if (branch === null) return 'Nessun branch attivo: creane uno, o passa a uno che esiste';
-  if (head === null) return 'Il branch non ha ancora commit';
-  return pending ? `C’è un ${pending} in sospeso: prima va concluso` : null;
+  return head === null ? 'Il branch non ha ancora commit' : null;
 }
 
 /** replaced: che cosa c'è sul remoto, quando è già stato letto. Vale solo se parla del commit attuale. */
@@ -50,7 +51,14 @@ export function pushState(status: RepoStatus, info: BranchInfo | undefined, repl
   if (!behind) return known;
   if (shielded) return { ...known, kind: 'force', label: 'Push forzato…', count: 0, why: `Su ${isShielded(target, integration) ? target : branch} il push forzato non è permesso: riporta qui i commit del remoto, oppure sposta i tuoi su un altro branch` };
   if (replaced === null || replaced.sha !== status.head) return { ...known, why: 'Controllo che cosa c’è sul remoto' };
-  return replaced.integrated ? { ...known, kind: 'force', label: 'Push forzato…', count: 0 } : { ...known, kind: 'diverged' };
+  return replaced.total.others === 0 ? { ...known, kind: 'force', label: 'Push forzato…', count: 0 } : { ...known, kind: 'diverged' };
+}
+
+/** Di chi è il lavoro che un push forzato toglierebbe dal remoto. */
+export function ownersOf({ commits, total }: Replaced): string {
+  const listed = commits.flatMap((c) => (c.other === undefined ? [] : [c.other]));
+  const names = [...new Set(listed)];
+  return new Intl.ListFormat('it').format(total.others > listed.length ? [...names, names.length ? 'altri' : 'altre persone'] : names);
 }
 
 export function pullState(status: RepoStatus, info: BranchInfo | undefined): { count: number; why: string | null } {
