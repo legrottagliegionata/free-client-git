@@ -105,11 +105,14 @@ export async function discover(ws: Workspace): Promise<RepoInfo[]> {
   const add = (c: Candidate) => { if (!candidates.has(c.id)) candidates.set(c.id, c); };
   const inspected = (await Promise.all(onDisk.map(inspect))).filter((c): c is Candidate => c !== null);
   for (const c of inspected) add(c);
-  for (const main of inspected.filter((c) => c.isMain)) {
-    let linked: Linked[] = [];
-    try { linked = await linkedWorktrees(main.path); } catch { /* il principale resta elencato anche se git non risponde */ }
-    for (const wt of linked) add({ path: wt.path, id: await repoId(wt.path), mainId: main.id, isMain: false });
-  }
+  // Insieme, perché è ciò per cui si aspetta di più all'avvio; si aggiungono poi nell'ordine dei repository, non in quello delle risposte.
+  const mains = inspected.filter((c) => c.isMain);
+  const worktrees = await Promise.all(mains.map(async (main): Promise<Candidate[]> => {
+    // Il principale resta elencato anche se git non risponde.
+    const linked = await linkedWorktrees(main.path).catch(() => []);
+    return Promise.all(linked.map(async ({ path }) => ({ path, id: await repoId(path), mainId: main.id, isMain: false })));
+  }));
+  for (const found of worktrees.flat()) add(found);
 
   const excluded = new Set(await Promise.all(ws.excluded.map(repoId)));
   const kept = [...candidates.values()].filter((c) => !excluded.has(c.id) && !(c.mainId && excluded.has(c.mainId)));
