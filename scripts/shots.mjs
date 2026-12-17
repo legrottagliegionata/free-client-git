@@ -332,6 +332,24 @@ const SCENES = [
   { name: 'many-tabs-small', size: SMALL, run: async (page) => { await home(page); for (const name of TABS) await page.click(row(name)); await page.click('[role=tab][aria-label^="piattaforma-jdbc"]'); await settled(page); } },
   { name: 'settings-light', run: async (page) => { await main(page); await page.click('button[aria-label="Impostazioni del workspace"]'); await page.until(() => document.querySelector('.dialog')); } },
   { name: 'settings-dark', dark: true, run: async (page) => { await main(page); await page.click('button[aria-label="Impostazioni del workspace"]'); await page.until(() => document.querySelector('.dialog')); } },
+  // In fondo all'elenco: i repository che stanno altrove, uno da salvare e uno rifiutato.
+  ...[false, true].map((dark) => ({ name: dark ? 'settings-elsewhere-dark-small' : 'settings-elsewhere', dark, size: dark ? SMALL : undefined, run: async (page, { projects }) => {
+    await main(page);
+    await page.click('button[aria-label="Impostazioni del workspace"]');
+    await page.until(() => document.querySelector('.dialog .repos'));
+    for (const path of [`${projects}/gestionale/gestionale-1`, 'progetti/altro']) {
+      await page.type('input[name=repository]', path);
+      await page.press('Enter', 13);
+      await page.until((bad) => document.querySelector(bad ? '.repositories > .error' : '.added li'), path === 'progetti/altro');
+    }
+    await page.evaluate(() => document.querySelector('.added').scrollIntoView({ block: 'center' }));
+  }, after: async (page) => { await page.click('.dialog-foot .button:not(.primary, .quiet)'); await page.click('.dialog .strip .button'); } })),
+  { name: 'settings-remove', run: async (page) => {
+    await main(page);
+    await page.click('button[aria-label="Impostazioni del workspace"]');
+    await page.click('.dialog-foot .remove');
+    await page.until(() => document.querySelector('app-confirm'));
+  } },
   { name: 'settings-errors-small', size: SMALL, run: async (page) => {
     await main(page);
     await page.click('button[aria-label="Impostazioni del workspace"]');
@@ -340,7 +358,7 @@ const SCENES = [
     await page.click('input[name=autoFetch]');
     await page.click('.dialog-foot .primary');
     await page.until(() => document.querySelectorAll('.dialog .error').length === 2);
-    await page.click('.dialog-foot .button:not(.primary)');
+    await page.click('.dialog-foot .button:not(.primary, .quiet)');
   } },
   { name: 'settings-saving', run: async (page) => {
     await main(page);

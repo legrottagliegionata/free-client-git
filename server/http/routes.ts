@@ -15,7 +15,7 @@ import { watchRepos, type Watching } from '../watch';
 import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../workspace/autofetch';
 import { committedDrafts, mergeDrafts } from '../workspace/drafts';
 import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
-import { discover, propose } from '../workspace/discover';
+import { discover, propose, repositoryAt } from '../workspace/discover';
 import { outputTail, parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
 import { missedChanges, readStatuses, StatusMemory, unreadable } from '../workspace/status';
 import { buildTickets, ScanMemory } from '../workspace/tickets';
@@ -99,6 +99,12 @@ function idsIn(query: URLSearchParams, name: string): RepoId[] | null {
   const value = query.get(name);
   if (value !== null && !REPO_IDS.test(value)) throw new HttpError(400, 'Elenco di repository non valido', 'invalid');
   return value === null ? null : value.split(',').filter(Boolean);
+}
+
+/** Lo stato dell'interfaccia senza quello che riguarda questi workspace. */
+function withoutWorkspaces(ui: Record<string, unknown>, ids: readonly string[]): Record<string, unknown> {
+  const drop = (value: unknown) => (isRecord(value) ? Object.fromEntries(Object.entries(value).filter(([id]) => !ids.includes(id))) : value);
+  return { ...ui, active: ids.includes(ui.active as string) ? null : ui.active, workspaces: drop(ui.workspaces), colors: drop(ui.colors) };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -353,10 +359,13 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
             throw new HttpError(400, `L'intervallo del fetch automatico di "${ws.name}" deve essere tra ${MIN_MINUTES} e ${MAX_MINUTES} minuti`, 'invalid');
           }
         }
+        const before = await loadWorkspaces().catch(() => []);
         try { await saveWorkspaces(valid); } catch (error) {
           if (error instanceof ConfigError) throw error;
           throw new HttpError(500, 'Impossibile salvare la configurazione: controlla il file dei workspace');
         }
+        const gone = before.map((w) => w.id).filter((id) => !valid.some((w) => w.id === id));
+        if (gone.length) await updateUi((ui) => withoutWorkspaces(ui, gone)).catch(() => {});
         // Gli altri elenchi restano, da osservare finché non si rifanno: se sono di un'altra configurazione non si usano.
         for (const map of [discovered, scans]) for (const id of map.keys()) if (!valid.some((w) => w.id === id)) map.delete(id);
         void refreshWatch();
@@ -365,6 +374,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
         return valid;
       },
     },
+    { method: 'POST', path: '/api/repository', handler: ({ body }) => repositoryAt(isRecord(body) ? body.path : undefined) },
     {
       method: 'POST', path: '/api/workspaces/propose',
       async handler({ body }) {

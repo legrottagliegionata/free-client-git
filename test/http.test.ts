@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { request } from 'node:http';
 import { connect } from 'node:net';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -364,6 +364,34 @@ describe('letture', () => {
     const again = await start();
     expect((await (await api(again)).get('/api/ui')).body).toEqual(state);
     await again.close();
+  });
+
+  it('tolto un workspace, del suo stato nell\'interfaccia non resta nulla; il resto non si tocca', async () => {
+    const before = (await client.get('/api/workspaces')).body as Workspace[];
+    const [one, two] = [workspace([repoA], { id: 'da-togliere' }), workspace([repoA], { id: 'resta' })];
+    await client.put('/api/workspaces', [...before, one, two]);
+    await client.put('/api/ui', { active: 'resta', colors: { 'da-togliere': 1, resta: 2 }, workspaces: { 'da-togliere': { tabs: ['a'] }, resta: { tabs: ['b'] } } });
+    await client.put('/api/workspaces', [...before, two]);
+    const ui = (await client.get('/api/ui')).body;
+    expect([Object.keys(ui.workspaces), ui.colors, ui.active]).toEqual([expect.not.arrayContaining(['da-togliere']), { resta: 2 }, 'resta']);
+    expect(ui.workspaces.resta).toEqual({ tabs: ['b'] });
+    await client.put('/api/workspaces', before);
+  });
+
+  it('un percorso si riconosce come repository, altrimenti si dice perché no', async () => {
+    const ask = async (path: unknown) => client.post('/api/repository', { path });
+    const repos = (await client.get('/api/repos?ws=w1')).body as RepoInfo[];
+    expect((await ask(repoA.path)).body).toEqual({ id: repos.find((r) => r.path === repoA.path)!.id, path: repoA.path, name: 'work' });
+    // Con la barra in fondo, o passando da un collegamento, è sempre lo stesso.
+    expect((await ask(`${repoA.path}/`)).body.path).toBe(repoA.path);
+    const link = join(base, 'collegamento');
+    if (!IS_WINDOWS) { symlinkSync(repoA.path, link); expect((await ask(link)).body).toMatchObject({ id: repos.find((r) => r.path === repoA.path)!.id, path: link }); }
+    const inside = join(repoA.path, 'cartella');
+    mkdirSync(inside);
+    for (const [path, words] of [[base, 'non è un repository git'], [inside, 'non è un repository git'], [join(base, 'non-esiste'), 'non esiste'], ['relativa', 'percorso completo'], ['', 'percorso completo'], [3, 'percorso completo']]) {
+      const reply = await ask(path);
+      expect([path, reply.status, reply.body.error]).toEqual([path, 400, expect.stringContaining(words as string)]);
+    }
   });
 
   it('due finestre che salvano insieme non si cancellano lo stato: si uniscono i workspace, uno per uno', async () => {

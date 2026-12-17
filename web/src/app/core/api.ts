@@ -1,6 +1,6 @@
 import { Service, signal } from '@angular/core';
 import type {
-  BranchInfo, CommitDetail, DiffView, ErrorCode, GroupAction, GroupLine, GroupRow, GroupTarget, JobInfo, JobLine, LogPage, Operation, Replaced,
+  BranchInfo, CommitDetail, DiffView, ErrorCode, FoundRepo, GroupAction, GroupLine, GroupRow, GroupTarget, JobInfo, JobLine, LogPage, Operation, Replaced,
   RepoId, RepoInfo, RepoStatus, SavedDraft, ServerEvent, Ticket, Workspace,
 } from '../../../../shared/api';
 
@@ -76,6 +76,8 @@ export class Api {
 
   workspaces(): Promise<Workspace[]> { return this.json('GET', '/api/workspaces'); }
   saveWorkspaces(list: Workspace[]): Promise<Workspace[]> { return this.json('PUT', '/api/workspaces', { body: list }); }
+  /** Dice se un percorso è un repository, e quale. */
+  repository(path: string): Promise<FoundRepo> { return this.json('POST', '/api/repository', { body: { path } }); }
   propose(folder: string, signal?: AbortSignal): Promise<Workspace[]> { return this.json('POST', '/api/workspaces/propose', { body: { folder }, signal }); }
 
   repos(ws: string, signal?: AbortSignal): Promise<RepoInfo[]> { return this.json('GET', '/api/repos', { query: { ws }, signal }); }

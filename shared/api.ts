@@ -14,6 +14,8 @@ export interface RepoInfo {
   favorite: boolean;
 }
 /** Codici di porcelain v2, '.' = invariato. mark: segno del contenuto, "cartella indice": se è uguale, il file è ancora quello. */
+/** Un repository riconosciuto da un percorso, anche se non è in nessun workspace. */
+export interface FoundRepo { id: RepoId; path: string; name: string }
 export interface FileChange { path: string; old?: string; index: string; worktree: string; mark?: string }
 export type Pending = 'rebase' | 'merge' | 'cherry-pick' | 'revert' | null;
 export interface RepoStatus {
@@ -32,9 +34,9 @@ export interface BranchInfo {
   missing: number | null; late: number | null;   // non in integrazione / commit di integrazione che mancano al branch
   state: BranchState; hint: string | null;       // hash trovato in integrazione, per lo stato 'check'
   worktree: string | null;                       // percorso in cui è aperto
+  worktreeId?: RepoId;                           // la stessa cartella come id: due percorsi diversi possono portare lì
 }
 export interface TicketBranch { repo: RepoId; remoteOnly: boolean; branch: BranchInfo }
-  worktreeId?: RepoId;                           // la stessa cartella come id: due percorsi diversi possono portare lì
 export interface Ticket { code: string | null; closed: boolean; groups: { name: string; branches: TicketBranch[] }[] }
 export interface Commit { sha: string; parents: string[]; author: string; date: number; refs: string[]; subject: string }
 /** Una pagina del grafo. version: impronta di branch, tag e HEAD; se non cambia, non cambia nemmeno il grafo. */

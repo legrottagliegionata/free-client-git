@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { RepoId, RepoInfo, Workspace } from '../../shared/api';
-import { git } from '../git/run';
+import type { FoundRepo, RepoId, RepoInfo, Workspace } from '../../shared/api';
+import { git, GitError } from '../git/run';
 import { DEFAULT_TICKET_PATTERN } from './config';
 
 const MAX_DEPTH = 6;
@@ -135,6 +135,16 @@ export async function discover(ws: Workspace): Promise<RepoInfo[]> {
     main: c.mainId && present.has(c.mainId) ? c.mainId : null,
     favorite: favorites.has(c.id),
   }));
+}
+
+/** Il repository in una cartella indicata dall'utente. Se non ce n'è uno, l'errore dice perché. */
+export async function repositoryAt(path: unknown): Promise<FoundRepo> {
+  const refuse = (message: string) => new GitError('invalid', message);
+  if (typeof path !== 'string' || !isAbsolute(path)) throw refuse('Scrivi il percorso completo della cartella');
+  const folder = resolve(path);
+  if (!await exists(folder)) throw refuse('Questa cartella non esiste');
+  if (!await exists(join(folder, '.git')) || !await inspect(folder)) throw refuse('Questa cartella non è un repository git: indica quella che contiene .git');
+  return { id: await repoId(folder), path: folder, name: basename(folder) };
 }
 
 function proposal(root: string): Workspace {

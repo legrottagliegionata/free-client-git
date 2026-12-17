@@ -327,6 +327,9 @@ export class Store {
       if (old && !same(grouping(old), grouping(ws))) this.touchTickets(ws.id, []);
     }
     const known = new Set(list.map((w) => w.id));
+    // Di un workspace eliminato si perde anche lo stato dell'interfaccia, compreso quello ancora da salvare.
+    for (const id of this.unsaved) if (!known.has(id)) this.unsaved.delete(id);
+    this.ui.update((ui) => ([...ui.workspaces.keys()].every((id) => known.has(id)) ? ui : { ...ui, workspaces: new Map([...ui.workspaces].filter(([id]) => known.has(id))) }));
     this.data.update((data) => new Map([...data].filter(([id]) => known.has(id))));
     for (const id of this.stale.keys()) if (!known.has(id)) this.stale.delete(id);
   }
@@ -701,9 +704,6 @@ export class Store {
   }
 
   /** La connessione è tornata: gli eventi persi nel frattempo no, quindi si rilegge tutto. */
-  private catchUp(): void {
-    this.missed = false;
-    this.offline.set(false);
   private lost(): void {
     if (this.offline()) return;
     this.offline.set(true);
@@ -711,11 +711,14 @@ export class Store {
   }
   private lostTimer: ReturnType<typeof setTimeout> | undefined;
 
+  private catchUp(): void {
+    this.missed = false;
+    this.offline.set(false);
+    this.unreachable.set(false);
+    clearTimeout(this.lostTimer);
     if (this.outage) { this.outage = false; this.notice.set(null); }
     for (const { id } of this.workspaces()) { this.mark(id, { repos: true, status: true }); this.touchTickets(id, null); }
     this.reload();
-    this.unreachable.set(false);
-    clearTimeout(this.lostTimer);
     if (this.unsaved.size || this.generalUnsaved || this.colorsUnsaved) this.scheduleSave();
   }
 
