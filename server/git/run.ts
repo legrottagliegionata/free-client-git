@@ -166,11 +166,11 @@ export function stopNow(signal: AbortSignal): void { for (const kill of stopping
 const alive = new Set<number>();
 // Git sta in un gruppo di processi a parte, che non finisce con il server. Se il server cade o esce senza aspettare, un piccolo processo
 // a sé dà a tutti gli stessi tempi: agli hook per rimettere a posto, a git per togliere i suoi file di blocco. Qui non si può più
-// aspettare. Solo un server chiuso di forza non può farlo.
-const REAPER = `const [ask, insist, ...pids] = process.argv.slice(1).map(Number); const start = Date.now(); let step = 0;
+// aspettare. Solo un server chiuso di forza non può farlo. Un gruppo finito esce dall'elenco: il suo numero può passare a un altro programma.
+const REAPER = `let [ask, insist, ...pids] = process.argv.slice(1).map(Number); const start = Date.now(); let step = 0;
 const send = (s) => { for (const p of pids) try { process.kill(-p, s); } catch {} };
-setInterval(() => { const ms = Date.now() - start; const left = pids.some((p) => { try { process.kill(-p, 0); return true; } catch { return false; } });
-  if (!left || ms > ask + insist + 2000) process.exit(); if (step === 0 && ms > ask) { step = 1; send('SIGTERM'); } if (ms > ask + insist) send('SIGKILL'); }, 100);`;
+setInterval(() => { const ms = Date.now() - start; pids = pids.filter((p) => { try { process.kill(-p, 0); return true; } catch { return false; } });
+  if (!pids.length || ms > ask + insist + 2000) process.exit(); if (step === 0 && ms > ask) { step = 1; send('SIGTERM'); } if (ms > ask + insist) send('SIGKILL'); }, 100);`;
 process.on('exit', () => {
   for (const pid of alive) signalTree(pid, 'SIGINT');
   if (!alive.size || IS_WINDOWS) return;
@@ -266,6 +266,8 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
           const ms = performance.now() - asked;
           if (ms > stopTimes.ask && !insisted) { insisted = true; signalTree(pid, 'SIGTERM'); }
           if (ms > stopTimes.ask + stopTimes.insist) kill();
+          // Un processo che nemmeno così finisce (un disco di rete fermo) non deve tenere occupato il repository per sempre.
+          if (exited && ms > stopTimes.ask + stopTimes.insist + KILL_GRACE_MS) settle();
         }, STOP_CHECK_MS);
       };
 

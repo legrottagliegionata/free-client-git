@@ -126,6 +126,20 @@ describe('operazioni su un repository', () => {
     await until(() => expect(run.outcome()).toMatchObject({ ok: true }));
   });
 
+  it('un workspace eliminato con un\'operazione in corso non nasconde come finiscono quelle degli altri', async () => {
+    api.add(workspace('w2'), [repo('c')]);
+    api.cutRun = true;
+    api.errors.set('jobs:w2', new ApiError('Workspace sconosciuto', 404));
+    const release = api.hold('end:commit');
+    const gone = ops.start('w2', 'c', commit, 'commit')!;
+    const run = ops.start('w1', 'a', commit, 'commit')!;
+    await settle();
+    expect([gone.lost(), run.lost()]).toEqual([true, true]);
+    release();
+    await until(() => expect([run.busy(), run.outcome()]).toEqual([false, { ok: true, message: 'Fatto' }]));
+    expect(gone.outcome()).toBeNull();
+  });
+
   it('se la connessione cade prima di sapere se è partita, l\'esito è ignoto', async () => {
     api.errors.set('op:push', new ApiError('GitWorkspaces non risponde', 0));
     const run = ops.start('w1', 'a', { op: 'push', ref: 'refs/heads/x', sha: 'a'.repeat(40) }, 'top')!;

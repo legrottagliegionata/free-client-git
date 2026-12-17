@@ -203,10 +203,17 @@ export class Ops {
     const asked = Date.now();
     try {
       const workspaces = [...new Set(this.list().filter((run) => run.lost() && !run.ended()).map((run) => run.ws))];
-      const jobs = (await Promise.all(workspaces.map(async (ws) => (await this.api.jobs(ws)).map((info) => ({ ws, info }))))).flat();
+      const jobs = (await Promise.all(workspaces.map(async (ws) => (await this.jobsOf(ws)).map((info) => ({ ws, info }))))).flat();
       if (!this.gone) this.accept(jobs, asked);
     } catch { /* se il server non risponde lo dice già l'avviso di connessione */ } finally { this.looking = false; }
     this.later();
+  }
+  /** Un workspace eliminato nel frattempo non ha più operazioni, e non deve nascondere quelle degli altri. */
+  private async jobsOf(ws: string): Promise<JobInfo[]> {
+    try { return await this.api.jobs(ws); } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return [];
+      throw error;
+    }
   }
   private later(): void {
     clearTimeout(this.timer);

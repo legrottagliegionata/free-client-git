@@ -2,7 +2,8 @@ import { DestroyRef, inject, Service } from '@angular/core';
 
 /**
  * Risposte lasciate aperte per seguire dal vivo un lavoro lungo. Il browser concede sei connessioni allo stesso indirizzo, in tutto tra le
- * finestre aperte, e ognuna ne usa già una per gli eventi: con una sola di più si può lavorare in tre finestre insieme.
+ * finestre aperte, e ognuna ne usa già una per gli eventi: con una sola di più due finestre lasciano libere
+ * quelle per tutto il resto. Tre finestre visibili, ognuna con un lavoro lungo, le occupano tutte finché uno non finisce.
  */
 const MAX_OPEN = 1;
 

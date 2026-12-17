@@ -17,7 +17,8 @@ export type InstanceAction = { action: 'open'; folder?: string } | { action: 'to
 export interface InstanceReply { code?: string; build?: string; stopped?: boolean }
 
 const REPLY_MS = 3_000;
-const CLOSING_MS = 10_000;
+// Più di quanto chi si chiude può aspettare i suoi hook (stopTimes in git/run.ts), altrimenti per un momento i server sarebbero due.
+const CLOSING_MS = 20_000;
 const LOCK_WAIT_MS = 45_000;
 const LOCK_OLD_MS = 60_000;
 
