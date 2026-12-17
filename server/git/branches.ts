@@ -28,12 +28,16 @@ async function resolves(path: string, ref: string): Promise<boolean> {
 }
 
 /** Percorsi sotto cui l'utente può aver salvato le scelte: il repository stesso e il principale di cui è un worktree collegato. */
-async function ownerKeys(path: string): Promise<string[]> {
-  try {
-    const { commonDir } = await repoPaths(path);
-    if (basename(commonDir) === '.git' && dirname(commonDir) !== path) return [path, dirname(commonDir)];
-  } catch { /* si usa il solo percorso dato */ }
-  return [path];
+function ownerKeys(path: string, commonDir: string | null): string[] {
+  return commonDir !== null && basename(commonDir) === '.git' && dirname(commonDir) !== path ? [path, dirname(commonDir)] : [path];
+}
+/** Nullo se git non risponde: si usa il solo percorso del repository. */
+const commonDirOf = (path: string): Promise<string | null> => repoPaths(path).then((p) => p.commonDir, () => null);
+
+/** Le scelte salvate dall'utente che valgono per un repository: se cambiano, ciò che se ne è ricavato non vale più. */
+export async function choicesFor(path: string, commonDir: string, ws: Workspace): Promise<string> {
+  const keys = ownerKeys(path, commonDir);
+  return JSON.stringify([await valuesFor(ws.integration, keys), await valuesFor(ws.done, keys)]);
 }
 
 /** Valori salvati sotto uno dei percorsi dati, confrontati per percorso reale: l'utente può averli scritti passando da un collegamento. */
@@ -61,7 +65,7 @@ async function integrationFor(path: string, ws: Workspace, keys: string[]): Prom
 }
 
 export async function integrationRef(path: string, ws: Workspace): Promise<string | null> {
-  return integrationFor(path, ws, await ownerKeys(path));
+  return integrationFor(path, ws, ownerKeys(path, await commonDirOf(path)));
 }
 
 export function isProtected(ref: string, integration: string | null): boolean {
@@ -246,12 +250,12 @@ export interface RepoScan {
   counterpart: string | null;
   /** I riferimenti da cui sono ricavati i branch. */
   refs: RefRow[];
-  /** Branch presenti solo sul remoto il cui nome soddisfa il filtro. */
-  remoteOnly(accept: (name: string) => boolean): Promise<BranchInfo[]>;
+  /** Branch presenti solo sul remoto il cui nome soddisfa il filtro. Se sono gli stessi dell'ultima volta non li riconta. */
+  remoteOnly(accept: (name: string) => boolean, cache: MissingCache): Promise<BranchInfo[]>;
 }
 
-export async function scanRepo(path: string, ws: Workspace, cache: MissingCache): Promise<RepoScan> {
-  const keys = await ownerKeys(path);
+export async function scanRepo(path: string, ws: Workspace, cache: MissingCache, commonDir?: string): Promise<RepoScan> {
+  const keys = ownerKeys(path, commonDir ?? await commonDirOf(path));
   const [integration, refs, worktrees] = await Promise.all([integrationFor(path, ws, keys), readRefs(path), checkedOut(path)]);
   const locals = refs.filter((r) => r.ref.startsWith(HEADS));
   const remotes = refs.filter((r) => r.ref.startsWith(REMOTES));
@@ -308,12 +312,15 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache)
     return { ...base, gone, upstream, ahead, behind, missing, late, state, hint };
   }));
 
-  async function remoteOnly(accept: (name: string) => boolean): Promise<BranchInfo[]> {
+  let counted: { wanted: string; result: BranchInfo[] } | null = null;
+  async function remoteOnly(accept: (name: string) => boolean, cache: MissingCache): Promise<BranchInfo[]> {
     const localNames = new Set(locals.map((l) => shortName(l.ref)));
     const tracked = new Set(locals.map((l) => l.upstream).filter((u): u is string => u !== null));
     const wanted = remotes.filter((r) => r.ref !== integration && !tracked.has(r.ref) && !localNames.has(shortName(r.ref)) && accept(shortName(r.ref)));
+    const names = wanted.map((r) => r.ref).join('\n');
+    if (counted?.wanted === names) return counted.result;
     const remoteCounts = integration === null ? new Map() as Counts : await countAgainst(path, integrationSha, wanted);
-    return Promise.all(wanted.map(async (r): Promise<BranchInfo> => {
+    const result = await Promise.all(wanted.map(async (r): Promise<BranchInfo> => {
       let missing: number | null = null;
       let late: number | null = null;
       if (integration !== null) {
@@ -326,6 +333,8 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache)
         state: missing === 0 ? 'done' : 'pushed', hint: null, worktree: null,
       };
     }));
+    counted = { wanted: names, result };
+    return result;
   }
 
   return { integration, branches, counterpart, refs, remoteOnly };

@@ -35,8 +35,8 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
   imports: [Empty, Icon, WindowScroller],
   template: `
     @if (model().rows.length) {
-      @if (diff().truncated) { <p class="notice"><app-icon name="warn" /><span>Differenze troppo grandi: qui c’è solo la prima parte, {{ count() }}.</span></p> }
-      @if (hunkAction() !== null && !diff().hunkable) { <p class="notice"><app-icon name="file" /><span>Di questo file non si possono scegliere i blocchi: si mette in stage solo per intero.</span></p> }
+      @if (diff().truncated) { <p class="strip warn"><app-icon name="warn" /><span>Differenze troppo grandi: qui c’è solo la prima parte, {{ count() }}.</span></p> }
+      @if (hunkAction() !== null && !diff().hunkable) { <p class="strip warn"><app-icon name="file" /><span>Di questo file non si possono scegliere i blocchi: si mette in stage solo per intero.</span></p> }
       <div class="focus-frame"><div class="scroller" tabindex="0" role="region" aria-label="Differenze" [appWindow]="rows">
         <div class="sheet" [style.height.px]="rows.total() + 8" [style.--columns]="model().columns" [style.--digits]="model().digits">
           <div class="rows" [style.transform]="'translateY(' + rows.start() + 'px)'">
@@ -59,7 +59,6 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
   styles: `
     :host { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); }
     app-empty { flex: 1; }
-    .notice { display: flex; flex: none; align-items: center; gap: 8px; min-height: 30px; padding: 4px 14px; border-bottom: 1px solid var(--line); background: var(--mod-bg); color: var(--mod); font-size: 12px; }
     .focus-frame { flex: 1; }
     .scroller { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; font: 12px/20px var(--mono); }
     /* La larghezza viene dalla riga più lunga di tutto il file: la barra in basso non cambia mentre si scorre. Quella di alcuni

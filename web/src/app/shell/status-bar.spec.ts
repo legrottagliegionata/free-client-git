@@ -1,5 +1,6 @@
 import { FakeApi, repo, workspace } from '../testing/fake-api';
 import { cleanup, render, textOf } from '../testing/render';
+import { KEYS, SHORTCUTS } from '../core/keys';
 import { StatusBar } from './status-bar';
 
 describe('StatusBar', () => {
@@ -15,6 +16,17 @@ describe('StatusBar', () => {
     page.store.selectWorkspace('w2');
     await page.settle();
     expect(textOf(page.el)).toBe('Pronto 1 repository Fetch automatico ogni 15 minuti');
+  });
+
+  it('un pulsante apre l\'elenco delle scorciatoie, lo stesso da cui si leggono altrove', async () => {
+    api.add(workspace('w1'), [repo('a')]);
+    const page = await render(StatusBar, api);
+    await page.click(page.byText('button', 'Scorciatoie da tastiera'));
+    const dialog = page.all('[role=dialog]')[0]!;
+    expect(SHORTCUTS.length).toBeGreaterThanOrEqual(5);
+    expect([...dialog.querySelectorAll('dt')].map(textOf)).toEqual(SHORTCUTS.map((s) => s.what));
+    expect([...dialog.querySelectorAll('dd')].map(textOf)).toEqual(SHORTCUTS.map((s) => s.keys.join(' ')));
+    expect(SHORTCUTS.flatMap((s) => s.keys)).toContain(KEYS.search);
   });
 
   it('dice quando legge, senza numeri finché non li sa, e quando il server non risponde', async () => {

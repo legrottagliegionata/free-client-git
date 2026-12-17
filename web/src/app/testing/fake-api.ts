@@ -1,5 +1,7 @@
 import { signal } from '@angular/core';
-import type { BranchInfo, CommitDetail, DiffView, LogPage, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace } from '../../../../shared/api';
+import type {
+  BranchInfo, CommitDetail, DiffView, GroupAction, GroupLine, GroupResult, GroupRow, GroupTarget, JobInfo, LogPage, RepoInfo, RepoStatus, ServerEvent, Ticket, TicketBranch, Workspace,
+} from '../../../../shared/api';
 import { ApiError, type Api, type LogQuery, type UiChange } from '../core/api';
 
 type Shape = { [K in keyof Api]: Api[K] };
@@ -24,6 +26,30 @@ export function status(id: string, over: Partial<RepoStatus> = {}): RepoStatus {
 
 export const changes = (count: number) => Array.from({ length: count }, (_, n) => ({ path: `f${n}.txt`, index: '.', worktree: 'M' }));
 
+export const SHA = 'b'.repeat(40);
+
+export function branch(name: string, over: Partial<BranchInfo> = {}): BranchInfo {
+  return { ref: `refs/heads/${name}`, sha: SHA, upstream: `refs/remotes/origin/${name}`, gone: false, ahead: 0, behind: 0, missing: 1, late: 0, state: 'pushed', hint: null, worktree: null, ...over };
+}
+
+export const inRepo = (id: string, info: BranchInfo): TicketBranch => ({ repo: id, remoteOnly: false, branch: info });
+export const onRemote = (id: string, name: string): TicketBranch => ({ repo: id, remoteOnly: true, branch: branch(name, { ref: `refs/remotes/origin/${name}` }) });
+
+/** Un ticket con i branch raggruppati per nome, come li manda il server. */
+export function ticket(code: string | null, branches: TicketBranch[], closed = false): Ticket {
+  const groups = Map.groupBy(branches, (b) => b.branch.ref.replace(/^refs\/(heads|remotes\/origin)\//, ''));
+  return { code, closed, groups: [...groups].map(([name, some]) => ({ name, branches: some })) };
+}
+
+/** Riga dell'anteprima: senza altro, un branch da inviare e già selezionato. */
+export function groupRow(id: string, name: string | null, over: Partial<GroupRow> = {}): GroupRow {
+  const { destination, warning } = { destination: name === null ? null : `origin/${name}`, warning: null, ...over };
+  const target = { repo: id, ref: name === null ? null : `refs/heads/${name}`, sha: name === null ? null : SHA, destination, warning };
+  return { target, commits: 1, selected: true, skip: null, ...over, destination, warning };
+}
+
+type Outcome = Omit<GroupResult, 'target'>;
+
 /** Server in memoria con la stessa forma di Api: le risposte si possono trattenere e gli eventi li manda il test. */
 export class FakeApi implements Shape {
   readonly expired = signal(false);
@@ -44,9 +70,24 @@ export class FakeApi implements Shape {
   folders: (string | null)[] | null = [];
   /** Modifiche dell'interfaccia ricevute, così come sono arrivate. */
   uiChanges: UiChange[] = [];
+  /** Configurazioni salvate, dalla prima all'ultima. */
+  savedLists: Workspace[][] = [];
   /** Errore con cui rispondono le chiamate con questo nome. */
   errors = new Map<string, ApiError>();
   calls: { name: string; signal?: AbortSignal }[] = [];
+  /** Righe da cui si ricavano le anteprime: quelle chieste, o tutte senza bersagli. */
+  groupRows: GroupRow[] = [];
+  /** Esito di un bersaglio, per repository: gli altri riescono. Si può trattenere con hold('result:<repo>'). */
+  outcomes = new Map<string, Outcome>();
+  previews: { action: GroupAction; targets: GroupTarget[] }[] = [];
+  runs: { action: GroupAction; targets: GroupTarget[] }[] = [];
+  jobList: JobInfo[] = [];
+  /** Repository indicati da ogni lettura dei ticket; null: tutti. */
+  ticketReads: (string[] | null)[] = [];
+  bodies = new Map<string, string>();
+  /** Dopo quanti esiti la risposta di groupRun si interrompe, mentre il lavoro continua. */
+  cutAfter: number | null = null;
+  private cancels = new Map<string, () => void>();
   private gates = new Map<string, Promise<void>>();
   private listeners = new Set<{ push(event: ServerEvent): void; end(): void }>();
 
@@ -107,6 +148,7 @@ export class FakeApi implements Shape {
       const minutes = ws.autoFetchMinutes;
       if (minutes !== null && !(minutes >= 1 && minutes <= 1440)) throw invalid(`L'intervallo del fetch automatico di "${ws.name}" deve essere tra 1 e 1440 minuti`);
     }
+    this.savedLists.push(structuredClone(list));
     this.list = structuredClone(list);
     for (const ws of list) this.reposBy.set(ws.id, (this.reposBy.get(ws.id) ?? []).map((r) => ({ ...r, favorite: ws.favorites.includes(r.path) })));
     // Il server avvisa tutte le finestre, compresa quella che ha salvato.
@@ -126,7 +168,7 @@ export class FakeApi implements Shape {
       yield line;
     }
   }
-  async tickets(ws: string, signal?: AbortSignal) { await this.enter(`tickets:${ws}`, signal); return structuredClone(this.ticketsBy.get(ws) ?? []); }
+  async tickets(ws: string, signal?: AbortSignal, changed: readonly string[] | null = null) { this.ticketReads.push(changed && [...changed]); await this.enter(`tickets:${ws}`, signal); return structuredClone(this.ticketsBy.get(ws) ?? []); }
   async branches(..._asked: Parameters<Api['branches']>): Promise<BranchInfo[]> { return []; }
   async log(ws: string, repo: string, o: LogQuery = {}, _signal?: AbortSignal): Promise<LogPage> {
     await this.enter('log');
@@ -135,16 +177,65 @@ export class FakeApi implements Shape {
     return { commits: [], more: false, version: '', shallow: false };
   }
   async commit(_ws: string, _repo: string, sha: string): Promise<CommitDetail> {
+    await this.enter('commit');
     const nobody = { name: '', email: '', date: 0 };
-    return { sha, parents: [], refs: [], author: nobody, committer: nobody, body: '', files: [] };
+    return { sha, parents: [], refs: [], author: nobody, committer: nobody, body: this.bodies.get(sha) ?? '', files: [] };
   }
   async diff(..._asked: Parameters<Api['diff']>): Promise<DiffView> { return { digest: '', binary: false, truncated: false, hunkable: false, header: '', hunks: [] }; }
   async replaced() { return { remoteSha: '', commits: [], integrated: true }; }
   async *run() {}
-  async jobs() { return []; }
-  async cancel() { return { cancelled: false }; }
-  async groupPreview() { return []; }
-  async *groupRun() {}
+  async jobs(ws: string) { await this.enter(`jobs:${ws}`); return structuredClone(this.jobList); }
+  async cancel(job: string) {
+    await this.enter('cancel');
+    const cancelled = this.jobList.some((j) => j.id === job && j.ended === undefined);
+    if (cancelled) this.cancels.get(job)?.();
+    return { cancelled };
+  }
+  async groupPreview(ws: string, action: GroupAction, targets: GroupTarget[], signal?: AbortSignal) {
+    this.previews.push(structuredClone({ action, targets }));
+    await this.enter(`preview:${action}`, signal);
+    this.accept(ws, targets);
+    const asked = (row: GroupRow) => targets.some((t) => t.repo === row.target.repo && (t.ref === null || t.ref === row.target.ref));
+    return structuredClone(this.groupRows.filter((row) => !targets.length || asked(row)));
+  }
+  async *groupRun(ws: string, action: GroupAction, targets: GroupTarget[]): AsyncGenerator<GroupLine, void, undefined> {
+    this.runs.push(structuredClone({ action, targets }));
+    await this.enter(`run:${action}`);
+    this.accept(ws, targets);
+    if (!targets.length) throw new ApiError('Seleziona almeno una riga', 400, 'invalid');
+    if (action !== 'fetch' && targets.some((t) => t.ref === null || t.sha === null || t.destination === undefined || t.warning === undefined)) {
+      throw new ApiError('Indica la destinazione e l\'avviso mostrati nell\'anteprima', 400, 'invalid');
+    }
+    const id = `job-${this.runs.length}`;
+    const job: JobInfo & { results: GroupResult[] } = { id, kind: `group-${action}`, repos: targets.map((t) => t.repo), started: Date.now(), targets, results: [] };
+    this.jobList.push(job);
+    let stopped = false;
+    let wake = () => {};
+    const stop = new Promise<void>((ok) => { this.cancels.set(id, () => { stopped = true; ok(); }); });
+    // Come sul server, il lavoro non dipende da chi ne legge la risposta.
+    const working = (async () => {
+      for (const target of structuredClone(targets)) {
+        await Promise.race([this.gates.get(`result:${target.repo}`), stop]);
+        job.results.push({ target, ...(stopped ? { ok: false, code: 'cancelled' as const, message: 'Operazione annullata' } : this.outcomes.get(target.repo) ?? { ok: true, message: 'Fatto' }) });
+        wake();
+      }
+      job.ended = Date.now();
+      wake();
+    })();
+    yield { type: 'start', job: id };
+    for (let n = 0; ; n++) {
+      if (n === this.cutAfter) throw new ApiError('GitWorkspaces non risponde', 0);
+      while (job.results.length <= n && job.ended === undefined) await new Promise<void>((ok) => { wake = ok; });
+      if (job.results.length <= n) break;
+      yield structuredClone(job.results[n]!);
+    }
+    await working;
+  }
+  // Come parseGroup e groupRepos sul server.
+  private accept(ws: string, targets: GroupTarget[]): void {
+    if (targets.some((t) => t.ref !== null && !t.ref.startsWith('refs/heads/'))) throw new ApiError('Un branch dell\'elenco non è valido', 400, 'invalid');
+    if (targets.some((t) => !this.reposBy.get(ws)?.some((r) => r.id === t.repo))) throw new ApiError('Un repository indicato non fa parte del workspace', 400, 'invalid');
+  }
   async ui() { await this.enter('ui'); return structuredClone(this.saved); }
   async saveUi(change: UiChange) {
     await this.enter('saveUi');

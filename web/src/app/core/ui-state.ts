@@ -5,12 +5,17 @@ import { COLORS } from './workspace-mark';
 
 export type Tab = 'overview' | RepoId;
 
+export type OverviewView = 'repos' | 'tickets';
+
 export interface WorkspaceUi {
   tabs: readonly RepoId[];
   active: Tab;
   query: string;
   filter: RepoFilter | null;
   graph: Readonly<Record<RepoId, string>>;      // repository -> riferimento scelto nel grafo; assente = tutti i branch
+  view: OverviewView;                           // panoramica
+  find: string;                                 // filtro della panoramica
+  open: Readonly<Record<string, boolean>>;      // parti della panoramica aperte o chiuse a mano; assente = come di partenza
 }
 
 /** Misure in pixel scelte trascinando i separatori; null = quella di partenza. */
@@ -24,20 +29,24 @@ export interface UiState {
   workspaces: ReadonlyMap<string, WorkspaceUi>;
 }
 
-export const EMPTY_UI: WorkspaceUi = { tabs: [], active: 'overview', query: '', filter: null, graph: {} };
+export const EMPTY_UI: WorkspaceUi = { tabs: [], active: 'overview', query: '', filter: null, graph: {}, view: 'tickets', find: '', open: {} };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 function parseWorkspaceUi(value: unknown): WorkspaceUi {
   if (!isRecord(value)) return EMPTY_UI;
   const tabs = Array.isArray(value['tabs']) ? [...new Set(value['tabs'].filter((t): t is string => typeof t === 'string' && t !== 'overview'))] : [];
-  const { active, query, filter, graph } = value;
+  const { active, query, filter, graph, view, find, open } = value;
+  const only = <T>(record: unknown, type: string) => (isRecord(record) ? Object.fromEntries(Object.entries(record).filter((e): e is [string, T] => typeof e[1] === type)) : {});
   return {
     tabs,
     active: typeof active === 'string' && tabs.includes(active) ? active : 'overview',
     query: typeof query === 'string' ? query : '',
     filter: FILTERS.find((f) => f.key === filter)?.key ?? null,
-    graph: isRecord(graph) ? Object.fromEntries(Object.entries(graph).filter((e): e is [string, string] => typeof e[1] === 'string')) : {},
+    graph: only<string>(graph, 'string'),
+    view: view === 'repos' ? 'repos' : 'tickets',
+    find: typeof find === 'string' ? find : '',
+    open: only<boolean>(open, 'boolean'),
   };
 }
 

@@ -27,7 +27,37 @@ const home = async (page) => {
   await ready(page);
   while (await page.has('button[aria-label^="Chiudi "]')) await page.click('button[aria-label^="Chiudi "]');
   await page.click('#tab-overview');
+  await page.until(() => document.querySelector('app-overview') && !document.querySelector('app-overview .bone, app-overview .unknown'));
 };
+/** La panoramica in una delle due viste; 1 per repository, 2 per ticket. */
+const overview = (view) => async (page) => {
+  await main(page);
+  await page.click('#tab-overview');
+  await page.click(`app-segments label:nth-of-type(${view})`);
+  await page.until((n) => document.querySelector(n === 1 ? 'app-repo-table' : 'app-ticket-list') && !document.querySelector('app-overview .bone'), view);
+};
+const select = async (page) => {
+  await overview(1)(page);
+  for (const name of ['piattaforma-ui', 'piattaforma-jdbc', 'piattaforma-utils', 'piattaforma-dao', 'modulo-acquisti']) await page.click(`input[aria-label="Seleziona ${name}"]`);
+};
+const preview = async (page) => {
+  await overview(2)(page);
+  await page.click('[data-action=push]');
+  await page.until(() => document.querySelector('.dialog [data-row]'));
+};
+/** La finestra ignora i comandi dati appena cambia ciò che mostra: aspetta come farebbe chi legge. */
+const read = (page) => page.evaluate(() => new Promise((ok) => setTimeout(ok, 600)));
+const push = async (page) => {
+  await preview(page);
+  await read(page);
+  await page.click('.dialog-foot .primary');
+};
+const pushed = async (page) => {
+  await push(page);
+  await page.until(() => document.querySelector('.dialog .result.bad') && /Riprova/.test(document.querySelector('.dialog-foot').textContent));
+};
+const filtered = (view, text) => async (page) => { await overview(view)(page); await page.type('.filter input', text); await page.until(() => /mostrat/.test(document.querySelector('[data-action=push]').textContent)); };
+const unfiltered = (page) => page.type('.filter input', '');
 const main = async (page) => {
   await home(page);
   for (const name of ['feature/PIA-704', ...TABS.slice(0, 2)]) await page.click(row(name));
@@ -140,7 +170,7 @@ async function renameWorkspace(id, name) {
   await fetch('/api/workspaces', { method: 'PUT', headers, body: JSON.stringify(list.map((w) => (w.id === id ? { ...w, name } : w))) });
 }
 
-/** Eseguite in ordine. server: 'demo' (predefinito) o 'first-run'; guest: senza sessione; hover: il puntatore resta dov'è; script: eseguito nella pagina prima del resto; hold e block: richieste senza risposta o rifiutate; stop: il server si ferma a pagina aperta; check: problemi che si vedono solo con la pagina disegnata. */
+/** Eseguite in ordine. server: 'demo' (predefinito) o 'first-run'; guest: senza sessione; hover: il puntatore resta dov'è; fresh: repository appena creati, perché la scena li cambia; script: eseguito nella pagina prima del resto; hold e block: richieste senza risposta o rifiutate; stop: il server si ferma a pagina aperta; check: problemi che si vedono solo con la pagina disegnata. */
 const SCENES = [
   { name: 'main-light', run: async (page) => { await main(page); await page.click('#tab-overview'); } },
   { name: 'main-dark', dark: true, run: async (page) => { await main(page); await page.click('#tab-overview'); } },
@@ -194,6 +224,39 @@ const SCENES = [
   { name: 'filter', run: async (page) => { await main(page); await page.click('.filters button:nth-child(2)'); }, after: (page) => page.click('.filters button:nth-child(2)') },
   { name: 'row-hover', hover: true, run: async (page) => { await main(page); await page.hover(row('piattaforma-jdbc')); await page.until(() => document.querySelector('.hint')); } },
   { name: 'keyboard', dark: true, run: async (page) => { await main(page); await page.type('input[type=search]', ''); await page.press('ArrowDown'); await page.press('ArrowDown'); await page.until(() => document.querySelector('.hint')); } },
+  { name: 'overview-tickets', run: overview(2) },
+  { name: 'overview-tickets-dark', dark: true, run: overview(2) },
+  { name: 'overview-container', run: async (page) => {
+    await overview(2)(page);
+    await page.click('[data-ticket="PIA-600"] .others');
+    await page.evaluate(() => document.querySelector('[data-ticket="PIA-600"]').scrollIntoView({ block: 'start' }));
+  }, after: (page) => page.click('[data-ticket="PIA-600"] .others') },
+  { name: 'overview-end', run: async (page) => { await overview(2)(page); await page.evaluate(() => { const scroller = document.querySelector('app-overview .scroll'); scroller.scrollTop = scroller.scrollHeight; }); } },
+  { name: 'overview-repositories', run: overview(1) },
+  { name: 'overview-repositories-dark', dark: true, run: overview(1) },
+  { name: 'selection', run: select },
+  { name: 'selection-dark', dark: true, run: select },
+  { name: 'overview-small', size: SMALL, run: overview(2) },
+  { name: 'overview-small-repositories', size: SMALL, run: async (page) => { await select(page); } },
+  { name: 'overview-loading', hold: '*/api/tickets*', run: async (page) => { await ready(page); await page.click('#tab-overview'); await page.click('app-segments label:nth-of-type(2)'); await page.until(() => document.querySelector('app-overview .waiting')); } },
+  { name: 'push-preview', run: preview },
+  { name: 'push-preview-dark', dark: true, run: preview },
+  { name: 'push-preview-small', size: SMALL, run: preview },
+  { name: 'pull-preview', run: async (page) => { await overview(2)(page); await page.click('[data-action=pull]'); await page.until(() => document.querySelector('.dialog .fold')); await read(page); await page.click('.dialog .fold'); } },
+  // Una riga scelta in una parte richiusa: lo dice il suo titolo.
+  { name: 'pull-folded', run: async (page) => {
+    await overview(2)(page);
+    await page.click('[data-action=pull]');
+    await page.until(() => document.querySelector('.dialog .fold'));
+    await read(page);
+    await page.click('.dialog .fold');
+    await page.click('.dialog .idle li input');
+    await page.click('.dialog .fold');
+  } },
+  { name: 'filter-tickets', run: filtered(2, 'PIA-7'), after: unfiltered },
+  { name: 'filter-repositories-small', size: SMALL, dark: true, run: filtered(1, 'modulo'), after: unfiltered },
+  { name: 'shortcuts', run: async (page) => { await overview(2)(page); await page.click('button[aria-label="Scorciatoie da tastiera"]'); await page.until(() => document.querySelector('.dialog dl')); } },
+  { name: 'shortcuts-dark', size: SMALL, dark: true, run: async (page) => { await overview(2)(page); await page.click('button[aria-label="Scorciatoie da tastiera"]'); await page.until(() => document.querySelector('.dialog dl')); } },
   { name: 'loading', hold: '*/api/repos*', run: (page) => page.until(() => document.querySelector('#repositories .bone')) },
   { name: 'start-failed', block: '*/api/workspaces*', run: (page) => page.until(() => document.querySelector('.message .button')) },
   { name: 'many-tabs-small', size: SMALL, run: async (page) => { await home(page); for (const name of TABS) await page.click(row(name)); await page.click('[role=tab][aria-label^="piattaforma-jdbc"]'); } },
@@ -245,6 +308,35 @@ const SCENES = [
     await page.click('button[aria-label^="Altri workspace"]');
     await page.until(() => document.querySelector('.menu'));
   }, after: (page) => page.evaluate(extraWorkspaces, []) },
+  { name: 'fetch-running', run: async (page) => { await overview(2)(page); await page.click('[data-action=fetch]'); await page.until(() => document.querySelectorAll('.dialog .ok').length > 15); } },
+  { name: 'push-running', fresh: true, run: async (page) => { await push(page); await page.until(() => document.querySelectorAll('.dialog .ok').length > 3 && document.querySelector('.dialog .result.bad')); } },
+  { name: 'push-results', fresh: true, run: pushed },
+  // La pagina si ricarica durante il push: l'esito vero si ritrova nella barra in basso.
+  { name: 'push-reloaded', fresh: true, run: async (page) => {
+    await push(page);
+    await page.until(() => document.querySelectorAll('.dialog .ok').length > 3);
+    await page.reload();
+    await page.until(() => /non riuscito/.test(document.querySelector('app-status-bar .run')?.textContent));
+  } },
+  // Come se il server fosse ripartito: dell'operazione non sa più nulla.
+  { name: 'push-unknown', fresh: true, run: async (page) => {
+    await push(page);
+    await page.until(() => document.querySelectorAll('.dialog .ok').length > 3);
+    await page.evaluate(() => { const key = 'gitworkspaces-runs'; sessionStorage.setItem(key, JSON.stringify(JSON.parse(sessionStorage.getItem(key)).map((run) => ({ ...run, job: 'dimenticato' })))); });
+    await page.reload();
+    await page.until(() => [...document.querySelectorAll('app-status-bar .run button')].some((b) => /esito non noto/.test(b.textContent)));
+    await page.until(() => document.querySelector('[data-ticket]') && document.querySelector('[data-action=push]:enabled'));
+    await page.click('app-status-bar .run + .run button');
+    await page.until(() => document.querySelector('.dialog [data-row]'));
+  } },
+  // La finestra si chiude, il push continua e si vede nella barra in basso.
+  { name: 'push-background', fresh: true, run: async (page) => {
+    await push(page);
+    await page.until(() => document.querySelectorAll('.dialog .ok').length > 3);
+    await read(page);
+    await page.click('.dialog button[aria-label="Chiudi la finestra"]');
+    await page.until(() => document.querySelector('app-status-bar .run'));
+  } },
   { name: 'first-run', server: 'first-run', run: (page) => page.until(() => document.querySelector('input[name=folder]')) },
   { name: 'first-run-searching', server: 'first-run', hold: '*/api/workspaces/propose', run: async (page, { projects }) => {
     await page.type('input[name=folder]', projects);
@@ -405,6 +497,7 @@ async function openPage(browser, { guest, dark, hover, hold, block, script, size
     },
     goto: (url) => send('Page.navigate', { url }),
     has: (selector) => evaluate((s) => document.querySelector(s) !== null, selector),
+    reload: () => send('Page.reload'),
     async hover(selector) { await mouse('mouseMoved', await point(selector)); },
     async click(selector) {
       const at = await point(selector);
@@ -490,6 +583,7 @@ try {
   browser = await startBrowser();
   for (const scene of scenes) {
     const kind = scene.server ?? 'demo';
+    if (scene.fresh && servers.has(kind)) { await servers.get(kind).stop(); servers.delete(kind); }
     if (!servers.has(kind)) servers.set(kind, await startDemo(...(kind === 'demo' ? [] : [`--${kind}`])));
     const server = servers.get(kind);
     const page = await openPage(browser, scene);

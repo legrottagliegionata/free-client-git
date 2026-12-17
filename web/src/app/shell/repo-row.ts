@@ -1,6 +1,6 @@
 import { Component, computed, input, output } from '@angular/core';
 import type { RepoInfo, RepoStatus } from '../../../../shared/api';
-import { branchText, marksOf, shortBranch } from '../core/repos';
+import { branchText, fitBranch, marksOf } from '../core/repos';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
 import { Marks } from './marks';
@@ -67,7 +67,7 @@ export class RepoRow {
 
   protected readonly marks = computed(() => marksOf(this.repo(), this.status()));
   /** Il branch come si vede. Con i contatori accanto non ci sta quasi mai: si decide così, non misurando, e la riga non cambia sotto gli occhi. */
-  private shown(branch: string, room: number): string { return this.marks().length || branch.length > room ? shortBranch(branch) : branch; }
+  private shown(branch: string, room: number): string { return fitBranch(branch, this.marks().length ? 0 : room); }
 
   private readonly branch = computed(() => (this.status()?.error === undefined ? this.status()?.branch ?? null : null));
   private readonly local = computed(() => (this.branch() !== null && this.status()!.upstream === null ? ' · solo locale' : ''));

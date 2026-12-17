@@ -24,7 +24,7 @@ import type { RepoView } from './repo-view';
         @if (count(); as n) { <span class="count" role="img" [attr.aria-label]="n.about">@if (n.added) { <span class="added">+{{ n.added }}</span> } @if (n.removed) { <span class="removed">−{{ n.removed }}</span> }</span> }
       </header>
       @if (view().diff.stale(); as why) {
-        <p class="notice" role="alert"><app-icon name="warn" /><span>Le differenze non sono aggiornate. {{ why }}</span><button type="button" class="button small" (click)="view().readDiff(true)"><app-icon name="reload" />Riprova</button></p>
+        <p class="strip" role="alert"><app-icon name="warn" /><span>Le differenze non sono aggiornate. {{ why }}</span><button type="button" class="button small" (click)="view().readDiff(true)"><app-icon name="reload" />Riprova</button></p>
       }
       @if (view().diff.value(); as diff) {
         <app-diff-view [diff]="diff.view" [path]="it.path" [subject]="it.subject" [hunkAction]="hunkAction()" [busy]="busy() || !view().diffReady()" (hunk)="hunk.emit($event)" [attr.aria-busy]="view().diff.busy() || null" />
@@ -48,8 +48,6 @@ import type { RepoView } from './repo-view';
     .count { display: flex; flex: none; gap: 6px; font-weight: 620; font-variant-numeric: tabular-nums; }
     .added { color: var(--up); }
     .removed { color: var(--bad); }
-    .notice { display: flex; flex: none; align-items: center; gap: 8px; min-height: 34px; padding: 4px 10px 4px 14px; border-bottom: 1px solid var(--line); background: var(--bad-bg); color: var(--bad); font-size: 12px; }
-    .notice span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
     /* Compare solo se l'attesa si nota. */
     .waiting { display: grid; gap: 11px; padding: 14px; animation: late 150ms step-end; }
     @keyframes late { from { opacity: 0; } }

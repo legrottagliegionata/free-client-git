@@ -76,6 +76,18 @@ export interface GroupResult {
   output?: string;                               // fine dell'output di git, quando serve a capire l'esito
 }
 export type GroupLine = { type: 'start'; job: string } | GroupResult; // la prima riga porta l'id per /api/cancel
-/** Lavoro in corso o in coda. started: millisecondi. */
-export interface JobInfo { id: string; kind: Operation['op'] | `group-${GroupAction}`; repos: RepoId[]; started: number }
-export type ServerEvent = { type: 'changed'; repo: RepoId } | { type: 'workspaces' } | { type: 'alive'; build?: string };
+/**
+ * Lavoro in corso o in coda. started, ended: millisecondi. Solo per le azioni di gruppo: targets e results, gli esiti arrivati
+ * finora; e restano nell'elenco per qualche minuto anche finite (ended), per chi nel frattempo ha perso la risposta.
+ */
+export interface JobInfo {
+  id: string; kind: Operation['op'] | `group-${GroupAction}`; repos: RepoId[]; started: number;
+  targets?: GroupTarget[]; results?: GroupResult[]; ended?: number;
+}
+/**
+ * Quanto è ampio un cambiamento. index: solo l'indice o un'operazione in sospeso di quel repository. refs: riferimenti, HEAD o
+ * configurazione, e quindi anche i ticket. worktrees: anche l'elenco dei worktree.
+ */
+export type ChangeKind = 'index' | 'refs' | 'worktrees';
+/** what assente: può essere cambiato tutto. */
+export type ServerEvent = { type: 'changed'; repo: RepoId; what?: ChangeKind } | { type: 'workspaces' } | { type: 'alive'; build?: string };

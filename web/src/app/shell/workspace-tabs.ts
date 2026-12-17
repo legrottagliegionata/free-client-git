@@ -38,7 +38,7 @@ interface Item { ws: Workspace; marks: Mark[]; label: string; hint: string }
   selector: 'app-workspace-tabs',
   imports: [CdkDrag, CdkDropList, CdkMenu, CdkMenuItem, CdkMenuTrigger, Hint, Icon, Marks, WorkspaceMark],
   template: `
-    <div class="strip" #strip>
+    <div class="all" #all>
       <div class="tabs" role="tablist" aria-label="Workspace" #list
         cdkDropList cdkDropListOrientation="horizontal" (cdkDropListDropped)="drop($event)" (keydown)="roam($event, list)">
         @for (item of visible(); track item.ws.id) {
@@ -74,7 +74,7 @@ interface Item { ws: Workspace; marks: Mark[]; label: string; hint: string }
   `,
   styles: `
     :host { position: relative; display: flex; flex: 1; align-items: center; min-width: 0; }
-    .strip { display: flex; flex: 1; align-items: center; gap: 4px; min-width: 0; }
+    .all { display: flex; flex: 1; align-items: center; gap: 4px; min-width: 0; }
     .tabs { display: flex; gap: 4px; min-width: 0; }
     .tab { display: inline-flex; flex: none; align-items: center; gap: 8px; max-width: 280px; height: 34px; padding: 0 12px 0 7px; border: 0; border-radius: var(--radius); background: none; color: var(--muted); font-weight: 500; white-space: nowrap; }
     .name { overflow: hidden; text-overflow: ellipsis; }
@@ -88,7 +88,7 @@ interface Item { ws: Workspace; marks: Mark[]; label: string; hint: string }
 export class WorkspaceTabs {
   protected readonly store = inject(Store);
   private readonly dialog = inject(Dialog);
-  private readonly strip = viewChild.required<ElementRef<HTMLElement>>('strip');
+  private readonly all = viewChild.required<ElementRef<HTMLElement>>('all');
   private readonly ruler = viewChild.required<ElementRef<HTMLElement>>('ruler');
   private readonly available = signal(Infinity);
   private readonly widths = signal<readonly number[]>([], { equal: (a, b) => a.length === b.length && a.every((w, n) => w === b[n]) });
@@ -114,9 +114,9 @@ export class WorkspaceTabs {
 
   constructor() {
     // Larghezza 0: la pagina non è ancora disposta.
-    const observer = new ResizeObserver(() => this.available.set((this.strip().nativeElement.clientWidth || Infinity) - ADD_WIDTH));
+    const observer = new ResizeObserver(() => this.available.set((this.all().nativeElement.clientWidth || Infinity) - ADD_WIDTH));
     inject(DestroyRef).onDestroy(() => observer.disconnect());
-    afterRenderEffect({ earlyRead: () => observer.observe(this.strip().nativeElement) });
+    afterRenderEffect({ earlyRead: () => observer.observe(this.all().nativeElement) });
     afterRenderEffect({
       earlyRead: () => {
         this.items();

@@ -2,7 +2,9 @@ import { Dialog } from '@angular/cdk/dialog';
 import { Component, computed, effect, inject, untracked, viewChild } from '@angular/core';
 import { Api } from '../core/api';
 import { PageVersion } from '../core/page-version';
+import { Runs } from '../core/runs';
 import { Store } from '../core/store';
+import { Overview } from '../overview/overview';
 import { RepoTab } from '../repo/repo-tab';
 import { Busy } from '../ui/busy';
 import { Empty } from '../ui/empty';
@@ -13,7 +15,6 @@ import { RepoTabs } from './repo-tabs';
 import { readShortcut, type Shortcut } from './shortcuts';
 import { Sidebar } from './sidebar';
 import { StatusBar } from './status-bar';
-import { TabIntro } from './tab-intro';
 import { SETTINGS_DIALOG, WorkspaceSettings } from './workspace-settings';
 import { SETUP_DIALOG, WorkspaceSetup } from './workspace-setup';
 import { WorkspaceTabs } from './workspace-tabs';
@@ -26,7 +27,7 @@ function isWriting(): boolean {
 
 @Component({
   selector: 'app-root',
-  imports: [Busy, Empty, Hint, Icon, RepoSearch, RepoTab, RepoTabs, Sidebar, StatusBar, TabIntro, WorkspaceSetup, WorkspaceTabs],
+  imports: [Busy, Empty, Hint, Icon, Overview, RepoSearch, RepoTab, RepoTabs, Sidebar, StatusBar, WorkspaceSetup, WorkspaceTabs],
   template: `
     @if (api.expired()) {
       <main class="message">
@@ -62,7 +63,11 @@ function isWriting(): boolean {
         @if (store.sidebar()) { <app-sidebar /> }
         <main>
           <app-repo-tabs />
-          <section id="tab-panel" role="tabpanel" tabindex="0" [attr.aria-labelledby]="'tab-' + store.activeTab()">@if (openRepo(); as id) { <app-repo-tab [repo]="id" /> } @else { <app-tab-intro /> }</section>
+          <section id="tab-panel" role="tabpanel" tabindex="0" [attr.aria-labelledby]="'tab-' + store.activeTab()">
+            @if (store.activeTab() === 'overview') { <app-overview /> }
+            @else if (openRepo(); as id) { <app-repo-tab [repo]="id" /> }
+            @else { <app-empty class="reading" icon="wait" heading="Lettura dei repository"><p>Con molti repository ci vuole qualche secondo.</p></app-empty> }
+          </section>
         </main>
       </div>
     }
@@ -92,11 +97,8 @@ function isWriting(): boolean {
     .notice { width: 440px; max-width: 100%; overflow-wrap: anywhere; }
     .notice .button { margin-top: 12px; }
     .setup { display: flex; width: 660px; max-width: 100%; min-height: 0; }
-    .strip { display: flex; flex: none; align-items: center; gap: 10px; min-height: 40px; padding: 6px 14px; border-top: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); background: var(--bad-bg); color: var(--bad); overflow-wrap: anywhere; }
-    .strip span { flex: 1; }
-    .strip .button.quiet { color: var(--bad); }
-    .strip.news { border-color: var(--accent-line); background: var(--accent-bg); color: var(--text); }
-    .strip.news app-icon { color: var(--accent); }
+    .reading { min-height: 100%; background: var(--panel); }
+    .strip { min-height: 40px; border-width: 1px 0 0; font-size: inherit; }
   `,
   host: { '(document:keydown)': 'key($event)', '(window:hashchange)': 'reopened()' },
 })
@@ -104,6 +106,7 @@ export class Shell {
   protected readonly api = inject(Api);
   protected readonly store = inject(Store);
   protected readonly version = inject(PageVersion);
+  private readonly runs = inject(Runs);
   private readonly dialog = inject(Dialog);
   protected readonly sidebar = viewChild(Sidebar);
   private readonly search = viewChild(RepoSearch);
@@ -115,9 +118,10 @@ export class Shell {
     effect(() => {
       if (this.store.active() && this.api.folder() !== null) untracked(() => this.dialog.open(WorkspaceSetup, SETUP_DIALOG));
     });
+    // Un'azione di gruppo conta finché qualcuno non ne ha visto l'esito: ricaricando si perderebbe.
     effect(() => {
       const build = this.store.build();
-      if (build !== null) untracked(() => this.version.compare(build, this.dialog.openDialogs.length > 0 || isWriting()));
+      if (build !== null) untracked(() => this.version.compare(build, this.dialog.openDialogs.length > 0 || this.runs.mine().length > 0 || isWriting()));
     });
   }
 

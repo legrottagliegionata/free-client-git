@@ -44,11 +44,11 @@ const ICONS: Record<LabelKind, IconName> = { head: 'commit', branch: 'branch', r
       <span class="by" aria-hidden="true">{{ narrow() ? '' : 'Autore' }}</span><span class="when" aria-hidden="true">Data</span>
     </div>
     @if (log().gone(); as ref) {
-      <p class="strip" role="status"><app-icon name="branch" /><span>Il branch <b>{{ name(ref) }}</b> non esiste più: qui ci sono tutti i branch.</span><button type="button" class="button quiet" (click)="log().gone.set(null)">Chiudi</button></p>
+      <p class="strip news" role="status"><app-icon name="branch" /><span>Il branch <b>{{ name(ref) }}</b> non esiste più: qui ci sono tutti i branch.</span><button type="button" class="button quiet" (click)="log().gone.set(null)">Chiudi</button></p>
     }
     @if (log().error(); as why) {
       @if (log().loaded()) {
-        <p class="strip bad" role="alert"><app-icon name="warn" /><span>Il grafo non è aggiornato. {{ why }}</span><button type="button" class="button small" (click)="log().retry()"><app-icon name="reload" />Riprova</button></p>
+        <p class="strip" role="alert"><app-icon name="warn" /><span>Il grafo non è aggiornato. {{ why }}</span><button type="button" class="button small" (click)="log().retry()"><app-icon name="reload" />Riprova</button></p>
       } @else {
         <app-empty icon="warn" heading="Il grafo non si riesce a leggere" role="alert"><p>{{ why }}</p><button type="button" class="button again" (click)="log().retry()"><app-icon name="reload" />Riprova</button></app-empty>
       }
@@ -76,7 +76,7 @@ const ICONS: Record<LabelKind, IconName> = { head: 'commit', branch: 'branch', r
                   }
                   <span class="subject">{{ row.subject }}</span>
                 </span>
-                <span class="by" [appHint]="row.author"><span class="face" [attr.data-color]="row.person.color">{{ row.person.initials }}</span>@if (!narrow()) { <span class="name">{{ row.person.short }}</span> }</span>
+                <span class="by" [appHint]="row.author"><span class="mark face" [attr.data-color]="row.person.color">{{ row.person.initials }}</span>@if (!narrow()) { <span class="name">{{ row.person.short }}</span> }</span>
                 <span class="when" [appHint]="row.exact">{{ row.date }}</span>
               </div>
             }
@@ -125,16 +125,13 @@ const ICONS: Record<LabelKind, IconName> = { head: 'commit', branch: 'branch', r
     .more { flex: none; color: var(--muted); font-size: 11.5px; font-weight: 620; }
     .subject { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     .name { overflow: hidden; text-overflow: ellipsis; }
-    .face { display: grid; flex: none; place-items: center; width: 20px; height: 20px; border-radius: 50%; color: var(--on-solid); font-size: 9px; font-weight: 700; }
+    .face { width: 20px; height: 20px; border-radius: 50%; font-size: 9px; }
     .drawing { position: absolute; top: 0; left: 0; overflow: hidden; fill: none; stroke-width: 2.2; pointer-events: none; }
     path { stroke: var(--tint); }
     circle { fill: var(--tint); stroke: var(--panel); stroke-width: 2; }
     circle.merge { fill: var(--panel); stroke: var(--tint); }
     circle.halo { fill: var(--panel); stroke: var(--tint); stroke-width: 1.6; }
     .tail { position: absolute; right: 0; left: 0; padding: 10px 14px 0 calc(var(--lanes) + 10px); color: var(--muted); font-size: 12px; }
-    .strip { display: flex; flex: none; align-items: center; gap: 10px; min-height: 36px; padding: 4px 10px 4px 14px; border-bottom: 1px solid var(--line); background: var(--accent-bg); font-size: 12px; }
-    .strip span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-    .strip.bad { background: var(--bad-bg); color: var(--bad); }
     app-empty { flex: 1; }
     .again { margin-top: 12px; }
     .waiting { display: flex; flex: 1; flex-direction: column; overflow: hidden; }
@@ -142,8 +139,6 @@ const ICONS: Record<LabelKind, IconName> = { head: 'commit', branch: 'branch', r
     .waiting .dot { width: 11px; height: 11px; border-radius: 50%; }
     [data-lane="0"] { --tint: var(--lane-0); } [data-lane="1"] { --tint: var(--lane-1); } [data-lane="2"] { --tint: var(--lane-2); } [data-lane="3"] { --tint: var(--lane-3); }
     [data-lane="4"] { --tint: var(--lane-4); } [data-lane="5"] { --tint: var(--lane-5); } [data-lane="6"] { --tint: var(--lane-6); } [data-lane="7"] { --tint: var(--lane-7); }
-    [data-color="0"] { background: var(--ws-0); } [data-color="1"] { background: var(--ws-1); } [data-color="2"] { background: var(--ws-2); } [data-color="3"] { background: var(--ws-3); }
-    [data-color="4"] { background: var(--ws-4); } [data-color="5"] { background: var(--ws-5); }
   `,
   host: { '[style.--lanes.px]': 'spread().width', '[class.narrow]': 'narrow()' },
 })

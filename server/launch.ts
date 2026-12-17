@@ -109,6 +109,8 @@ export interface LaunchOptions {
   icon: boolean;
   webDir: string;
   times?: typeof TIMES;
+  /** Riceve come chiudere il server nato qui, prima che gli altri avvii possano trovarlo: un segnale può arrivare già allora. */
+  onServer?(close: () => Promise<void>): void;
 }
 
 export interface Launched {
@@ -144,21 +146,24 @@ export function launch(o: LaunchOptions): Promise<Launched> {
     }));
     const usual = o.port === undefined && replaced === undefined ? server.port : await usualPort() ?? undefined;
     const instance: Instance = { port: server.port, pid: process.pid, secret, usual };
-    try { await saveInstance(instance); } catch (error) { await server.close(); throw error; }
-
     let finished = (_replaced: boolean) => {};
     const closed = new Promise<boolean>((ok) => { finished = ok; });
     let closing = false;
+    let saved: Promise<void> = Promise.resolve();
     const close = async (byUpdate = false) => {
       if (closing) { await closed; return; }
       closing = true;
       lifetime?.close();
       try {
         await server.close();
+        await saved.catch(() => {}); // altrimenti il file ricomparirebbe dopo averlo tolto
         await forgetInstance(instance).catch(() => {}); // resta un file vecchio, che il prossimo avvio riconosce
       } finally { finished(byUpdate); }
     };
     giveWay = () => void close(true);
+    o.onServer?.(() => close());
+    saved = saveInstance(instance);
+    try { await saved; } catch (error) { await server.close(); throw error; }
     if (o.icon) lifetime = createLifetime({ windows: server.windows, jobs: server.jobs, stop: () => void close() }, o.times);
     return { port: server.port, code: server.newCode(o.folder), server: { close: () => close(), closed } };
   });

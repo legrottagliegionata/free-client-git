@@ -35,7 +35,7 @@ const ICONS: Record<LabelKind, 'branch' | 'cloud' | 'tag' | 'commit'> = { head: 
         }
         @for (one of it.people; track $index) {
           <div class="person">
-            <span class="face" aria-hidden="true" [attr.data-color]="one.person.color">{{ one.person.initials }}</span>
+            <span class="mark face" aria-hidden="true" [attr.data-color]="one.person.color">{{ one.person.initials }}</span>
             <div><p><b>{{ one.name }}</b> <span class="mail">{{ one.email }}</span></p><p class="muted">{{ one.what }}</p></div>
           </div>
         }
@@ -77,7 +77,7 @@ const ICONS: Record<LabelKind, 'branch' | 'cloud' | 'tag' | 'commit'> = { head: 
     .person div { min-width: 0; }
     .person b { font-weight: 620; }
     .mail { margin-left: 4px; color: var(--muted); }
-    .face { display: grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: 50%; color: var(--on-solid); font-size: 10.5px; font-weight: 700; }
+    .face { width: 28px; height: 28px; border-radius: 50%; font-size: 10.5px; }
     dl { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line2); font-size: 12px; }
     dl div { display: flex; align-items: center; min-height: 26px; }
     dt { flex: none; width: 68px; color: var(--muted); }
@@ -101,8 +101,6 @@ const ICONS: Record<LabelKind, 'branch' | 'cloud' | 'tag' | 'commit'> = { head: 
     app-empty { flex: 1; }
     .waiting { display: grid; gap: 14px; padding: 22px 12px; }
     .waiting .bone:nth-child(2n) { width: 85%; }
-    [data-color="0"] { background: var(--ws-0); } [data-color="1"] { background: var(--ws-1); } [data-color="2"] { background: var(--ws-2); } [data-color="3"] { background: var(--ws-3); }
-    [data-color="4"] { background: var(--ws-4); } [data-color="5"] { background: var(--ws-5); }
   `,
 })
 export class CommitDetail {

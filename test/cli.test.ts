@@ -256,6 +256,18 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
     expect((await fetch(`http://127.0.0.1:${port}/api/ping`, { headers: { 'x-gitworkspaces-token': token } })).status).toBe(200);
   });
 
+  it('un Ctrl+C appena il server si fa trovare dagli altri avvii lo chiude comunque per bene', async () => {
+    for (let n = 0; n < 3; n++) {
+      const run = start([]);
+      // Senza pause: il segnale deve arrivare nell'istante in cui compare il file di stato.
+      while (state()?.secret === undefined) await new Promise((ok) => setImmediate(ok));
+      run.child.kill('SIGINT');
+      expect([n, await run.code]).toEqual([n, 0]);
+      // Il file non resta a dire che il server è attivo.
+      expect(state()).toEqual({ usual: firstPort });
+    }
+  }, 30_000);
+
   it('una porta data con --port vale solo per quell\'avvio', async () => {
     const stop = async (run: Run) => { run.child.kill('SIGINT'); expect(await run.code).toBe(0); };
     const special = await freePort();

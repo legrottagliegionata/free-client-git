@@ -1,6 +1,7 @@
 import { Component, computed, DestroyRef, effect, ElementRef, inject, input, signal, untracked, viewChild } from '@angular/core';
 import type { RepoId } from '../../../../shared/api';
-import { marksOf, placesOf } from '../core/repos';
+import { shortRef } from '../core/branch-state';
+import { marksOf, titleOf } from '../core/repos';
 import { Store } from '../core/store';
 import { Marks } from '../shell/marks';
 import { Badge } from '../ui/badge';
@@ -12,7 +13,6 @@ import { Changes } from './changes';
 import { CommitDetail } from './commit-detail';
 import { FileDiff } from './file-diff';
 import { Graph } from './graph';
-import { branchName } from './labels';
 import { RepoViews, type Panel } from './repo-view';
 
 const SIDE = { start: 396, min: 300 };
@@ -82,11 +82,7 @@ export class RepoTab {
   protected readonly view = computed(() => { const id = this.repo(); const ws = this.store.active()!.id; return untracked(() => this.views.of(ws, id)); });
   private readonly info = computed(() => this.store.repos().find((r) => r.id === this.repo()));
   protected readonly status = computed(() => this.store.status().get(this.repo()) ?? null);
-  protected readonly title = computed(() => {
-    const info = this.info();
-    const main = this.store.repos().find((r) => r.id === info?.main);
-    return main ? `${main.name} ${info!.name}` : [info?.name, placesOf(this.store.repos()).get(this.repo())].filter(Boolean).join(' ');
-  });
+  protected readonly title = computed(() => { const { name, place } = titleOf(this.store.repos(), this.repo()); return `${name} ${place}`.trim(); });
   protected readonly head = computed(() => {
     const status = this.status();
     if (!status || status.error !== undefined) return null;
@@ -101,7 +97,7 @@ export class RepoTab {
     const { branch, integration } = this.status() ?? {};
     const info = this.view().branches.value()?.find((b) => b.ref === `refs/heads/${branch}`);
     if (!info || !integration || info.missing === null) return null;
-    const target = branchName(integration);
+    const target = shortRef(integration);
     return target === branch ? null : info.missing ? `${info.missing} non in ${target}` : `tutto in ${target}`;
   });
   // Gli altri contatori sono già nella barra laterale: qui quelli del branch, e l'operazione rimasta in sospeso.

@@ -654,7 +654,7 @@ describe.skipIf(IS_WINDOWS)('un\'azione di gruppo è un lavoro come gli altri', 
     const lone = (await target(repos[0]!)).repo; // in coda dietro al push
     const single = client.lines('/api/run', { ws: 'w1', repo: lone, operation: { op: 'stage', paths: ['.'] } });
     await until(() => server.jobs() === 2);
-    const list = (await client.get('/api/jobs?ws=w1')).body as JobInfo[];
+    const list = ((await client.get('/api/jobs?ws=w1')).body as JobInfo[]).filter((j) => j.ended === undefined);
     expect(list.map((j) => [j.kind, j.repos])).toEqual([['group-push', targets.map((t) => t.repo)], ['stage', [lone]]]);
     for (const job of list) {
       expect(job.started).toBeGreaterThanOrEqual(before);
@@ -662,7 +662,26 @@ describe.skipIf(IS_WINDOWS)('un\'azione di gruppo è un lavoro come gli altri', 
     }
     expect((await single).at(-1)).toMatchObject({ ok: false, code: 'cancelled' });
     await until(() => server.jobs() === 0);
-    expect((await client.get('/api/jobs?ws=w1')).body).toEqual([]);
+    // Dell'azione di gruppo restano gli esiti, per chi ha ricaricato la finestra; dell'operazione singola nulla.
+    const left = ((await client.get('/api/jobs?ws=w1')).body as JobInfo[]).filter((j) => list.some((l) => l.id === j.id));
+    expect(left.map((j) => [j.kind, j.ended! >= j.started, j.results!.map((r) => r.code)])).toEqual([['group-push', true, Array(5).fill('cancelled')]]);
+  });
+
+  it('gli esiti di un\'azione si chiedono mentre è in corso, e per dieci minuti dopo la fine', async () => {
+    const { targets, started, release } = await held(5);
+    await client.lines('/api/group/run', { ws: 'w1', action: 'push', targets }, (line) => line.type === 'start');
+    await until(() => count(started) === 4);
+    const read = async () => ((await client.get('/api/jobs?ws=w1')).body as JobInfo[]).filter((j) => j.targets?.[0]?.sha === targets[0]!.sha);
+    expect(await read()).toEqual([expect.objectContaining({ targets, results: [] })]);
+    expect((await read())[0]).not.toHaveProperty('ended');
+    release();
+    await until(() => server.jobs() === 0);
+    const [done] = await read();
+    const byRepo = (list: { target: GroupTarget }[]) => [...list].sort((a, b) => a.target.repo.localeCompare(b.target.repo));
+    expect(byRepo(done!.results!)).toEqual(byRepo(targets.map((target) => ({ target }))).map(({ target }) => expect.objectContaining({ ok: true, target })));
+    expect((await client.post('/api/cancel', { job: done!.id })).body).toEqual({ cancelled: false });
+    const now = vi.spyOn(Date, 'now').mockReturnValue(done!.ended! + 10 * 60_000 + 1);
+    try { expect(await read()).toEqual([]); } finally { now.mockRestore(); }
   });
 
   it('l\'elenco dei lavori riguarda il workspace chiesto, e vuole il token', async () => {
@@ -670,7 +689,7 @@ describe.skipIf(IS_WINDOWS)('un\'azione di gruppo è un lavoro come gli altri', 
     await publish(workspace(repos), workspace([], { id: 'w2' }));
     await client.lines('/api/group/run', { ws: 'w1', action: 'push', targets }, (line) => line.type === 'start');
     await until(() => count(started) === 1);
-    expect((await client.get('/api/jobs?ws=w1')).body).toHaveLength(1);
+    expect(((await client.get('/api/jobs?ws=w1')).body as JobInfo[]).filter((j) => j.ended === undefined)).toHaveLength(1);
     expect((await client.get('/api/jobs?ws=w2')).body).toEqual([]);
     expect((await client.get('/api/jobs')).status).toBe(400);
     expect((await client.get('/api/jobs?ws=nessuno')).status).toBe(404);

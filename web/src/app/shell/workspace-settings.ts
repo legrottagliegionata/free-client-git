@@ -125,13 +125,13 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
     </form>
 
     @if (conflict(); as found) {
-      <div class="strip" role="alert"><app-icon name="warn" /><p>{{ found.message }}</p>
+      <div class="strip" role="alert"><app-icon name="warn" /><span>{{ found.message }}</span>
         <button type="button" class="button" (click)="keepTheirs(found)">Tieni quelle</button>
         <button type="button" class="button" (click)="keepMine(found)">Usa le mie</button></div>
     } @else if (failure(); as text) {
-      <div class="strip" role="alert"><app-icon name="warn" /><p>{{ text }}</p></div>
+      <div class="strip" role="alert"><app-icon name="warn" /><span>{{ text }}</span></div>
     } @else if (leaving()) {
-      <div class="strip" role="alert"><app-icon name="warn" /><p>Ci sono modifiche non salvate.</p>
+      <div class="strip" role="alert"><app-icon name="warn" /><span>Ci sono modifiche non salvate.</span>
         <button type="button" class="button" (click)="dialog.close()">Scarta le modifiche</button></div>
     }
     <div class="dialog-foot">
@@ -172,8 +172,7 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
     .check { display: flex; align-items: center; gap: 8px; }
     .check:first-child { font-weight: 620; }
     .check .field { width: 76px; }
-    .strip { display: flex; flex: none; align-items: center; gap: 10px; padding: 9px 20px; border-top: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); background: var(--bad-bg); color: var(--bad); }
-    .strip p { flex: 1; overflow-wrap: anywhere; }
+    .strip { padding: 9px 20px; border-width: 1px 0 0; font-size: inherit; }
   `,
 })
 export class WorkspaceSettings {

@@ -2,6 +2,7 @@ import type { Type } from '@angular/core';
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { Api } from '../core/api';
 import { Store } from '../core/store';
+import { QUIET_MS } from '../ui/phase-guard';
 import type { FakeApi } from './fake-api';
 
 /** jsdom non calcola le dimensioni: si osserva una volta sola, con le misure decise dal test. */
@@ -38,7 +39,7 @@ export const countersOf = (element: HTMLElement | undefined): string[] =>
 export async function render<T>(component: Type<T>, api: FakeApi, providers: unknown[] = []): Promise<Page<T>> {
   vi.stubGlobal('ResizeObserver', OnceResizeObserver);
   TestBed.resetTestingModule();
-  TestBed.configureTestingModule({ providers: [{ provide: Api, useValue: api }, ...providers as []] });
+  TestBed.configureTestingModule({ providers: [{ provide: Api, useValue: api }, { provide: QUIET_MS, useValue: 0 }, ...providers as []] });
   const store = TestBed.inject(Store);
   await store.start();
   const fixture = TestBed.createComponent(component);

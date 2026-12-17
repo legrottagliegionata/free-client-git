@@ -153,6 +153,13 @@ kbd { flex: none; padding: 1px 5px; border: 1px solid var(--line); border-radius
 .focus-frame { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .focus-frame > .scroller:focus-visible { outline: none; }
 .focus-frame:has(> .scroller:focus-visible)::after { content: ""; position: absolute; z-index: 3; inset: 0; border: 2px solid var(--accent); border-radius: inherit; pointer-events: none; }
+/* Avviso largo quanto ciò che lo contiene: da solo è un errore; warn, qualcosa da sapere; news, una notizia. */
+.strip { display: flex; flex: none; align-items: center; gap: 10px; min-height: 34px; padding: 6px 14px; border: solid color-mix(in srgb, var(--bad) 35%, transparent); border-width: 0 0 1px; background: var(--bad-bg); color: var(--bad); font-size: 12px; }
+.strip > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.strip .button.quiet { color: inherit; }
+.strip.warn { border-color: color-mix(in srgb, var(--mod) 30%, transparent); background: var(--mod-bg); color: var(--mod); }
+.strip.news { border-color: var(--accent-line); background: var(--accent-bg); color: var(--text); }
+.strip.news > app-icon { color: var(--accent); }
 /* Posto di un testo che sta arrivando. */
 .bone { display: inline-block; width: 60%; height: 9px; border-radius: 5px; background: var(--neutral); }
 

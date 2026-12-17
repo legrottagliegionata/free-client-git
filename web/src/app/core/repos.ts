@@ -48,6 +48,22 @@ export function placesOf(repos: readonly RepoInfo[]): ReadonlyMap<RepoId, string
   return places;
 }
 
+export interface RepoTitle { name: string; place: string; worktree: boolean }
+
+/** Come si chiama ogni repository fuori dall'elenco laterale: un worktree porta il nome del suo repository, più la propria cartella. */
+export function titlesOf(repos: readonly RepoInfo[]): ReadonlyMap<RepoId, RepoTitle> {
+  const places = placesOf(repos);
+  const names = new Map(repos.map((r) => [r.id, r.name]));
+  return new Map(repos.map((r) => [r.id, r.main === null
+    ? { name: r.name, place: places.get(r.id) ?? '', worktree: false }
+    : { name: names.get(r.main) ?? r.name, place: r.name, worktree: true }]));
+}
+
+/** Come si chiama un repository di un'operazione, che nel frattempo può essere stato tolto; finché l'elenco è vuoto non lo si può dire. */
+export function titleOf(repos: readonly RepoInfo[], id: RepoId): RepoTitle {
+  return titlesOf(repos).get(id) ?? { name: repos.length ? 'Repository non più presente' : '…', place: '', worktree: false };
+}
+
 export function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
@@ -81,3 +97,6 @@ export function branchText(s: RepoStatus | undefined): string | null {
 
 /** Il branch senza il prefisso fino alla prima barra (feature/, hotfix/), dove lo spazio è poco e il nome intero si legge altrove. */
 export const shortBranch = (branch: string): string => branch.slice(branch.indexOf('/') + 1) || branch;
+
+/** Il branch intero se entra in questo numero di caratteri, altrimenti senza il prefisso. */
+export const fitBranch = (branch: string, room: number): string => (branch.length > room ? shortBranch(branch) : branch);

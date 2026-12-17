@@ -1,3 +1,4 @@
+import { shortRef } from '../core/branch-state';
 import { shortBranch } from '../core/repos';
 
 export type LabelKind = 'head' | 'branch' | 'remote' | 'tag';
@@ -13,11 +14,9 @@ export const refName = (ref: string): string => ref.replace(/^refs\/(?:heads|rem
 /** Nome di un branch remoto come sta in un'etichetta: la nuvola dice già che è remoto, quindi il suo nome serve solo se non è quello solito. */
 function remoteName(ref: string): string {
   const [remote] = refName(ref).split('/', 1);
-  const name = shortBranch(branchName(ref));
+  const name = shortBranch(shortRef(ref));
   return remote === 'origin' ? name : `${remote}/${name}`;
 }
-/** Nome di un branch remoto senza il remoto. */
-export const branchName = (ref: string): string => (ref.startsWith(REMOTES) ? ref.slice(REMOTES.length).replace(/^[^/]*\//, '') : refName(ref));
 
 /**
  * Le etichette di un commit: prima quella di HEAD, poi branch locali, remoti e tag. branch è quello corrente, o null se HEAD è staccato.
@@ -28,11 +27,11 @@ export function labelsOf(refs: readonly string[], branch: string | null): Label[
   const labels: Label[] = [];
   if (refs.includes('HEAD') && branch === null) labels.push({ kind: 'head', text: 'HEAD', full: 'HEAD', current: true, remotes: [], about: 'HEAD staccato: nessun branch attivo' });
   for (const name of locals.toSorted((a, b) => Number(b === branch) - Number(a === branch))) {
-    const same = remotes.filter((r) => branchName(r) === name).map(refName);
+    const same = remotes.filter((r) => shortRef(r) === name).map(refName);
     const about = [`${name === branch ? 'Branch attivo' : 'Branch locale'} ${name}`, ...same.map((r) => `Anche sul remoto: ${r}`)].join('\n');
     labels.push({ kind: 'branch', text: shortBranch(name), full: name, current: name === branch, remotes: same, about });
   }
-  for (const ref of remotes) if (!locals.includes(branchName(ref))) labels.push({ kind: 'remote', text: remoteName(ref), full: refName(ref), current: false, remotes: [], about: `Branch remoto ${refName(ref)}` });
+  for (const ref of remotes) if (!locals.includes(shortRef(ref))) labels.push({ kind: 'remote', text: remoteName(ref), full: refName(ref), current: false, remotes: [], about: `Branch remoto ${refName(ref)}` });
   for (const ref of refs) if (ref.startsWith(TAGS)) labels.push({ kind: 'tag', text: refName(ref), full: refName(ref), current: false, remotes: [], about: `Tag ${refName(ref)}` });
   return labels;
 }

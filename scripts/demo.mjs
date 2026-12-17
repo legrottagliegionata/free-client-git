@@ -4,7 +4,7 @@
 // Prima serve "pnpm build". Invio nel terminale stampa un indirizzo nuovo: il codice vale 60 secondi e una volta sola.
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -60,6 +60,14 @@ function repository(path, { remote = true, main = 'develop', commits = 4 } = {})
       git(other, 'push');
       git(dir, 'fetch');
     },
+    /** Un branch di altri: sul remoto c'è, qui no. */
+    remoteOnly(name, ...messages) { repo.branch(name, ...messages); repo.push(name); git(dir, 'switch', main); git(dir, 'branch', '-D', name); },
+    /** Un branch già arrivato nel branch di integrazione. */
+    finished(name, message) { repo.branch(name, message); repo.push(name); git(dir, 'switch', main); git(dir, 'merge', '--no-ff', '-m', `Merge branch '${name}'`, name); repo.push(main); },
+    /** Inviato, poi eliminato dal remoto senza che i commit risultino integrati. */
+    abandoned(name, ...messages) { repo.branch(name, ...messages); repo.push(name); git(dir, 'switch', main); git(dir, 'push', 'origin', '--delete', name); },
+    /** Il remoto, che è una cartella qui accanto, esegue questo prima di accettare un push. */
+    onReceive(script) { const hook = join(repo.remote, 'hooks', 'pre-receive'); writeFileSync(hook, `#!/bin/sh\n${script}\n`); chmodSync(hook, 0o755); },
   };
   repo.commit('Primo commit', 'README.md', `# ${path}\n`);
   for (let n = 1; n < commits; n++) repo.commit(`Aggiunge la funzione ${n}`);
@@ -76,9 +84,14 @@ function repository(path, { remote = true, main = 'develop', commits = 4 } = {})
 
 const CACHE = 'feature/PIA-704-cache-in-transazione';
 const THEME = 'feature/PIA-712-tema-scuro';
+const SLOW_START = 'hotfix/PIA-690-avvio-lento';
+const PERMISSIONS = 'feature/PIA-688-permessi-utente';
+const LOGS = 'feature/PIA-600-log-strutturati';
+const PREVIEWS = 'feature/PIA-731-anteprime';
 
 function create() {
-  const platform = (name, options) => repository(`piattaforma/${name}`, options);
+  const own = [];
+  const platform = (name, options) => { const repo = repository(`piattaforma/${name}`, options); own.push(repo); return repo; };
   /** Un branch già sul remoto, poi qualche commit da inviare. */
   const ahead = (repo, branch, count, message) => {
     repo.branch(branch, `${message}: prima parte`);
@@ -87,6 +100,10 @@ function create() {
   };
 
   const core = platform('piattaforma-core', { commits: 12 });
+  // Il remoto non ha più il branch, ma in develop c'è un commit con lo stesso titolo: probabilmente è arrivato così.
+  core.abandoned(SLOW_START, 'PIA-690 carica i moduli quando servono');
+  core.commit('PIA-690 carica i moduli quando servono');
+  core.push('develop');
   ahead(core, CACHE, 1, 'PIA-704 cache nella transazione');
   core.git('switch', 'develop');
   core.git('worktree', 'add', join(projects, 'piattaforma', 'core-PIA-704'), CACHE);
@@ -94,7 +111,7 @@ function create() {
     mkdirSync(dirname(join(projects, 'piattaforma', 'core-PIA-704', name)), { recursive: true });
     writeFileSync(join(projects, 'piattaforma', 'core-PIA-704', name), 'in corso\n');
   }
-  core.git('worktree', 'add', '-b', 'hotfix/PIA-690-avvio-lento', join(base, 'altrove', 'core-hotfix'), 'develop');
+  core.git('worktree', 'add', join(base, 'altrove', 'core-hotfix'), SLOW_START);
   core.commit('Documenta la configurazione');
   core.commit('Aggiorna le dipendenze');
 
@@ -109,36 +126,67 @@ function create() {
   clients.push('develop');
   clients.git('switch', THEME);
   clients.commit('PIA-712 tema predefinito', 'src/tema.ts', 'export const tema = "scuro";\n');
-  clients.push(THEME);
   try { clients.git('merge', 'develop'); } catch { /* il conflitto è voluto: resta un merge in sospeso */ }
 
   const jdbc = platform('piattaforma-jdbc');
   ahead(jdbc, CACHE, 1, 'PIA-704 chiude le connessioni');
+  jdbc.receive('develop', 'Pool delle connessioni', 'Tempo massimo delle query');
   for (let n = 1; n <= 4; n++) jdbc.write(`src/modificato-${n}.ts`, 'in corso\n');
 
-  ahead(platform('piattaforma-utils'), CACHE, 2, 'PIA-704 chiavi tipizzate');
-  platform('piattaforma-iam').receive('develop', 'Ruoli', 'Permessi', 'Gruppi', 'Sessioni', 'Revoca');
-  ahead(platform('piattaforma-dao'), 'hotfix/PIA-690-avvio-lento', 1, 'PIA-690 indici');
-  platform('piattaforma-docs');
+  const utils = platform('piattaforma-utils');
+  utils.finished(PERMISSIONS, 'PIA-688 funzioni comuni');
+  ahead(utils, CACHE, 2, 'PIA-704 chiavi tipizzate');
+  const iam = platform('piattaforma-iam');
+  iam.finished(PERMISSIONS, 'PIA-688 permessi per ruolo');
+  iam.abandoned(SLOW_START, 'PIA-690 legge i ruoli una volta sola', 'PIA-690 misura i tempi');
+  iam.receive('develop', 'Ruoli', 'Permessi', 'Gruppi', 'Sessioni', 'Revoca');
+  const dao = platform('piattaforma-dao');
+  ahead(dao, SLOW_START, 1, 'PIA-690 indici');
+  const docs = platform('piattaforma-docs');
+  docs.finished(PERMISSIONS, 'PIA-688 guida ai permessi');
+  docs.branch(THEME, 'PIA-712 schermate nel tema scuro');
+  docs.push(THEME);
+  docs.git('switch', 'develop');
 
   const languages = platform('fw-lingue');
   ahead(languages, 'feature/PIA-650-traduzioni', 4, 'PIA-650 traduzioni');
+  languages.receive('develop', 'Lingua predefinita', 'Formato delle date', 'Plurali');
   languages.write('src/bozza.ts', 'bozza\n');
   languages.git('add', '-A');
   languages.git('stash', 'push', '-m', 'traduzioni da rivedere');
 
-  platform('fw-configurazione');
-  platform('fw-notifiche').receive('develop', 'Coda delle notifiche', 'Notifiche raggruppate');
-  ahead(platform('fw-documenti'), 'feature/PIA-731-anteprime', 1, 'PIA-731 anteprime');
+  // PIA-600 è un ticket contenitore: i suoi branch hanno nomi diversi, e molti sono di altri.
+  const settings = platform('fw-configurazione');
+  ahead(settings, LOGS, 1, 'PIA-600 livelli dei log');
+  settings.git('switch', 'develop');
+  const notices = platform('fw-notifiche');
+  ahead(notices, LOGS, 2, 'PIA-600 log delle notifiche');
+  notices.git('switch', 'develop');
+  notices.receive('develop', 'Coda delle notifiche', 'Notifiche raggruppate');
+  const documents = platform('fw-documenti');
+  ahead(documents, PREVIEWS, 1, 'PIA-731 anteprime');
+  for (const name of ['immagini', 'tabelle', 'allegati']) { documents.remoteOnly(`feature/PIA-600-${name}`, `PIA-600 ${name}`); documents.git('switch', PREVIEWS); }
 
   const portal = platform('portal', { main: 'master' });
   portal.write('src/bozza.ts', 'bozza\n');
   portal.git('add', '-A');
   portal.git('stash', 'push', '-m', 'bozza della pagina');
 
-  platform('modulo-magazzino');
-  platform('modulo-vendite').write('src/ordini.ts', 'in corso\n');
-  platform('modulo-acquisti').receive('develop', 'Ordini ai fornitori');
+  portal.branch('feature/PIA-650-traduzioni', 'PIA-650 testi della pagina iniziale');
+  portal.push('feature/PIA-650-traduzioni');
+  portal.git('switch', 'master');
+
+  const stock = platform('modulo-magazzino');
+  stock.branch(PREVIEWS, 'PIA-731 anteprima delle etichette');
+  stock.push(PREVIEWS);
+  stock.receive(PREVIEWS, 'PIA-731 formato A6', 'PIA-731 codici a barre');
+  stock.git('switch', 'develop');
+  const sales = platform('modulo-vendite');
+  sales.remoteOnly(CACHE, 'PIA-704 usa la cache negli ordini', 'PIA-704 svuota la cache alla conferma');
+  sales.write('src/ordini.ts', 'in corso\n');
+  const purchases = platform('modulo-acquisti');
+  for (const name of ['fatture', 'solleciti']) purchases.remoteOnly(`feature/PIA-600-${name}`, `PIA-600 ${name}`);
+  purchases.receive('develop', 'Ordini ai fornitori');
 
   // Casi scomodi: nomi lunghissimi, molti contatori insieme, nessun remoto, HEAD staccato, un nome di branch ostile.
   const longBranch = 'feature/PIA-655-un-nome-di-branch-davvero-molto-lungo-per-vedere-come-si-comporta-l-interfaccia';
@@ -151,7 +199,22 @@ function create() {
   long.write('src/altro.ts', 'in corso\n');
   platform('script-locali', { remote: false }).git('switch', '--detach', 'HEAD~1');
   platform('strumenti').branch('feature/<img/src=x/onerror=alert(1)>', 'Nome di branch ostile');
-  for (const name of ['modulo-produzione', 'modulo-logistica']) platform(name);
+  const production = platform('modulo-produzione');
+  production.branch('feature/PIA-600-java-25', 'PIA-600 prova con Java 25');
+  production.git('switch', 'develop');
+  const logistics = platform('modulo-logistica');
+  logistics.git('branch', '--no-track', PREVIEWS);
+  logistics.branch('prova-mappa', 'Prova della mappa');
+  logistics.git('switch', 'develop');
+
+  // Un remoto che rifiuta e uno lento, per vedere un errore e un'attesa.
+  dao.onReceive('echo "Il branch non passa i controlli: manca l\'approvazione di PIA-690" >&2\nexit 1');
+  jdbc.onReceive('sleep 6');
+  jdbc.git('config', 'remote.origin.uploadpack', 'sleep 3; git-upload-pack');
+
+  // Tutti aggiornati insieme, quattro minuti fa.
+  const fetched = new Date(Date.now() - 4 * 60_000);
+  for (const repo of own) if (repo.remote) { repo.git('fetch', '--prune', '--upload-pack', 'git-upload-pack'); utimesSync(join(repo.dir, '.git', 'FETCH_HEAD'), fetched, fetched); }
 
   for (const [name, count] of [['gestionale', 3], ['servizi-esterni', 2]]) {
     for (let n = 1; n <= count; n++) {
