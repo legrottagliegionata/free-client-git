@@ -10,7 +10,7 @@ import { readReplaced } from '../server/git/read';
 import { repoId } from '../server/workspace/discover';
 import { saveWorkspaces } from '../server/workspace/config';
 import { api, type Api } from './api';
-import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
+import { cleanupFixtures, makeRepo, waitFor, type TestRepo } from './fixtures';
 
 const IS_WINDOWS = process.platform === 'win32';
 
@@ -1752,7 +1752,7 @@ describe('strumento di merge esterno', () => {
   it.skipIf(IS_WINDOWS)('mergetool avvia lo strumento configurato nel repository e, finché è aperto, non blocca le altre operazioni', async () => {
     const repo = await conflicted();
     const open = join(repo.path, '.git', 'aperto');
-    tool(repo, `echo avviato >&2\nwhile [ ! -e '${open}' ]; do sleep 0.05; done\necho risolto > "$1"`);
+    tool(repo, `echo avviato >&2\n${waitFor(open)}\necho risolto > "$1"`);
     let meanwhile: Promise<End> | null = null;
     const end = last(await run(repo, { op: 'mergetool' }, (line) => {
       if (line.type === 'output' && line.text.includes('avviato') && !meanwhile) {

@@ -14,11 +14,11 @@ export interface TestRepo {
 }
 
 /**
- * Testo di un hook che aspetta la comparsa di un file. Finisce da solo se la cartella del file sparisce, e comunque dopo 60 secondi:
+ * Testo di un hook che aspetta la comparsa di un file, o di uno tra più file della stessa cartella. Finisce da solo se la cartella del file sparisce, e comunque dopo 60 secondi:
  * un test interrotto a metà non deve lasciare processi in giro.
  */
-export const waitFor = (file: string) =>
-  `end=$(($(date +%s) + 60)); while [ ! -e "${file}" ] && [ -d "${dirname(file)}" ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.05; done`;
+export const waitFor = (...files: [string, ...string[]]) =>
+  `end=$(($(date +%s) + 60)); while ${files.map((file) => `[ ! -e "${file}" ]`).join(' && ')} && [ -d "${dirname(files[0])}" ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.05; done`;
 
 const SAVED = ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CEILING_DIRECTORIES', 'GITWORKSPACES_HOME'] as const;
 const saved: Record<string, string | undefined> = {};

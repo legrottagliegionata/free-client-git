@@ -12,7 +12,7 @@ import { outputTail } from '../server/workspace/group';
 import { repoId } from '../server/workspace/discover';
 import { configDir, saveWorkspaces } from '../server/workspace/config';
 import { api, type Api } from './api';
-import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
+import { cleanupFixtures, makeRepo, waitFor, type TestRepo } from './fixtures';
 
 const IS_WINDOWS = process.platform === 'win32';
 vi.setConfig({ testTimeout: 30_000 });
@@ -614,7 +614,7 @@ describe.skipIf(IS_WINDOWS)('un\'azione di gruppo è un lavoro come gli altri', 
     const targets: GroupTarget[] = [];
     for (const repo of repos) {
       targets.push(await target(repo, heads('avanti'), branch(repo, 'avanti', { push: true, more: 1 })));
-      hook(repo, 'pre-push', `echo x >> '${started}'\nwhile [ ! -e '${go}' ]; do sleep 0.05; done`);
+      hook(repo, 'pre-push', `echo x >> '${started}'\n${waitFor(go)}`);
     }
     await use(repos);
     const arrived = () => repos.map((repo) => refsOf(repo.remote!)[heads('avanti')] === sha(repo, 'avanti'));
@@ -723,7 +723,6 @@ describe.skipIf(IS_WINDOWS)('un\'azione di gruppo è un lavoro come gli altri', 
 });
 
 describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
-  const forever = (go: string) => `while [ ! -e '${go}' ]; do sleep 0.05; done`;
   const logOf = async (repo: TestRepo) => client.get(`/api/log?ws=w1&repo=${(await target(repo)).repo}`);
 
   it('non blocca gli altri, né un\'altra azione, né le letture', async () => {
@@ -731,7 +730,7 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
     const repos = await Promise.all(Array.from({ length: 12 }, develop));
     const go = join(base, 'via-muti');
     const mute = repos.slice(0, 8);
-    const notes = mute.map((repo) => spyFetch(repo, forever(go)));
+    const notes = mute.map((repo) => spyFetch(repo, waitFor(go)));
     await use(repos);
     try {
       const all = await Promise.all(repos.map((repo) => target(repo)));
@@ -752,7 +751,7 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
   it('stage e commit su un repository che aspetta la rete, e nel suo worktree, rispondono subito', async () => {
     const repos = await Promise.all(Array.from({ length: 10 }, develop));
     const go = join(base, 'via-locali');
-    const notes = repos.slice(0, 8).map((repo) => spyFetch(repo, forever(go)));
+    const notes = repos.slice(0, 8).map((repo) => spyFetch(repo, waitFor(go)));
     const sane = repos[9]!;
     const wt = join(dirname(sane.path), 'collegato');
     sane.git('worktree', 'add', '-q', wt, '-b', 'altro');
@@ -783,7 +782,7 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
     const repos = await Promise.all(Array.from({ length: 10 }, develop));
     const order = join(base, 'ordine-avvio');
     const go = (i: number | string) => join(base, `via-avvio-${i}`);
-    for (const [i, repo] of repos.entries()) spyFetch(repo, `echo ${i} >> '${order}'\nwhile [ ! -e '${go(i)}' ] && [ ! -e '${go('tutti')}' ]; do sleep 0.05; done`);
+    for (const [i, repo] of repos.entries()) spyFetch(repo, `echo ${i} >> '${order}'\n${waitFor(go(i), go('tutti'))}`);
     await use(repos);
     const ids = await Promise.all(repos.map((repo) => target(repo)));
     const single = (i: number, onLine?: (line: any) => void) => client.lines('/api/run', { ws: 'w1', repo: ids[i]!.repo, operation: { op: 'fetch' } }, onLine);
@@ -881,7 +880,7 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
     limits.silentMs = 500;
     const repo = await develop();
     const go = join(base, 'via-pull');
-    spyFetch(repo, forever(go));
+    spyFetch(repo, waitFor(go));
     await use([repo]);
     const stop = setTimeout(() => writeFileSync(go, ''), 6000);
     const lines = await client.lines('/api/run', { ws: 'w1', repo: (await target(repo)).repo, operation: { op: 'pull' } });
@@ -910,7 +909,7 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
     const targets: GroupTarget[] = [];
     for (const repo of repos.slice(0, 4)) {
       targets.push(await target(repo, heads('f'), branch(repo, 'f', { push: true, more: 1 })));
-      hook(repo, 'pre-push', `echo x >> '${started}'\n${forever(go)}`);
+      hook(repo, 'pre-push', `echo x >> '${started}'\n${waitFor(go)}`);
     }
     const note = spyFetch(repos[4]!);
     await use(repos);
@@ -934,7 +933,7 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
     const started = join(base, 'attesa-presi');
     for (const repo of repos) {
       branch(repo, 'f', { push: true, more: 1 });
-      hook(repo, 'pre-push', `echo x >> '${started}'\n${forever(go)}`);
+      hook(repo, 'pre-push', `echo x >> '${started}'\n${waitFor(go)}`);
     }
     const last = repos[4]!;
     const fork = join(dirname(last.path), 'fork.git');
@@ -961,7 +960,7 @@ describe.skipIf(IS_WINDOWS)('un remoto che non risponde', () => {
     await use(repos);
     const commits = [];
     for (const repo of repos.slice(0, 4)) {
-      hook(repo, 'pre-commit', forever(go));
+      hook(repo, 'pre-commit', waitFor(go));
       repo.write('x.txt', 'x');
       repo.git('add', '-A');
       commits.push(client.lines('/api/run', { ws: 'w1', repo: (await target(repo)).repo, operation: { op: 'commit', message: 'x', amend: false } }));
@@ -1159,7 +1158,7 @@ describe('fetch automatico', () => {
     fake();
     const [manual, slow] = [await develop(), await develop()];
     const go = join(base, 'via-giro');
-    const [noteManual, noteSlow] = [spyFetch(manual), spyFetch(slow, `while [ ! -e '${go}' ]; do sleep 0.05; done`)];
+    const [noteManual, noteSlow] = [spyFetch(manual), spyFetch(slow, waitFor(go))];
     await use([manual, slow], { autoFetchMinutes: 10 });
     vi.advanceTimersByTime(7 * MINUTE);
     expect((await run('fetch', [await target(manual)]))[0]!.ok).toBe(true);
@@ -1200,10 +1199,10 @@ describe('fetch automatico', () => {
     fake();
     const [slow, busy] = [await develop(), await develop()];
     const go = join(base, 'via-lento');
-    const note = spyFetch(slow, `while [ ! -e '${go}' ]; do sleep 0.05; done`);
+    const note = spyFetch(slow, waitFor(go));
     const noteBusy = spyFetch(busy);
     const hold = join(base, 'via-commit');
-    hook(busy, 'pre-commit', `while [ ! -e '${hold}' ]; do sleep 0.05; done`);
+    hook(busy, 'pre-commit', waitFor(hold));
     busy.write('x.txt', 'x');
     busy.git('add', '-A');
     await use([slow, busy], { autoFetchMinutes: 1 });
@@ -1229,7 +1228,7 @@ describe('fetch automatico', () => {
     fake();
     const repos = await Promise.all(Array.from({ length: 10 }, develop));
     const go = join(base, 'via-tutti');
-    const notes = repos.map((repo) => spyFetch(repo, `while [ ! -e '${go}' ]; do sleep 0.05; done`));
+    const notes = repos.map((repo) => spyFetch(repo, waitFor(go)));
     const started = () => notes.reduce((n, note) => n + count(note), 0);
     await publish(w('w1', repos.slice(0, 5), 10), w('w2', repos.slice(5), 10));
     vi.advanceTimersByTime(10 * MINUTE);
