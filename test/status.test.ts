@@ -109,6 +109,30 @@ describe('lo stato di un repository e dei suoi worktree', () => {
     }
   }, 60_000);
 
+  it('un branch che segue quello di integrazione, come i worktree nati da origin/develop, non ha nulla da inviare né da ricevere lì', async () => {
+    const { repo, members } = await family(1);
+    const path = join(repo.path, '..', 'agente');
+    repo.git('worktree', 'add', '-q', '-b', 'feature/S3-7-agente', path, 'origin/develop');
+    expect(repo.git('-C', path, 'rev-parse', '--abbrev-ref', '@{upstream}').trim()).toBe('origin/develop');
+    const agent: Member = { info: { id: await repoId(path), name: 'agente', folder: '.', path, main: members[0]!.info.id, favorite: false }, git: (...args) => repo.git('-C', path, ...args), commit: () => {} };
+    for (const n of [1, 2]) { writeFileSync(join(path, `a${n}.txt`), 'x'); agent.git('add', '-A'); agent.git('commit', '-q', '-m', `agente ${n}`); }
+    const sha = repo.git('commit-tree', '-p', 'origin/develop', '-m', 'altrui', 'origin/develop^{tree}').trim();
+    repo.git('update-ref', 'refs/remotes/origin/develop', sha);
+    const all = [...members, agent];
+    const [main, , mine] = await fresh(workspace(), all);
+    expect([mine!.upstream, mine!.ahead, mine!.behind]).toEqual([null, 0, 0]);
+    // develop invece lo segue davvero.
+    expect([main!.upstream, main!.ahead, main!.behind]).toEqual(['origin/develop', 0, 1]);
+    // Con un'altra integrazione develop resta protetto; un branch remoto qualunque con un altro nome è invece quello dove si invia.
+    repo.git('push', '-q', 'origin', 'develop:refs/heads/trunk', 'develop:refs/heads/feature/altro-nome');
+    const trunk = workspace({ integration: { [repo.path]: 'refs/remotes/origin/trunk' } });
+    for (const [followed, expected] of [['origin/develop', [null, 0, 0]], ['origin/trunk', [null, 0, 0]], ['origin/feature/altro-nome', ['origin/feature/altro-nome', 2, 0]]] as const) {
+      agent.git('branch', '-q', '-u', followed);
+      const line = (await fresh(trunk, all))[2]!;
+      expect([followed, line.upstream, line.ahead, line.behind]).toEqual([followed, ...expected]);
+    }
+  });
+
   it('se il branch in uso è stato spostato da fuori, di quel worktree si rileggono anche i file', async () => {
     const { repo, members } = await family(3);
     const memory = new StatusMemory();

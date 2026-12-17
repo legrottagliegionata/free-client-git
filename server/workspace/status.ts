@@ -2,7 +2,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ChangeKind, RepoId, RepoInfo, RepoStatus, Workspace } from '../../shared/api';
 import { defaultRemote, remoteNames } from '../git/branch-ops';
-import { completeStatus, HEADS, integrationChoices, integrationFrom, pushStates, REMOTES, type RefRow } from '../git/branches';
+import { completeStatus, HEADS, integrationChoices, integrationFrom, pushStates, REMOTES, sentUpstream, type RefRow } from '../git/branches';
 import { lastFetch } from '../git/last-fetch';
 import { parallel } from '../git/queue';
 import { countStash, gitIdentity, mergeMessage, pendingOperation, readFiles, readRefs, STASH, type Files } from '../git/read';
@@ -68,12 +68,12 @@ export function unreadable(id: RepoId, error: string): RepoStatus {
 const rowOf = (files: Files, family: Family) => (files.branch === null ? undefined : family.refs.get(HEADS + files.branch));
 /** Il branch in uso è ancora al commit su cui sono stati confrontati i file. */
 const matches = (files: Files, family: Family) => files.branch === null || (rowOf(files, family)?.sha ?? null) === files.head;
-const shortUpstream = (ref: string) => (ref.startsWith(REMOTES) ? ref.slice(REMOTES.length) : ref.startsWith(HEADS) ? ref.slice(HEADS.length) : ref);
 
 /**
  * Stato dei repository indicati, una riga alla volta appena è pronta. full: si rileggono anche i file. shared: può essere cambiato
  * solo ciò che hanno in comune con i loro worktree; git status si esegue soltanto se di quella cartella non si sa abbastanza.
- * Branch remoto e conteggi vengono sempre dai riferimenti, così una riga non dipende da come è stata letta.
+ * Branch remoto e conteggi vengono dai riferimenti con le stesse regole dei ticket: il branch di un worktree nato da origin/develop lo
+ * segue, ma lì non invia e non riceve nulla.
  */
 export async function readStatuses(
   ws: Workspace, { full, shared }: { full: readonly RepoInfo[]; shared: readonly RepoInfo[] }, memory: StatusMemory,
@@ -107,11 +107,12 @@ export async function readStatuses(
     const { files, gitDir, commonDir } = kept;
     const [{ ref, states }, pending] = await Promise.all([integrationChoices(path, commonDir, ws).then(family.integration), pendingOperation(gitDir)]);
     const row = rowOf(files, family);
+    const sent = row && sentUpstream(row, ref);
     const remote = defaultRemote(family.remotes);
     const message = pending === 'merge' ? await mergeMessage(gitDir) : undefined;
     return completeStatus({
       id, head: files.head, branch: files.branch, files: files.files, ...(files.staged === undefined ? {} : { staged: files.staged }), ...(message === undefined ? {} : { message }),
-      ...(row ? { upstream: row.upstream && shortUpstream(row.upstream), ahead: row.ahead, behind: row.behind } : { upstream: files.upstream, ahead: 0, behind: 0 }),
+      upstream: sent ? sent.upstream && sent.upstream.slice(REMOTES.length) : files.upstream, ahead: sent?.ahead ?? 0, behind: sent?.behind ?? 0,
       stash: family.stash, pending, lastFetch: family.lastFetch, hasRemote: family.remotes.length > 0, ...(remote === undefined ? {} : { remote }), otherAhead: 0, integration: null,
     }, states, ref);
   }
