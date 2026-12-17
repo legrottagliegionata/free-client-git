@@ -15,6 +15,7 @@ import { PhaseGuard } from '../ui/phase-guard';
 import { exactDate, shortDate } from './dates';
 import { JobOutput } from './job-output';
 import { refName } from './labels';
+import { busyReason } from './op-words';
 import { personOf } from './people';
 import type { RepoView } from './repo-view';
 
@@ -60,9 +61,9 @@ const list = new Intl.ListFormat('it');
     <footer class="dialog-foot">
       <button type="button" class="button" (click)="close()">{{ job() ? 'Chiudi' : 'Annulla' }}</button>
       @if (failed()) { <button type="button" class="button" (click)="again()"><app-icon name="sync" />Fetch e ricontrolla</button> }
-      <p class="muted grow">{{ running() ? 'Puoi chiudere: continua da solo.' : '' }}</p>
+      <p class="muted grow">{{ running() ? 'Puoi chiudere: continua da solo.' : waiting() }}</p>
       @if (plan() && plan()!.total.replaced && !failed()) {
-        <button type="button" class="button primary" [appBusy]="running()" [disabled]="!plan()!.integrated && !sure()" (click)="confirm()"><app-icon name="up" />Sostituisci {{ commitsOf(plan()!.total.replaced) }} su {{ plan()!.destination }}</button>
+        <button type="button" class="button primary" [appBusy]="running()" [disabled]="waiting() !== '' || (!plan()!.integrated && !sure())" (click)="confirm()"><app-icon name="up" />Sostituisci {{ commitsOf(plan()!.total.replaced) }} su {{ plan()!.destination }}</button>
       }
     </footer>
 
@@ -120,6 +121,8 @@ export class ForcePushDialog {
   protected readonly job = signal<OpRun | null>(null);
   protected readonly sure = signal(false);
   protected readonly running = computed(() => this.job()?.busy() ?? false);
+  /** Perché la conferma deve aspettare: nel repository c'è un'altra operazione. */
+  protected readonly waiting = computed(() => { const run = this.ops.current(this.view.ws, this.view.repo); return run !== this.job() ? busyReason(run) : ''; });
   protected readonly failed = computed(() => { const run = this.job(); return run !== null && !run.busy() && !run.outcome()?.ok; });
   protected readonly authors = computed(() => list.format(new Set(this.plan()?.commits.map((c) => c.author))));
   protected readonly summary = computed(() => {

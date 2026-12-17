@@ -2,6 +2,7 @@ import type { FileChange, Operation, RepoStatus } from '../../../../shared/api';
 import { TestBed } from '@angular/core/testing';
 import { ApiError } from '../core/api';
 import { Drafts } from '../core/drafts';
+import { Ops } from '../core/ops';
 import { Shell } from '../shell/shell';
 import { branch, repo, status, workspace } from '../testing/fake-api';
 import { commit, diffOf, FakeGit, history, sha } from '../testing/fake-git';
@@ -518,6 +519,20 @@ describe('lavorare nella tab di un repository', () => {
         await page.click(page.byText('[role=dialog] button', 'Fetch e ricontrolla'));
         await until(() => expect(textOf(dialog())).toContain('Marco Riva'));
         expect(asked().map((o) => o.op)).toEqual(['forcePush', 'fetch']);
+      });
+
+      it('se nel repository comincia un\'altra operazione la conferma si ferma e dice perché', async () => {
+        amended();
+        api.hold('end:fetch');
+        await open();
+        await page.click(top('Push forzato…'));
+        await page.settle();
+        TestBed.inject(Ops).start('w1', 'a', { op: 'fetch' }, 'top');
+        const confirm = () => page.byText('[role=dialog] button', 'Sostituisci 1 commit') as HTMLButtonElement;
+        await until(() => expect(textOf(dialog())).toContain('Fetch in corso: aspetta che finisca'));
+        expect(confirm().disabled).toBe(true);
+        await page.click(confirm());
+        expect(asked().map((o) => o.op)).toEqual(['fetch']);
       });
 
       it('su un branch protetto il push forzato non è disponibile, con spiegazione', async () => {

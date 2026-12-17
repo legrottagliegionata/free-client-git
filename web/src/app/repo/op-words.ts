@@ -80,7 +80,7 @@ function failure(about: About, { code, message }: Outcome, output: string): Part
     case 'cancelled': return { tone: 'doubt', title: `${name} ${name === 'Correzione' ? 'interrotta' : 'interrotto'}`, text: commit ? 'Non è stato creato nessun commit. Il messaggio è ancora qui.' : text === 'Operazione annullata.' ? '' : text };
     case 'stale': return about.kind === 'hunk' ? { title: 'Blocco non applicato: il file è cambiato nel frattempo', next: 'Le differenze sono già quelle nuove: ricontrolla il blocco e riprova.' } : { title: 'Nel frattempo qualcosa è cambiato', text };
     case 'protected': return { title: 'Push forzato non permesso', text };
-    case 'failed': return commit ? { title: name === 'Correzione' ? 'Correzione non riuscita' : 'Commit non riuscito', text: 'Git, o un hook del repository, lo ha rifiutato: il motivo è nell’output.', next: 'Il messaggio è ancora qui.', openOutput: true }
+    case 'failed': return commit ? { title: name === 'Correzione' ? 'Correzione non riuscita' : 'Commit non riuscito', text: output ? 'Git, o un hook del repository, lo ha rifiutato: il motivo è nell’output.' : text, next: 'Il messaggio è ancora qui.', openOutput: true }
       : { title: `${name} non riuscito`, text, openOutput: true };
     default: return { title: sentence(message).replace(/\.$/, '') };
   }

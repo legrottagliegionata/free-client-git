@@ -192,8 +192,8 @@ async function renameWorkspace(id, name) {
 const SCENES = [
   { name: 'main-light', run: async (page) => { await main(page); await page.click('#tab-overview'); } },
   { name: 'main-dark', dark: true, run: async (page) => { await main(page); await page.click('#tab-overview'); } },
-  { name: 'repo-light', run: async (page) => { await main(page); await page.click('[role=tab][aria-label^="piattaforma-core feature"]'); } },
-  { name: 'repo-dark', dark: true, run: async (page) => { await main(page); await page.click('[role=tab][aria-label^="piattaforma-core feature"]'); } },
+  { name: 'repo-light', run: async (page) => { await main(page); await page.click('[role=tab][aria-label^="piattaforma-core feature"]'); await settled(page); } },
+  { name: 'repo-dark', dark: true, run: async (page) => { await main(page); await page.click('[role=tab][aria-label^="piattaforma-core feature"]'); await settled(page); } },
   { name: 'repository', run: async (page) => { await cache(page); await written(page, MESSAGE); }, after: unwritten },
   { name: 'repository-dark', dark: true, run: async (page) => { await cache(page); await written(page, MESSAGE); }, after: unwritten },
   { name: 'repository-small', size: SMALL, run: async (page) => { await cache(page); await written(page, MESSAGE); }, after: unwritten },

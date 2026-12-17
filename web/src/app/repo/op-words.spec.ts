@@ -37,6 +37,8 @@ describe('che cosa si dice di un\'operazione finita', () => {
 
   it('un commit rifiutato da un hook: l\'output si vede subito, e il messaggio non è perso', () => {
     expect(say(commit, no('failed', 'Il commit non è riuscito: leggi l\'output di git'), 'manca un test')).toMatchObject({ tone: 'bad', title: 'Commit non riuscito', openOutput: true, next: expect.stringContaining('messaggio') });
+    // Senza output il motivo è solo nel messaggio: non si manda a leggere ciò che non c'è.
+    expect(say(commit, no('failed', 'git ha superato il tempo massimo'))).toMatchObject({ title: 'Commit non riuscito', text: 'git ha superato il tempo massimo.', openOutput: false });
     expect(say(commit, no('cancelled', 'Operazione annullata'))).toMatchObject({ tone: 'doubt', title: 'Commit interrotto', text: expect.stringContaining('Non è stato creato nessun commit') });
   });
 

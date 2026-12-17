@@ -135,7 +135,7 @@ export class RepoTab {
     inject(DestroyRef).onDestroy(() => measure.disconnect());
     effect((clean) => { const view = this.view(); clean(() => view.leave()); });
 
-    effect(() => this.view().follow(this.status()));
+    effect(() => { const [view, status] = [this.view(), this.status()]; untracked(() => view.follow(status)); });
     // Il file modificato che si sta guardando. Prima del grafo: all'apertura lo legge chi segue la scelta del file.
     effect(() => {
       const view = this.view();

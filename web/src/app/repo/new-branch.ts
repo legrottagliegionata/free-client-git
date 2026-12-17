@@ -10,6 +10,7 @@ import { PhaseGuard } from '../ui/phase-guard';
 import { nameProblem } from './branch-names';
 import { JobOutput } from './job-output';
 import { refName } from './labels';
+import { busyReason } from './op-words';
 import type { RepoView } from './repo-view';
 
 const DAY_MS = 86_400_000;
@@ -37,8 +38,9 @@ export const NEW_BRANCH_DIALOG = { panelClass: 'dialog', backdropClass: 'shade',
       @if (failed(); as run) { <app-job-output [run]="run" [plain]="true" /> }
     </form>
     <footer class="dialog-foot">
+      <p class="muted grow" role="status">{{ waiting() }}</p>
       <button type="button" class="button" (click)="dialog.close()">Annulla</button>
-      <button type="submit" form="new-branch-form" class="button primary" [appBusy]="creating()" [disabled]="!name() || problem() !== '' || !from() || fetching()"><app-icon name="branch" />Crea il branch</button>
+      <button type="submit" form="new-branch-form" class="button primary" [appBusy]="creating()" [disabled]="!name() || problem() !== '' || !from() || fetching() || waiting() !== ''"><app-icon name="branch" />Crea il branch</button>
     </footer>
   `,
   styles: `
@@ -55,6 +57,7 @@ export const NEW_BRANCH_DIALOG = { panelClass: 'dialog', backdropClass: 'shade',
     .link:hover { text-decoration: underline; }
     .link:disabled { color: var(--muted); text-decoration: none; cursor: default; }
     app-job-output { margin-top: 8px; }
+    .dialog-foot p { font-size: 12px; }
   `,
 })
 export class NewBranch {
@@ -90,6 +93,7 @@ export class NewBranch {
     return this.clock.now() - at > DAY_MS ? `${refName(this.from())} è quello dell’ultimo fetch, ${ago(at, this.clock.now())}.` : '';
   });
   protected readonly busy = computed(() => this.ops.current(this.view.ws, this.view.repo) !== null);
+  protected readonly waiting = computed(() => { const run = this.ops.current(this.view.ws, this.view.repo); return run !== this.job() ? busyReason(run) : ''; });
   protected readonly fetching = computed(() => this.busy() && this.job()?.kind === 'fetch');
   protected readonly creating = computed(() => this.busy() && this.job()?.kind === 'createBranch');
   protected readonly failed = computed(() => { const run = this.job(); return run?.ended() && !(run.outcome()?.ok && !run.outcome()?.check) ? run : null; });
