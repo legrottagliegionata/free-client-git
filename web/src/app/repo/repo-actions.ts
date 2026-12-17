@@ -87,9 +87,9 @@ export class RepoActions {
     const where = push?.destination;
     switch (push?.kind) {
       case 'publish': return push.recreates ? `Crea di nuovo ${where}, che è stato eliminato dal remoto` : `Crea ${where} sul remoto e lo segue`;
-      case 'force': return `${where} ha la versione precedente degli stessi commit\nPrima di sostituirla vedi che cosa cambia`;
+      case 'force': return this.view().outgoing.value()?.previous ? `${where} ha la versione precedente degli stessi commit\nPrima di sostituirla vedi che cosa cambia` : `${where} ha commit che hai già riscritto o tolto qui\nPrima di sostituirli vedi che cosa cambia`;
       case 'diverged': return `${where} ha commit che il tuo branch non ha`;
-      case 'rewritten': return `${where} è stato riscritto e il tuo branch è rimasto indietro: non c’è nulla di nuovo da inviare`;
+      case 'rewritten': return `${where} ha già tutto ciò che c’è qui, con altri commit`;
       default: return `Invia a ${where}`;
     }
   });

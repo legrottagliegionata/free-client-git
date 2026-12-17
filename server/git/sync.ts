@@ -280,9 +280,9 @@ async function settlePush(ctx: Context, { op, target, refspec, urls, trace, forc
     if (op.op === 'forcePush' && tip !== op.remoteSha) throw fail('rejected', `${refused}${name} non è più al commit mostrato: fai fetch e ricontrolla prima di sostituirlo`);
     if (op.op === 'push' && tip && !await isAncestor(path, tip, op.sha)) {
       // Il commit del remoto può non esserci in questa copia: allora di sicuro non è mai passato da qui.
-      const found = forceable ? await compareBranches(path, op.ref, `refs/remotes/${target.remote}/${target.branch}`, op.sha, tip).catch(() => null) : null;
-      throw fail('rejected', refused + (found?.integrated && !found.lost.size && found.total.unsent
-        ? `${name} ha ancora la versione precedente degli stessi commit: un push forzato la sostituisce`
+      const found = forceable ? await compareBranches(path, op.ref, op.sha, tip).catch(() => null) : null;
+      throw fail('rejected', refused + (found?.integrated && !found.lost.size
+        ? found.previous ? `${name} ha ancora la versione precedente degli stessi commit: un push forzato la sostituisce` : `${name} ha solo commit che hai già riscritto o tolto qui: un push forzato li sostituisce`
         : `${name} contiene commit che qui mancano: fai fetch e integrali prima di riprovare`));
     }
     throw fail('rejected', refused + state);

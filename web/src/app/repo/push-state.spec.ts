@@ -1,12 +1,12 @@
 import type { BranchInfo, Replaced, RepoStatus } from '../../../../shared/api';
 import { branch, status } from '../testing/fake-api';
-import { pullState, pushState } from './push-state';
+import { pullState, pushState, whyNotSent } from './push-state';
 
 const HEAD = 'a'.repeat(40);
 const line = (over: Partial<RepoStatus> = {}) => status('a', { head: HEAD, branch: 'feature/x', upstream: 'origin/feature/x', ...over });
 const info = (over: Partial<BranchInfo> = {}) => branch('feature/x', { sha: HEAD, ...over });
-const replaced = (over: Partial<Omit<Replaced, 'total'>> & { total?: Partial<Replaced['total']> } = {}): Replaced => ({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, sha: HEAD, added: [], destination: 'origin/feature/x', you: 'anna@example.com', ...over, total: { added: 1, replaced: 1, others: 0, own: 1, unsent: 1, ...over.total } });
-const LOST = { total: { others: 1, own: 0 } };
+const replaced = (over: Partial<Omit<Replaced, 'total'>> & { total?: Partial<Replaced['total']> } = {}): Replaced => ({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, previous: true, sha: HEAD, added: [], destination: 'origin/feature/x', you: 'anna@example.com', ...over, total: { added: 1, replaced: 1, lost: 0, unsent: 1, ...over.total } });
+const LOST = { total: { lost: 1 } };
 const brief = (...args: Parameters<typeof pushState>) => { const s = pushState(...args); return [s.kind, s.label, s.count, s.why === null]; };
 
 describe('il pulsante Push segue lo stato del branch', () => {
@@ -39,8 +39,29 @@ describe('il pulsante Push segue lo stato del branch', () => {
     expect(pushState(line({ ahead: 1, behind: 1 }), info(), replaced({ integrated: true, ...LOST }))).toMatchObject({ kind: 'diverged', label: 'Push', count: 1, why: null });
   });
 
-  it('senza nulla di nuovo da inviare il push forzato non si propone mai', () => {
-    for (const integrated of [true, false]) expect(pushState(line({ ahead: 1, behind: 1 }), info(), replaced({ integrated, total: { unsent: 0 } }))).toMatchObject({ kind: 'rewritten', label: 'Push', count: 0, why: null });
+  it('il remoto ha già tutto, con altri commit: si può allineare senza perdere nulla; se li ha riscritti l\'utente si sostituiscono', () => {
+    const at = line({ ahead: 1, behind: 1 });
+    for (const lost of [0, 1]) expect(pushState(at, info(), replaced({ integrated: false, total: { lost, unsent: 0 } }))).toMatchObject({ kind: 'rewritten', label: 'Push', count: 0, why: null });
+    expect(brief(at, info(), replaced({ total: { unsent: 0 } }))).toEqual(['force', 'Push forzato…', 0, true]);
+    // Di qui si perderebbe qualcosa: mai "nulla da inviare".
+    expect(pushState(at, info(), replaced({ integrated: false })).kind).toBe('diverged');
+  });
+
+  it('perché il push non è partito: che cosa ha il remoto, e che cosa c\'è solo qui, per nome', () => {
+    const c = (subject: string, over = {}) => ({ sha: subject, parents: [], author: 'Anna', date: 0, refs: [], subject, ...over });
+    const marco = { name: 'Marco Riva', email: 'marco@example.com' };
+    const say = (over: Parameters<typeof replaced>[0]) => whyNotSent(replaced({ integrated: false, ...over }));
+    expect(say({ commits: [c('suo', { lost: { ...marco, why: 'author' } })], added: [c('mio lavoro di ieri', { unsent: true })], total: { replaced: 1, lost: 1, unsent: 1 } })).toEqual({
+      text: 'origin/feature/x ha un commit con lavoro di Marco Riva che il tuo branch non ha. Sul remoto adesso non c’è «mio lavoro di ieri», che è solo qui. Il push non è partito: prima porta qui i commit del remoto, oppure sostituiscili apposta.',
+    });
+    const many = say({
+      commits: [c('a', { lost: { ...marco, why: 'committer' } }), c('b', { lost: { name: 'Anna', email: 'anna@example.com', why: 'unseen' } }), c('c', { lost: { name: 'Anna', email: 'anna@example.com', why: 'unseen' } })],
+      added: ['1', '2', '3', '4', '5'].map((n) => c(n, { unsent: true })), total: { replaced: 3, lost: 3, unsent: 5 },
+    }).text;
+    expect(many).toContain('ha un commit con lavoro di Marco Riva e 2 tuoi commit mai passati da questo branch, che il tuo branch non ha');
+    expect(many).toContain('non ci sono «1», «2», «3» e altri 2, che sono solo qui');
+    expect(say({ added: [c('mio', { unsent: true })], total: { replaced: 2, lost: 0, unsent: 1 } }).text).toContain('ha già alcuni cambiamenti di qui, con altri commit');
+    expect(say({ total: { lost: 0, unsent: 0 } })).toEqual({ text: expect.stringMatching(/ha già tutto ciò che c’è qui, con altri commit.*senza perdere nulla/), command: 'git reset --keep origin/feature/x' });
   });
 
   it('finché non si sa di chi sono i commit sul remoto, o si sa di un branch che non è più quello, non si può premere', () => {

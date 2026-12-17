@@ -707,7 +707,7 @@ describe('lavorare nella tab di un repository', () => {
 
     it('un push diretto su un branch protetto si conferma, leggendo branch, remoto e commit', async () => {
       ready({ branch: 'develop', upstream: 'origin/develop', ahead: 2 }, { missing: 0 });
-      api.replacedBy.set('refs/heads/develop', { sha: sha(5), added: [commit(5), commit(4)], total: { added: 2, replaced: 0, others: 0 }, destination: 'origin/develop' });
+      api.replacedBy.set('refs/heads/develop', { sha: sha(5), added: [commit(5), commit(4)], total: { added: 2, replaced: 0 }, destination: 'origin/develop' });
       await open();
       await page.click(top('Push'));
       expect(asked()).toEqual([]);
@@ -722,7 +722,7 @@ describe('lavorare nella tab di un repository', () => {
 
     it('la conferma di un push diretto ha sempre i suoi commit, o dice che l\'elenco manca', async () => {
       ready({ branch: 'develop', upstream: 'origin/develop', ahead: 2 }, { missing: 0 });
-      api.replacedBy.set('refs/heads/develop', { sha: sha(5), added: [commit(5), commit(4)], total: { added: 2, replaced: 0, others: 0 }, destination: 'origin/develop' });
+      api.replacedBy.set('refs/heads/develop', { sha: sha(5), added: [commit(5), commit(4)], total: { added: 2, replaced: 0 }, destination: 'origin/develop' });
       const release = api.hold('replaced');
       await open();
       await page.click(top('Push'));
@@ -788,7 +788,7 @@ describe('lavorare nella tab di un repository', () => {
     describe('push forzato', () => {
       const amended = (over = {}) => {
         ready({ ahead: 1, behind: 1 });
-        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(9), commits: [commit(9, { subject: 'versione vecchia' })], added: [commit(5, { subject: 'versione nuova' })], total: { added: 1, replaced: 1, own: 1 }, ...over });
+        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(9), commits: [commit(9, { subject: 'versione vecchia' })], added: [commit(5, { subject: 'versione nuova' })], total: { added: 1, replaced: 1 }, ...over });
       };
 
       it('dopo un amend di un commit già inviato il pulsante diventa "Push forzato…" e apre il dialogo', async () => {
@@ -810,71 +810,74 @@ describe('lavorare nella tab di un repository', () => {
         expect([text.includes('versione vecchia'), text.includes('versione nuova'), dialog().querySelectorAll('input[type=checkbox]').length]).toEqual([true, true, 0]);
         expect(document.activeElement?.tagName).toBe('H1');
         // Ciò che si sa dopo l'apertura non cambia ciò che si conferma.
-        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(8), commits: [commit(8)], total: { added: 1, replaced: 1, others: 0 } });
+        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(8), commits: [commit(8)], total: { added: 1, replaced: 1 } });
         await page.click(page.byText('[role=dialog] button', 'Sostituisci 1 commit'));
         await idle();
         expect(asked()).toEqual([{ op: 'forcePush', ref: REF, sha: sha(5), remoteSha: sha(9), destination: 'origin/feature/x' }]);
       });
 
-      const theirs = (n: number, author: string) => ({ ...commit(n, { author }), lost: { name: author, email: `${author.split(' ')[0]!.toLowerCase()}@example.com` } });
+      const theirs = (n: number, author: string) => ({ ...commit(n, { author }), lost: { name: author, email: `${author.split(' ')[0]!.toLowerCase()}@example.com`, why: 'author' as const } });
       const banner = () => textOf(page.all('.left [role=alert]')[0]);
+      const rows = () => [...dialog().querySelectorAll('section:first-of-type li')].map((l) => [textOf(l.querySelector('.subject')), textOf(l.querySelector('.who'))]);
 
-      it('se c\'è lavoro di altri il push non parte; il dialogo dice di chi, con l\'indirizzo, e vuole una conferma in più', async () => {
-        // Passati da qui e poi tolti: sono di altri lo stesso.
-        amended({ integrated: true, commits: [theirs(9, 'Marco Riva'), theirs(8, 'Sara Conti'), commit(7)], total: { added: 1, replaced: 3, others: 2, own: 1 } });
+      it('se si perde lavoro che qui non c\'è il push non parte; il dialogo dice quali commit e perché, e vuole una conferma in più', async () => {
+        // Passati da qui e poi tolti: si chiede lo stesso.
+        amended({
+          integrated: true, total: { added: 1, replaced: 4, lost: 3 },
+          commits: [theirs(9, 'Marco Riva'), { ...commit(8), lost: { name: 'Sara Conti', email: 'sara@example.com', why: 'committer' } }, { ...commit(7), lost: { name: 'Giulia Leone', email: 'anna@example.com', why: 'unseen' } }, commit(6)],
+        });
         await open();
         await until(() => expect(enabled(top('Push'))).toBe(true));
         expect(textOf(top('Push'))).toBe('Push 1');
         await page.click(top('Push'));
         expect(asked()).toEqual([]);
-        expect(banner()).toContain('ha 2 commit di Marco Riva e Sara Conti che il tuo branch non ha');
+        expect(banner()).toContain('ha 2 commit con lavoro di Marco Riva e Sara Conti e un tuo commit mai passato da questo branch, che il tuo branch non ha');
         await page.click(page.byText('.left button', 'Push forzato…'));
         await page.settle();
-        expect(textOf(dialog())).toMatch(/2 di questi commit sono lavoro di Marco Riva \(marco@example\.com\) e Sara Conti \(sara@example\.com\), e il tuo branch non li ha/);
+        expect(rows()).toEqual([['commit 9', 'Marco Riva'], ['commit 8', 'tuo, riscritto da Sara Conti'], ['commit 7', 'tuo, mai passato da qui'], ['commit 6', 'Giulia Leone']]);
+        expect(textOf(dialog())).toMatch(/3 di questi commit non sono, uguali, nel tuo branch\. C’è lavoro di Marco Riva \(marco@example\.com\) e Sara Conti \(sara@example\.com\)/);
         expect(textOf(dialog())).toContain('Qui il tuo indirizzo è anna@example.com');
-        expect(textOf(dialog())).toContain('2 di altri, 1 tuo');
-        for (const subject of ['commit 9', 'commit 8', 'commit 7']) expect(textOf(dialog())).toContain(subject);
-        const confirm = page.byText('[role=dialog] button', 'Sostituisci 3 commit') as HTMLButtonElement;
+        expect(textOf(dialog())).not.toContain('versione precedente');
+        const confirm = page.byText('[role=dialog] button', 'Sostituisci 4 commit') as HTMLButtonElement;
         expect(confirm.disabled).toBe(true);
         await page.click(dialog().querySelector('input')!);
         expect(confirm.disabled).toBe(false);
       });
 
-      it('i propri commit mai passati da qui: il push spiega, e si sostituiscono solo passando da lì', async () => {
-        amended({ integrated: false, total: { added: 1, replaced: 1, own: 1 } });
+      it('"la versione precedente" si legge solo se lo è; altrimenti sono commit riscritti o tolti qui', async () => {
+        amended();
         await open();
-        await until(() => expect(enabled(top('Push'))).toBe(true));
-        expect(textOf(top('Push'))).toBe('Push 1');
-        await page.click(top('Push'));
-        expect([asked(), banner()]).toEqual([[], expect.stringMatching(/ha un tuo commit che non è mai passato da questo branch/)]);
-        await page.click(page.byText('.left button', 'Push forzato…'));
+        await page.click(top('Push forzato…'));
         await page.settle();
-        expect([dialog().querySelectorAll('input').length, textOf(dialog())]).toEqual([0, expect.stringContaining('tuo, ma mai passato da questo branch')]);
+        expect(textOf(dialog())).toContain('la versione precedente degli stessi commit');
+        await page.click(page.byText('[role=dialog] button', 'Annulla'));
+        amended({ previous: false });
+        await page.click(top('Push forzato…'));
+        await page.settle();
+        expect([textOf(dialog()).includes('versione precedente'), textOf(dialog()).includes('già riscritti o tolti qui')]).toEqual([false, true]);
       });
 
-      it('un commit di un altro indirizzo non si chiama mai "tuo", nemmeno se il branch ha già lo stesso cambiamento', async () => {
-        amended({ integrated: false, commits: [commit(9, { author: 'Marco Riva' }), commit(8)], total: { added: 2, replaced: 2, own: 1 } });
+      it('a chi si è visto togliere i propri commit non si dice mai di buttarli: si leggono, e il push forzato resta possibile', async () => {
+        amended({ integrated: false, commits: [theirs(9, 'Marco Riva')], added: [{ ...commit(5, { subject: 'mio lavoro di ieri' }), unsent: true }], total: { added: 1, replaced: 1, lost: 1 } });
         await open();
         await page.click(top('Push'));
-        expect(banner()).toContain('ha 2 commit che non sono mai passati da questo branch');
-        expect(banner()).not.toMatch(/tuoi? commit/);
-        await page.click(page.byText('.left button', 'Push forzato…'));
-        await page.settle();
-        expect(textOf(dialog())).toContain('1 tuo, 1 di altri con lo stesso cambiamento qui');
+        expect(banner()).toMatch(/non c’è «mio lavoro di ieri», che è solo qui/);
+        expect(banner()).not.toMatch(/reset|nulla/);
+        expect(page.byText('.left button', 'Push forzato…')).toBeTruthy();
       });
 
-      it('se il remoto è stato riscritto e qui non c\'è nulla di nuovo lo si dice, e il push forzato non si propone', async () => {
-        amended({ integrated: false, commits: [theirs(9, 'Marco Riva')], total: { added: 1, replaced: 1, others: 1, unsent: 0 } });
+      it('se il remoto ha già tutto con altri commit lo si dice, e il push forzato non si propone', async () => {
+        amended({ integrated: false, commits: [theirs(9, 'Marco Riva')], total: { added: 1, replaced: 1, lost: 1, unsent: 0 } });
         await open();
         await until(() => expect(enabled(top('Push'))).toBe(true));
         await page.click(top('Push'));
-        expect(banner()).toMatch(/origin\/feature\/x è stato riscritto.*rimasto indietro: ha un commit che qui manca,.*nulla di nuovo da inviare.*git reset --keep origin\/feature\/x/);
+        expect(banner()).toMatch(/ha già tutto ciò che c’è qui, con altri commit.*senza perdere nulla.*git reset --keep origin\/feature\/x/);
         expect(page.all('.left button').some((b) => b.textContent!.includes('forzato'))).toBe(false);
         // Nemmeno se lo si scopre dalla finestra già aperta.
         page.fixture.debugElement.query((d) => d.name === 'app-repo-actions').componentInstance.force();
         await page.settle();
         await page.settle();
-        expect([textOf(dialog()), [...dialog().querySelectorAll('button')].some((b) => b.textContent!.includes('Sostituisci'))]).toEqual([expect.stringContaining('Non c’è nulla di nuovo da inviare'), false]);
+        expect([textOf(dialog()), [...dialog().querySelectorAll('button')].some((b) => b.textContent!.includes('Sostituisci'))]).toEqual([expect.stringContaining('Il remoto ha già tutto'), false]);
       });
 
       it('se nel frattempo il remoto è cambiato lo dice, e per riprovare si ricontrolla tutto', async () => {
@@ -886,7 +889,7 @@ describe('lavorare nella tab di un repository', () => {
         await page.click(page.byText('[role=dialog] button', 'Sostituisci 1 commit'));
         await until(() => expect(textOf(dialog())).toContain('non è più al commit mostrato'));
         expect([...dialog().querySelectorAll('button')].some((b) => b.textContent!.includes('Sostituisci'))).toBe(false);
-        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(8), integrated: false, commits: [theirs(8, 'Marco Riva')], total: { added: 1, replaced: 1, others: 1 } });
+        api.replacedBy.set(REF, { sha: sha(5), remoteSha: sha(8), integrated: false, commits: [theirs(8, 'Marco Riva')], total: { added: 1, replaced: 1, lost: 1 } });
         await page.click(page.byText('[role=dialog] button', 'Fetch e ricontrolla'));
         await until(() => expect(textOf(dialog())).toContain('Marco Riva'));
         expect(asked().map((o) => o.op)).toEqual(['forcePush', 'fetch']);

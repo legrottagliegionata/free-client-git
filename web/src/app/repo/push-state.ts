@@ -8,10 +8,7 @@ const PROTECTED = new Set(['develop', 'master', 'main']);
 export const isShielded = (name: string, integration: string | null): boolean => PROTECTED.has(name) || (integration !== null && shortRef(integration) === name);
 
 export interface PushState {
-  /**
-   * force: tutto ciò che il remoto perderebbe è già stato nel branch, e non è lavoro di altri. Altrimenti premendo si spiega, e non
-   * parte nulla: diverged se qui c'è qualcosa da inviare, rewritten se il remoto è stato riscritto e il branch è solo rimasto indietro.
-   */
+  /** force, diverged e rewritten: si veda standing. Con gli ultimi due premendo si spiega, e non parte nulla. */
   kind: 'push' | 'publish' | 'force' | 'diverged' | 'rewritten';
   label: string; count: number;
   /** Perché non si può premere. */
@@ -54,31 +51,47 @@ export function pushState(status: RepoStatus, info: BranchInfo | undefined, repl
   if (!behind) return known;
   if (shielded) return { ...known, kind: 'force', label: 'Push forzato…', count: 0, why: `Su ${isShielded(target, integration) ? target : branch} il push forzato non è permesso: riporta qui i commit del remoto, oppure sposta i tuoi su un altro branch` };
   if (replaced === null || replaced.sha !== status.head) return { ...known, why: 'Controllo che cosa c’è sul remoto' };
-  if (replaced.total.unsent === 0) return { ...known, kind: 'rewritten', count: 0 };
-  return replaced.integrated && replaced.total.others === 0 ? { ...known, kind: 'force', label: 'Push forzato…', count: 0 } : { ...known, kind: 'diverged' };
+  const kind = standing(replaced);
+  return { ...known, kind, ...(kind === 'force' ? { label: 'Push forzato…' } : {}), count: kind === 'diverged' ? ahead : 0 };
 }
 
-/** Di chi è il lavoro che un push forzato toglierebbe dal remoto. addresses: anche con l'indirizzo, che è ciò da cui si riconosce. */
-export function ownersOf({ commits, total }: Replaced, addresses = false): string {
-  const listed = commits.flatMap((c) => c.lost ?? []);
-  const names = [...new Set(listed.map(({ name, email }) => (addresses && name && email ? `${name} (${email})` : name || email)))];
-  return new Intl.ListFormat('it').format(total.others > listed.length ? [...names, names.length ? 'altri' : 'altre persone'] : names);
+/**
+ * Che cosa si può fare quando il branch e il suo remoto hanno commit diversi. force: tutto ciò che il remoto perderebbe l'utente lo ha già
+ * riscritto o tolto qui; rewritten: il remoto ha già tutto ciò che c'è qui, quindi ci si può allineare senza perdere nulla.
+ */
+export function standing({ integrated, total }: Replaced): 'force' | 'diverged' | 'rewritten' {
+  return integrated && !total.lost ? 'force' : total.unsent ? 'diverged' : 'rewritten';
 }
 
-/** Perché il push non è partito, quando sul remoto ci sono commit che il branch non ha. */
-export function whyNotSent(plan: Replaced, kind: 'diverged' | 'rewritten'): { text: string; command?: string } {
-  const { destination, total: { replaced, others, own } } = plan;
-  if (kind === 'rewritten') {
+const inWords = new Intl.ListFormat('it');
+
+/** Di chi è il lavoro che il branch non ha. addresses: anche con l'indirizzo, che è ciò da cui si riconosce. */
+export function ownersOf({ commits }: Replaced, addresses = false): string {
+  const others = commits.flatMap(({ lost }) => (lost && lost.why !== 'unseen' ? [lost] : []));
+  return inWords.format(new Set(others.map(({ name, email }) => (addresses && name && email ? `${name} (${email})` : name || email))));
+}
+
+const MAX_NAMES = 3;
+/** Perché il push non è partito: che cosa ha il remoto che qui manca, e che cosa c'è solo qui. */
+export function whyNotSent(plan: Replaced): { text: string; command?: string } {
+  const { destination, commits, added, total } = plan;
+  if (standing(plan) === 'rewritten') {
     return {
-      text: `${destination} è stato riscritto e il tuo branch è rimasto indietro: ha ${replaced === 1 ? 'un commit che qui manca' : `${replaced} commit che qui mancano`}, e qui non c’è nulla di nuovo da inviare. Per allinearlo, dal terminale:`,
+      text: `${destination} ha già tutto ciò che c’è qui, con altri commit. Il tuo branch è rimasto indietro: per allinearlo senza perdere nulla, dal terminale:`,
       command: `git reset --keep ${destination}`,
     };
   }
-  const count = others || replaced;
-  const what = others ? `${others === 1 ? 'un commit' : `${others} commit`} di ${ownersOf(plan)} che il tuo branch non ha`
-    : own === replaced ? (replaced === 1 ? 'un tuo commit che non è mai passato da questo branch, forse inviato da un altro computer' : `${replaced} tuoi commit che non sono mai passati da questo branch, forse inviati da un altro computer`)
-    : `${replaced === 1 ? 'un commit che non è mai passato' : `${replaced} commit che non sono mai passati`} da questo branch`;
-  return { text: `${destination} ha ${what}. Il push non è partito: prima ${count === 1 ? 'riportalo nel tuo branch, oppure sostituiscilo apposta' : 'riportali nel tuo branch, oppure sostituiscili apposta'}.` };
+  const unseen = commits.filter((c) => c.lost?.why === 'unseen').length;
+  const others = total.lost - unseen;
+  const parts = [
+    ...(others ? [`${others === 1 ? 'un' : others} commit con lavoro di ${ownersOf(plan) || 'altre persone'}`] : []),
+    ...(unseen ? [unseen === 1 ? 'un tuo commit mai passato da questo branch' : `${unseen} tuoi commit mai passati da questo branch`] : []),
+  ];
+  const there = parts.length ? `ha ${inWords.format(parts)}${parts.length > 1 ? ',' : ''} che il tuo branch non ha` : 'ha già alcuni cambiamenti di qui, con altri commit';
+  const names = added.filter((c) => c.unsent).slice(0, MAX_NAMES).map((c) => `«${c.subject}»`);
+  const more = total.unsent - names.length;
+  const here = `Sul remoto adesso non ${total.unsent === 1 ? 'c’è' : 'ci sono'} ${inWords.format(more ? [...names, `altri ${more}`] : names)}, che ${total.unsent === 1 ? 'è' : 'sono'} solo qui`;
+  return { text: `${destination} ${there}. ${here}. Il push non è partito: prima porta qui i commit del remoto, oppure sostituiscili apposta.` };
 }
 
 export function pullState(status: RepoStatus, info: BranchInfo | undefined): { count: number; why: string | null } {

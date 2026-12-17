@@ -50,14 +50,21 @@ export interface CommitFile { code: string; path: string; old?: string; added: n
 export interface CommitDetail { sha: string; parents: string[]; refs: string[]; author: Signature; committer: Signature; body: string; files: CommitFile[] }
 export interface DiffView { digest: string; binary: boolean; truncated: boolean; hunkable: boolean; // hunkable: i blocchi si possono mettere in stage uno a uno
   header: string; hunks: { header: string; lines: string[] }[] }
+/**
+ * Perché un commit del remoto si sostituisce solo con una conferma. author: lo ha scritto un altro; committer: è dell'utente, ma un altro
+ * lo ha riscritto; unseen: è dell'utente, ma non è mai stato nel branch locale. name ed email: di chi è il lavoro.
+ */
+export interface Lost { name: string; email: string; why: 'author' | 'committer' | 'unseen' }
 /** Che cosa cambierebbe sul remoto con un push del branch, secondo l'ultimo fetch. commits: quelli che un push forzato toglierebbe. */
 export interface Replaced {
   remoteSha: string;
   integrated: boolean;                           // tutti quei commit sono già stati nel branch locale
-  commits: (Commit & { lost?: { name: string; email: string } })[]; // lost: di chi è il lavoro che si perderebbe, se non è dell'utente
-  sha: string; added: Commit[];                  // il branch locale, e i suoi commit che il remoto non ha
-  /** Gli elenchi hanno al massimo 100 voci. others: quelli con lost; own: gli altri scritti dall'utente; unsent: tra gli added, quelli che il remoto non ha mai avuto. */
-  total: { added: number; replaced: number; others: number; own: number; unsent: number };
+  previous: boolean;                             // sono la versione precedente di commit che il branch ha ancora
+  commits: (Commit & { lost?: Lost })[];
+  sha: string;                                   // il branch locale, e i suoi commit che il remoto non ha
+  added: (Commit & { unsent?: true })[];         // unsent: il remoto non ha nemmeno un commit con lo stesso cambiamento
+  /** Gli elenchi hanno al massimo 100 voci. */
+  total: { added: number; replaced: number; lost: number; unsent: number };
   you: string | null;                            // l'indirizzo dell'utente in questo repository
   destination: string;                           // dove andrebbe il push: "origin/x"
 }

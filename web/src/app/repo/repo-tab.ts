@@ -104,7 +104,7 @@ export class RepoTab {
     const [status, plan] = [this.status(), this.view().outgoing.value()];
     if (!status || !plan || this.explained() !== this.situation()) return null;
     const { kind } = pushState(status, this.branch(), plan);
-    return kind === 'diverged' || kind === 'rewritten' ? whyNotSent(plan, kind) : null;
+    return kind === 'diverged' || kind === 'rewritten' ? whyNotSent(plan) : null;
   });
   /** Di che cosa serve sapere i commit: solo se c'è da scegliere o da confermare. */
   private readonly toSend = computed(() => {

@@ -241,6 +241,7 @@ const SCENES = [
   { name: 'push-diverged', server: 'graph', run: async (page) => { await work(page, 'divergente'); await button(page, 'app-repo-actions', 'Push'); await page.until(() => document.querySelector('.strangers')); } },
   { name: 'push-rewritten', server: 'graph', run: rewritten },
   { name: 'push-rewritten-dark', server: 'graph', dark: true, run: rewritten },
+  { name: 'push-removed', server: 'graph', run: async (page) => { await work(page, 'tolto-da-altri'); await button(page, 'app-repo-actions', 'Push'); await page.until(() => document.querySelector('.strangers')); await settled(page); } },
   { name: 'force-push', server: 'graph', run: (page) => forcing(page, 'corretto-dopo-il-push') },
   { name: 'force-push-dark', server: 'graph', dark: true, run: (page) => forcing(page, 'corretto-dopo-il-push') },
   { name: 'force-push-others', server: 'graph', run: (page) => forcing(page, 'divergente') },
