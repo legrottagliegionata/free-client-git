@@ -1,6 +1,7 @@
 import type { RepoId } from '../../../../shared/api';
 import type { UiChange } from './api';
 import { FILTERS, type RepoFilter } from './repos';
+import { COLORS } from './workspace-mark';
 
 export type Tab = 'overview' | RepoId;
 
@@ -20,6 +21,7 @@ export interface WorkspaceUi {
 export interface UiState {
   active: string | null;                        // workspace
   sidebar: boolean;
+  colors: ReadonlyMap<string, number>;          // workspace -> colore
   workspaces: ReadonlyMap<string, WorkspaceUi>;
 }
 
@@ -48,15 +50,17 @@ function parseWorkspaceUi(value: unknown): WorkspaceUi {
 export function parseUi(raw: unknown): UiState {
   const state = isRecord(raw) ? raw : {};
   const workspaces = isRecord(state['workspaces']) ? Object.entries(state['workspaces']) : [];
+  const colors = isRecord(state['colors']) ? Object.entries(state['colors']) : [];
   return {
     active: typeof state['active'] === 'string' ? state['active'] : null,
     sidebar: state['sidebar'] !== false,
+    colors: new Map(colors.filter((e): e is [string, number] => Number.isInteger(e[1]) && (e[1] as number) >= 0 && (e[1] as number) < COLORS)),
     workspaces: new Map(workspaces.map(([id, value]) => [id, parseWorkspaceUi(value)])),
   };
 }
 
-/** Da mandare al server: solo i workspace cambiati qui, più le voci generali se sono cambiate. */
-export function uiChange(state: UiState, changed: ReadonlySet<string>, general: boolean): UiChange {
+/** Da mandare al server: solo i workspace cambiati qui, più le voci generali e i colori se sono cambiati. */
+export function uiChange(state: UiState, changed: ReadonlySet<string>, general: boolean, colors: boolean): UiChange {
   const workspaces = Object.fromEntries([...changed].flatMap((id) => { const ui = state.workspaces.get(id); return ui ? [[id, ui]] : []; }));
-  return { ...(general ? { active: state.active, sidebar: state.sidebar } : {}), ...(changed.size ? { workspaces } : {}) };
+  return { ...(general ? { active: state.active, sidebar: state.sidebar } : {}), ...(colors ? { colors: Object.fromEntries(state.colors) } : {}), ...(changed.size ? { workspaces } : {}) };
 }

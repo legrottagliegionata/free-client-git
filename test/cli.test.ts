@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openWindow } from '../server/desktop';
-import { launch, shellEnvironment, type Launched } from '../server/launch';
+import { saveInstance, stopRunning, verifyRequest } from '../server/instance';
+import { launch, shellEnvironment, usualPorts, type Launched } from '../server/launch';
 import { createLifetime, createPresence } from '../server/lifetime';
 
 const IS_MAC = process.platform === 'darwin';
@@ -18,6 +19,8 @@ const MINUTE = 60_000;
 
 let base: string;
 let cli: string;
+let updated: string;
+let firstPort: number;
 let home: string;
 let opened: string;
 let env: Record<string, string>;
@@ -45,11 +48,18 @@ async function until<T>(check: () => T | Promise<T>, ms = 10_000): Promise<NonNu
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const lines = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
-const state = (): { port: number; pid?: number; secret?: string } | null => {
+const state = (): { port?: number; pid?: number; secret?: string; usual?: number } | null => {
   try { return JSON.parse(readFileSync(join(home, 'server.json'), 'utf8')); } catch { return null; }
 };
 /** Il server attivo secondo il file di stato; il suo processo si chiude alla fine del test. */
-const running = () => { const s = state(); if (s?.pid === undefined || !alive(s.pid)) return null; pids.add(s.pid); return s as { port: number; pid: number; secret: string }; };
+const running = () => {
+  const s = state();
+  if (s?.pid === undefined || !alive(s.pid)) return null;
+  pids.add(s.pid);
+  // Le porte di tutti i giorni sono di chi usa GitWorkspaces, non dei test.
+  if (s.port! >= 4810 && s.port! < 4830) throw new Error(`un test ascolta sulla porta ${s.port}`);
+  return s as { port: number; pid: number; secret: string; usual?: number };
+};
 
 function freePort(): Promise<number> {
   return new Promise((ok) => {
@@ -73,16 +83,53 @@ function start(args: string[], over: Record<string, string> = {}, entry = cli): 
   return { child, out: () => out, err: () => err, code: new Promise((ok) => child.on('close', (code) => ok(code))) };
 }
 
+/** L'ennesimo indirizzo aperto. Il browser è un processo a sé: può scriverlo quando il comando è già finito. */
+const openedUrl = (n: number) => until(() => lines(opened)[n]);
+
 const session = async (url: string) => {
   const { origin, hash } = new URL(url);
   const reply = await fetch(`${origin}/api/session`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: hash.slice(3) }) });
   return { status: reply.status, body: await reply.json() as { token: string; folder?: string } };
 };
 
+/** Un repository con una modifica in stage e un hook che dura finché non compare il file "basta". */
+async function slowRepo(): Promise<string> {
+  const repo = join(home, '..', 'repo');
+  mkdirSync(repo);
+  const git = (...args: string[]) => new Promise<void>((ok, ko) => execFile('git', args, { cwd: repo, env }, (error) => (error ? ko(error) : ok())));
+  await git('init', '--initial-branch', 'main');
+  await git('config', 'user.name', 'Prova');
+  await git('config', 'user.email', 'prova@example.com');
+  await git('config', 'commit.gpgsign', 'false');
+  script(join(repo, '.git', 'hooks', 'pre-commit'), `echo $$ > "${repo}.hook"; while [ ! -e "${repo}.basta" ]; do sleep 0.1; done`);
+  writeFileSync(join(repo, 'a.txt'), 'a');
+  await git('add', '-A');
+  mkdirSync(home);
+  writeFileSync(join(home, 'workspaces.json'), JSON.stringify({ version: 1, workspaces: [{ id: 'w1', name: 'prova', roots: [], extra: [repo] }] }));
+  return repo;
+}
+
+/** Chiede il commit e aspetta che l'hook sia in corso. */
+async function slowCommit(url: string, repo: string): Promise<{ token: string; hook: number; reply: Promise<string> }> {
+  const { token } = (await session(url)).body;
+  const headers = { 'x-gitworkspaces-token': token, 'content-type': 'application/json' };
+  const { origin } = new URL(url);
+  const [info] = await (await fetch(`${origin}/api/repos?ws=w1`, { headers })).json() as { id: string }[];
+  const reply = fetch(`${origin}/api/run`, { method: 'POST', headers, body: JSON.stringify({ ws: 'w1', repo: info!.id, operation: { op: 'commit', message: 'prova', amend: false } }) })
+    .then((r) => r.text()).catch(() => '');
+  return { token, hook: Number(await until(() => lines(`${repo}.hook`)[0])), reply };
+}
+
+const bundle = (outfile: string, id: string) => build({
+  absWorkingDir: root, entryPoints: ['server/cli.ts'], outfile, bundle: true, format: 'esm', platform: 'node', target: 'node22', logLevel: 'error', define: { BUILD_ID: JSON.stringify(id) },
+});
+
 beforeAll(async () => {
   base = realpathSync(mkdtempSync(join(tmpdir(), 'gitworkspaces-cli-')));
   cli = join(base, 'dist', 'cli.js');
-  await build({ absWorkingDir: root, entryPoints: ['server/cli.ts'], outfile: cli, bundle: true, format: 'esm', platform: 'node', target: 'node22', logLevel: 'error' });
+  updated = join(base, 'dist', 'cli-aggiornato.js');
+  await bundle(cli, '1.2.3+una');
+  await bundle(updated, '1.2.3+altra');
   writeFileSync(join(base, 'package.json'), '{"type":"module","version":"1.2.3"}');
   mkdirSync(join(base, 'dist', 'web'));
   writeFileSync(join(base, 'dist', 'web', 'index.html'), '<!doctype html><title>prova</title>');
@@ -91,13 +138,14 @@ beforeAll(async () => {
   // Al posto del browser: annota l'indirizzo.
   script(join(base, 'bin', 'browser'), 'printf \'%s\\n\' "$1" >> "$TEST_OPENED"');
   // Al posto degli avvisi e delle finestre di sistema: annota gli argomenti dopo il programma AppleScript.
-  script(join(base, 'bin', 'osascript'), 'for last; do :; done; printf \'%s\\n\' "$last" >> "$TEST_ALERTS"');
+  script(join(base, 'bin', 'osascript'), 'while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done; [ $# -gt 0 ] && shift && printf \'%s\\n\' "$@" >> "$TEST_ALERTS"');
   // Al posto della shell dell'utente: nessun profilo vero.
   script(join(base, 'bin', 'shell'), 'exec /bin/sh -c "$2"');
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   saved = { ...process.env };
+  firstPort = await freePort();
   const own = mkdtempSync(join(base, 'caso-'));
   home = join(own, 'configurazione');
   opened = join(own, 'aperti');
@@ -105,14 +153,15 @@ beforeEach(() => {
     PATH: [join(base, 'bin'), dirname(process.execPath), '/usr/bin', '/bin', '/usr/sbin', '/sbin', process.env.PATH ?? ''].join(delimiter),
     HOME: own, TMPDIR: tmpdir(), SHELL: join(base, 'bin', 'shell'), GIT_CONFIG_GLOBAL: join(own, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
     GITWORKSPACES_HOME: home, GITWORKSPACES_APPS: join(own, 'App'), GITWORKSPACES_BROWSER: join(base, 'bin', 'browser'),
-    TEST_OPENED: opened, TEST_ALERTS: join(own, 'avvisi'),
+    GITWORKSPACES_PORT: String(firstPort), TEST_OPENED: opened, TEST_ALERTS: join(own, 'avvisi'),
   };
   if (IS_WINDOWS) env = { ...process.env as Record<string, string>, ...env, PATH: process.env.PATH! };
 });
 
 afterEach(async () => {
   vi.useRealTimers();
-  running();
+  const last = state()?.pid;
+  if (last !== undefined && last !== process.pid) pids.add(last);
   for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   children.clear();
   for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* già chiuso */ } }
@@ -127,7 +176,7 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
   it('la finestra si apre su http://127.0.0.1, mai su localhost', async () => {
     const port = await freePort();
     const first = start(['--port', String(port)]);
-    const url = await until(() => lines(opened)[0]);
+    const url = await openedUrl(0);
     expect(url).toMatch(new RegExp(`^http://127\\.0\\.0\\.1:${port}/#c=[0-9a-f]{32}$`));
     expect((await session(url)).status).toBe(200);
     // Nel terminale non resta scritto un codice che nessuno deve usare.
@@ -141,8 +190,8 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
     await until(() => lines(opened).length === 1);
     const second = start([]);
     expect(await second.code).toBe(0);
-    const urls = lines(opened);
-    expect(urls.length).toBe(2);
+    const urls = [await openedUrl(0), await openedUrl(1)];
+    expect(lines(opened).length).toBe(2);
     expect(new URL(urls[1]!).port).toBe(String(server.port));
     expect(urls[1]).not.toBe(urls[0]);
     expect((await session(urls[1]!)).status).toBe(200);
@@ -170,12 +219,16 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
   });
 
   it('se la 4810 è occupata da un altro programma usa la successiva', async () => {
-    const other = await busy(4810);
+    // Le porte vere si controllano senza aprirle; il passaggio alla successiva si prova altrove.
+    delete process.env.GITWORKSPACES_PORT;
+    expect([...usualPorts(null)]).toEqual(Array.from({ length: 20 }, (_, n) => 4810 + n));
+    expect([...usualPorts(4812)].slice(0, 3)).toEqual([4812, 4810, 4811]);
+    const other = await busy(firstPort);
     try {
       start([]);
       const server = await until(running);
-      expect(server.port).toBeGreaterThan(4810);
-      expect(server.port).toBeLessThan(4830);
+      expect(server.port).toBeGreaterThan(firstPort);
+      expect(server.port).toBeLessThan(firstPort + 20);
     } finally { other.server.close(); }
   });
 
@@ -189,16 +242,47 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
   });
 
   it('a un nuovo avvio riprende porta e token, così una finestra rimasta aperta si ricollega', async () => {
-    const port = await freePort();
-    const first = start(['--port', String(port)]);
-    const { token } = (await session((await until(() => lines(opened)[0])))).body;
+    const other = await busy(firstPort);
+    const first = start([]);
+    const { port } = await until(running);
+    expect(port).not.toBe(firstPort);
+    const { token } = (await session(await openedUrl(0))).body;
     first.child.kill('SIGINT');
     expect(await first.code).toBe(0);
-    expect(state()).toEqual({ port });
+    expect(state()).toEqual({ usual: port });
+    await new Promise((ok) => other.server.close(ok));
     start([]);
     expect((await until(running)).port).toBe(port);
     expect((await fetch(`http://127.0.0.1:${port}/api/ping`, { headers: { 'x-gitworkspaces-token': token } })).status).toBe(200);
   });
+
+  it('una porta data con --port vale solo per quell\'avvio', async () => {
+    const stop = async (run: Run) => { run.child.kill('SIGINT'); expect(await run.code).toBe(0); };
+    const special = await freePort();
+    const first = start(['--port', String(special)]);
+    expect((await until(running)).port).toBe(special);
+    await stop(first);
+    const second = start([]);
+    expect((await until(running)).port).toBe(firstPort);
+    await stop(second);
+    const third = start(['--port', String(special)]);
+    expect((await until(running)).port).toBe(special);
+    await stop(third);
+    expect(state()).toEqual({ usual: firstPort });
+  });
+
+  it('se il server attivo non risponde ne avvia un altro e lo scrive', async () => {
+    start([]);
+    const stuck = await until(running);
+    process.kill(stuck.pid, 'SIGSTOP');
+    const second = start([]);
+    const fresh = await until(() => { const s = running(); return s && s.pid !== stuck.pid ? s : null; }, 25_000);
+    expect(fresh.port).not.toBe(stuck.port);
+    expect(second.err()).toContain(`porta ${stuck.port}`);
+    expect(second.err()).toContain('non risponde');
+    expect(second.err().trim().split('\n').length).toBe(1);
+    expect(second.err()).not.toContain(stuck.secret);
+  }, 40_000);
 
   it('un file di stato rimasto non manda a un altro programma né il segreto né la finestra', async () => {
     const received: string[] = [];
@@ -214,7 +298,7 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
     writeFileSync(join(home, 'server.json'), JSON.stringify({ port, pid: process.pid, secret }));
     try {
       start([]);
-      const url = await until(() => lines(opened)[0]);
+      const url = await openedUrl(0);
       expect(Number(new URL(url).port)).not.toBe(port);
       expect(received.length).toBe(1);
       expect(received[0]).not.toContain(secret);
@@ -226,11 +310,11 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
     mkdirSync(join(base, 'i miei progetti à'), { recursive: true });
     const path = join(base, 'i miei progetti à');
     start(['i miei progetti à', '--port', String(await freePort())]);
-    const first = await until(() => lines(opened)[0]);
+    const first = await openedUrl(0);
     expect(first).not.toContain('progetti');
     expect((await session(first)).body.folder).toBe(path);
     expect(await start([path]).code).toBe(0);
-    expect((await session(lines(opened)[1]!)).body.folder).toBe(path);
+    expect((await session(await openedUrl(1))).body.folder).toBe(path);
 
     const wrong = start(['non-esiste']);
     expect(await wrong.code).toBe(1);
@@ -245,34 +329,87 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
   });
 
   it('Ctrl+C interrompe le operazioni in corso e chiude senza lasciare processi', async () => {
-    const repo = join(home, '..', 'repo');
-    mkdirSync(repo);
-    const git = (...args: string[]) => new Promise<void>((ok, ko) => execFile('git', args, { cwd: repo, env }, (error) => (error ? ko(error) : ok())));
-    await git('init', '--initial-branch', 'main');
-    await git('config', 'user.name', 'Prova');
-    await git('config', 'user.email', 'prova@example.com');
-    await git('config', 'commit.gpgsign', 'false');
-    const mark = join(home, '..', 'hook');
-    script(join(repo, '.git', 'hooks', 'pre-commit'), `echo $$ > "${mark}"; sleep 60`);
-    writeFileSync(join(repo, 'a.txt'), 'a');
-    await git('add', '-A');
-    mkdirSync(home);
-    writeFileSync(join(home, 'workspaces.json'), JSON.stringify({ version: 1, workspaces: [{ id: 'w1', name: 'prova', roots: [], extra: [repo] }] }));
-
+    const repo = await slowRepo();
     const run = start(['--port', String(await freePort())]);
-    const url = await until(() => lines(opened)[0]);
-    const headers = { 'x-gitworkspaces-token': (await session(url)).body.token, 'content-type': 'application/json' };
-    const { origin } = new URL(url);
-    const [info] = await (await fetch(`${origin}/api/repos?ws=w1`, { headers })).json() as { id: string }[];
-    const commit = fetch(`${origin}/api/run`, { method: 'POST', headers, body: JSON.stringify({ ws: 'w1', repo: info!.id, operation: { op: 'commit', message: 'prova', amend: false } }) })
-      .then((r) => r.text()).catch(() => '');
-    const hook = Number(await until(() => lines(mark)[0]));
+    const url = await openedUrl(0);
+    const { hook, reply: commit } = await slowCommit(url, repo);
     run.child.kill('SIGINT');
     expect(await run.code).toBe(0);
     expect(alive(hook)).toBe(false);
     expect(run.err()).toBe('');
     await commit;
   }, 20_000);
+
+  it('dopo un aggiornamento la versione nuova prende il posto di quella attiva, sulla stessa porta e con lo stesso token', async () => {
+    const old = start(['--port', String(await freePort())]);
+    const { port, pid } = await until(running);
+    const { token } = (await session(await openedUrl(0))).body;
+    // Più avvii insieme: uno solo prende il posto, gli altri lo riusano.
+    const fresh = Array.from({ length: 4 }, () => start([], {}, updated));
+    expect(await old.code).toBe(0);
+    expect(old.out()).toContain('versione aggiornata');
+    expect(old.err()).toBe('');
+    await until(() => lines(opened).length === 5, 20_000);
+    await until(() => fresh.filter((r) => r.child.exitCode === 0).length === 3);
+    const now = running()!;
+    expect(now.pid).not.toBe(pid);
+    expect(new Set(lines(opened).map((url) => new URL(url).port))).toEqual(new Set([String(port)]));
+    expect((await fetch(`http://127.0.0.1:${port}/api/ping`, { headers: { 'x-gitworkspaces-token': token } })).status).toBe(200);
+    for (const url of lines(opened).slice(1)) expect((await session(url)).status).toBe(200);
+    expect(fresh.map((r) => r.err())).toEqual(['', '', '', '']);
+    // La porta l'aveva scelta --port: al prossimo avvio vale di nuovo quella di sempre.
+    expect(now.usual).toBeUndefined();
+  }, 40_000);
+
+  it('con un\'operazione in corso l\'aggiornamento aspetta, e lo si dice', async () => {
+    const repo = await slowRepo();
+    const old = start([]);
+    const server = await until(running);
+    const { reply } = await slowCommit(await openedUrl(0), repo);
+    const second = start([], {}, updated);
+    expect(await second.code).toBe(0);
+    expect(second.out()).toContain('prossimo avvio');
+    expect(running()).toEqual(server);
+    expect((await session(await openedUrl(1))).status).toBe(200);
+    writeFileSync(`${repo}.basta`, '');
+    expect(await reply).toContain('"ok":true');
+    start([], {}, updated);
+    expect(await old.code).toBe(0);
+    expect((await until(running)).port).toBe(server.port);
+  }, 20_000);
+
+  it('la versione nuova aspetta che quella vecchia abbia liberato la porta', async () => {
+    Object.assign(process.env, env);
+    const secret = 'd'.repeat(64);
+    const steps: string[] = [];
+    // Un server che risponde subito e poi ci mette un po' a chiudersi.
+    const slow = createHttpServer((req, res) => {
+      let text = '';
+      req.on('data', (d) => { text += d; });
+      req.on('end', () => {
+        res.end(JSON.stringify(verifyRequest(secret, JSON.parse(text))!({ stopped: true })));
+        setTimeout(() => slow.close(() => { steps.push('porta libera'); writeFileSync(join(home, 'server.json'), '{}'); }), 400);
+        res.on('close', () => slow.closeIdleConnections());
+      });
+    });
+    await new Promise<void>((ok) => slow.listen(0, '127.0.0.1', ok));
+    const instance = { port: (slow.address() as { port: number }).port, pid: process.pid, secret };
+    await saveInstance(instance);
+    expect(await stopRunning(instance)).toBe(true);
+    steps.push('si parte');
+    expect(steps).toEqual(['porta libera', 'si parte']);
+  });
+
+  it('se la versione nuova non può partire quella attiva resta', async () => {
+    start([]);
+    const server = await until(running);
+    const bin = join(home, '..', 'bin');
+    script(join(bin, 'git'), 'echo "git version 2.20.1"');
+    const second = start([], { PATH: bin }, updated);
+    expect(await second.code).toBe(1);
+    expect(second.err()).toContain('2.20.1');
+    expect(running()).toEqual(server);
+  });
 
   it.each([
     ['assente', null, 'git non si trova'],
@@ -331,7 +468,7 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
 describe.skipIf(IS_WINDOWS)('token --regenerate', () => {
   it('cambia il token anche al server attivo: quello vecchio non vale più', async () => {
     start(['--port', String(await freePort())]);
-    const url = await until(() => lines(opened)[0]);
+    const url = await openedUrl(0);
     const old = (await session(url)).body.token;
     const { origin } = new URL(url);
     const ping = async (token: string) => (await fetch(`${origin}/api/ping`, { headers: { 'x-gitworkspaces-token': token } })).status;
@@ -340,7 +477,7 @@ describe.skipIf(IS_WINDOWS)('token --regenerate', () => {
     await events.text(); // la connessione aperta con il vecchio token si chiude
     expect(await ping(old)).toBe(401);
     expect(await start([]).code).toBe(0);
-    const fresh = (await session(lines(opened)[1]!)).body.token;
+    const fresh = (await session(await openedUrl(1))).body.token;
     expect(fresh).not.toBe(old);
     expect(await ping(fresh)).toBe(200);
     expect(readFileSync(join(home, 'token'), 'utf8').trim()).toBe(fresh);
@@ -439,7 +576,7 @@ describe('ciclo di vita', () => {
     const begin = async (icon: boolean) => {
       vi.useRealTimers();
       Object.assign(process.env, env);
-      const started = await launch({ port: await freePort(), icon, webDir: join(base, 'dist', 'web'), times });
+      const started = await launch({ build: 'prova', icon, webDir: join(base, 'dist', 'web'), times });
       if (!started.server) throw new Error('atteso un server nuovo');
       return started as Launched & { server: NonNullable<Launched['server']> };
     };
@@ -447,7 +584,7 @@ describe('ciclo di vita', () => {
     it('dall\'icona si spegne da solo e lascia solo la porta nel file di stato', async () => {
       const { server, port } = await begin(true);
       await server.closed;
-      expect(state()).toEqual({ port });
+      expect(state()).toEqual({ usual: port });
       await expect(fetch(`http://127.0.0.1:${port}/`)).rejects.toThrow();
     });
 
@@ -462,12 +599,19 @@ describe('ciclo di vita', () => {
 
 describe('shellEnvironment', () => {
   const shell = (text: string) => script(join(home, '..', 'shell di prova'), text);
+  let written: string[];
+  beforeEach(() => {
+    written = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation((text) => { written.push(String(text)); return true; });
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
 
   it.skipIf(IS_WINDOWS)('legge PATH anche se il profilo della shell stampa altro testo, e dopo 5 s rinuncia', async () => {
     process.env.SOLO_QUI = 'processo';
     process.env.PATH = '/usr/bin:/bin';
     const noisy = shell('echo "Benvenuto {} PATH=/sbagliato"; echo rumore >&2; export PATH="/opt/à b/bin:$PATH"; export RIGHE="uno\ndue"; unset SOLO_QUI; export SSH_AUTH_SOCK=/tmp/agente; export GITWORKSPACES_HOME=/altrove; /bin/sh -c "$2"; echo "}arrivederci"');
     const found = await shellEnvironment(noisy);
+    await pause(300); // la shell si chiude dopo la risposta
     expect(found).toMatchObject({ PATH: '/opt/à b/bin:/usr/bin:/bin', RIGHE: 'uno\ndue', SSH_AUTH_SOCK: '/tmp/agente', SOLO_QUI: 'processo' });
     expect(found.SHLVL).toBe(process.env.SHLVL);
     expect(found.PWD).toBe(process.env.PWD);
@@ -475,16 +619,22 @@ describe('shellEnvironment', () => {
 
     const mark = join(home, '..', 'pid');
     const stuck = shell(`trap '' TERM; echo $$ > "${mark}"; sleep 60 & wait; sleep 60`);
+    expect(written).toEqual([]);
     const begun = Date.now();
     expect(await shellEnvironment(stuck)).toEqual({ ...process.env });
     expect(Date.now() - begun).toBeGreaterThan(4_500);
     expect(Date.now() - begun).toBeLessThan(6_500);
     await until(() => !alive(Number(lines(mark)[0])));
+    expect(written.length).toBe(1);
+    expect(written[0]).toContain('non ha risposto in 5 s');
+    for (const value of [process.env.PATH!, 'processo', stuck]) expect(written[0]).not.toContain(value);
   }, 15_000);
 
   it('una shell che non esiste o che fallisce lascia l\'ambiente com\'è', async () => {
     expect(await shellEnvironment(join(home, 'nessuna'))).toEqual({ ...process.env });
     if (!IS_WINDOWS) expect(await shellEnvironment(shell('exit 3'))).toEqual({ ...process.env });
+    expect(written.length).toBe(IS_WINDOWS ? 0 : 2);
+    for (const line of written) expect(line).toContain('ambiente ridotto');
   });
 });
 
@@ -638,9 +788,19 @@ describe.runIf(IS_MAC)('icona', () => {
     env.SHELL = script(join(base, 'bin', 'shell-git-vecchio'), `export PATH="${join(home, '..', 'vecchio')}:$PATH"; exec /bin/sh -c "$2"`);
     script(join(home, '..', 'vecchio', 'git'), 'echo "git version 2.20.1"');
     expect((await doubleClick()).code).toBe(0);
-    await until(() => alerts().length);
+    await until(() => alerts().length > 1);
     expect(alerts().join(' ')).toContain('2.20.1');
     expect(lines(opened)).toEqual([]);
+  }, 20_000);
+
+  it('dall\'icona un aggiornamento rimandato si vede in una finestra', async () => {
+    const repo = await slowRepo();
+    start([]);
+    await slowCommit(await openedUrl(0), repo);
+    expect(await start(['--background'], {}, updated).code).toBe(0);
+    await until(() => alerts().length > 1);
+    expect(alerts().join(' ')).toContain('prossimo avvio');
+    await openedUrl(1);
   }, 20_000);
 });
 
@@ -658,7 +818,12 @@ describe('pacchetto', () => {
   it('si installa senza rete in una cartella con spazi e si avvia', async () => {
     const place = join(base, 'cartella con spazi');
     mkdirSync(place);
-    await run(process.env.npm_execpath?.includes('pnpm') ? process.env.npm_execpath : 'pnpm', ['pack', '--pack-destination', place], { cwd: root, env: process.env });
+    // La build avviene in una copia: dist/ del progetto può essere in uso. Le dipendenze si leggono e basta.
+    const copy = join(base, 'copia');
+    const skipped = new Set(['node_modules', 'dist', '.git', '.angular', '.superpowers']);
+    cpSync(root, copy, { recursive: true, filter: (path) => !skipped.has(relative(root, path)) });
+    symlinkSync(join(root, 'node_modules'), join(copy, 'node_modules'), 'junction');
+    await run(process.env.npm_execpath?.includes('pnpm') ? process.env.npm_execpath : 'pnpm', ['pack', '--pack-destination', place], { cwd: copy, env: process.env });
     const [archive, ...others] = readdirSync(place);
     expect([archive, others]).toEqual(['gitworkspaces-0.0.1.tgz', []]);
 
@@ -676,6 +841,7 @@ describe('pacchetto', () => {
     // Le licenze di ciò che è compilato dentro l'interfaccia.
     const licenses = readFileSync(join(installed, 'dist', 'web', '3rdpartylicenses.txt'), 'utf8');
     for (const name of ['@angular/core', '@angular/cdk', 'rxjs']) expect(licenses).toContain(`Package: ${name}\n`);
+    expect(readFileSync(join(installed, 'dist', 'cli.js'), 'utf8')).toMatch(/"0\.0\.1\+[0-9a-f]{12}"/);
     const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
     expect([manifest.private, manifest.dependencies]).toEqual([true, {}]);
 

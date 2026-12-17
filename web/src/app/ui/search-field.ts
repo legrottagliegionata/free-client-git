@@ -1,16 +1,17 @@
 import { Component, ElementRef, input, model, viewChild } from '@angular/core';
+import { Hint } from './hint';
 import { Icon } from './icon';
 
 /** Campo di ricerca o di filtro. Il contenitore ne decide la larghezza. */
 @Component({
   selector: 'app-search-field',
-  imports: [Icon],
+  imports: [Hint, Icon],
   template: `
     <app-icon name="search" />
     <input type="search" autocomplete="off" spellcheck="false" [placeholder]="placeholder()" [attr.aria-label]="label()" [value]="value()"
       #field (input)="value.set(field.value)">
     @if (value()) {
-      <button type="button" class="button bare small" aria-label="Svuota la ricerca" (click)="clear()"><app-icon class="small" name="x" /></button>
+      <button type="button" class="button bare small" aria-label="Svuota la ricerca" appHint="Svuota la ricerca" (click)="clear()"><app-icon class="small" name="x" /></button>
     } @else if (shortcut()) { <kbd aria-hidden="true">{{ shortcut() }}</kbd> }
   `,
   styles: `

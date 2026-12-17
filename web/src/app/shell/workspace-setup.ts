@@ -4,7 +4,9 @@ import type { Workspace } from '../../../../shared/api';
 import { Api } from '../core/api';
 import { Store } from '../core/store';
 import { isAbsolutePath } from '../core/workspace-edit';
+import { assignColors } from '../core/workspace-mark';
 import { Badge } from '../ui/badge';
+import { Busy } from '../ui/busy';
 import { Empty } from '../ui/empty';
 import { Icon } from '../ui/icon';
 import { ChooseFolder } from './choose-folder';
@@ -23,7 +25,7 @@ const comparable = (folder: string) => folder.replace(/[\\/]+/g, '/').toLowerCas
 /** Propone un workspace per ogni sottocartella con almeno due repository, e la cartella stessa se li contiene direttamente. È la prima schermata, e il dialogo del pulsante +. */
 @Component({
   selector: 'app-workspace-setup',
-  imports: [Badge, ChooseFolder, Empty, Icon, WorkspaceMark],
+  imports: [Badge, Busy, ChooseFolder, Empty, Icon, WorkspaceMark],
   template: `
     <header [class.dialog-head]="dialog">
       <div>
@@ -36,21 +38,21 @@ const comparable = (folder: string) => folder.replace(/[\\/]+/g, '/').toLowerCas
         <input class="field" name="folder" aria-label="Cartella dei progetti" placeholder="/Users/nome/progetti" autocomplete="off" spellcheck="false" [value]="searched()"
           [attr.aria-invalid]="error() ? true : null" aria-describedby="setup-message" #folder>
         <app-choose-folder (chosen)="search($event)" (failed)="error.set($event)" />
-        <button type="submit" class="button" [class.primary]="!proposals()?.length" [disabled]="busy()"><app-icon [name]="busy() ? 'wait' : 'search'" />Cerca</button>
+        <button type="submit" class="button" [class.primary]="!proposals()?.length" [appBusy]="busy() === 'search'" [disabled]="busy() === 'create'"><app-icon name="search" />Cerca</button>
       </form>
-      <p id="setup-message" role="status" [class.error]="error()">{{ error() ?? (busy() ? 'Ricerca dei repository…' : empty() ? 'Qui ci sono meno di due repository. Se hai indicato un solo progetto, prova con la cartella che lo contiene.' : '') }}</p>
+      <p id="setup-message" role="status" [class.error]="error()">{{ error() ?? (busy() === 'search' ? 'Ricerca dei repository…' : empty() ? 'Qui ci sono meno di due repository. Se hai indicato un solo progetto, prova con la cartella che lo contiene.' : '') }}</p>
       @if (empty() && parent(); as above) { <p><button type="button" class="button above" (click)="search(above)"><app-icon name="folder" />Cerca in {{ above }}</button></p> }
       @if (proposals()?.length) {
         <ul class="card">
           @for (item of proposals(); track item.ws.id) {
             <li [class.off]="!item.chosen">
               <input type="checkbox" [checked]="item.chosen" [disabled]="item.known !== null" [attr.aria-label]="'Crea ' + item.ws.name" (change)="change(item, { chosen: !item.chosen })">
-              <app-workspace-mark class="large" [workspace]="{ id: item.look.id, name: item.name || item.look.name }" />
+              <app-workspace-mark class="large" [workspace]="{ id: item.look.id, name: item.name || item.look.name }" [color]="colors().get(item.look.id)" />
               <span class="what">
                 <input class="field" name="name" [value]="item.name" [disabled]="!item.chosen" [attr.aria-label]="'Nome del workspace per ' + item.ws.roots[0]" #name (input)="change(item, { name: name.value })">
                 <span class="path">{{ item.ws.roots[0] }}</span>
               </span>
-              @if (item.known !== null) { <app-badge icon="check">già nel workspace {{ item.known }}</app-badge> } @else if (item.itself) { <app-badge icon="folder">questa cartella, con tutti i suoi repository</app-badge> }
+              @if (item.known !== null) { <app-badge icon="check" class="note"><span>già nel workspace {{ item.known }}</span></app-badge> } @else if (item.itself) { <app-badge icon="folder" class="note"><span>questa cartella, con tutti i suoi repository</span></app-badge> }
             </li>
           }
         </ul>
@@ -62,7 +64,7 @@ const comparable = (folder: string) => folder.replace(/[\\/]+/g, '/').toLowerCas
       <div class="dialog-foot">
         @if (dialog) { <button type="button" class="button" (click)="dialog.close()">Annulla</button> }
         @if (proposals()?.length) {
-          <button type="button" class="button primary" [disabled]="!chosen().length || busy()" (click)="create()"><app-icon name="check" />Crea {{ chosen().length }} workspace</button>
+          <button type="button" class="button primary" [appBusy]="busy() === 'create'" [disabled]="!chosen().length" (click)="create()"><app-icon name="check" />Crea {{ chosen().length }} workspace</button>
         }
       </div>
     }
@@ -86,6 +88,8 @@ const comparable = (folder: string) => folder.replace(/[\\/]+/g, '/').toLowerCas
     .what { display: grid; flex: 1; gap: 3px; min-width: 0; }
     .what .field { width: 100%; max-width: 300px; height: 28px; padding: 0 8px; border-color: var(--line); border-radius: var(--radius-small); background: var(--panel2); font-weight: 600; }
     .what .field:not(:disabled):is(:hover, :focus-visible) { border-color: var(--edge); background: var(--panel); }
+    .note { flex: 0 1 auto; max-width: 45%; }
+    .note span { overflow: hidden; text-overflow: ellipsis; }
     .path { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   `,
 })
@@ -95,11 +99,12 @@ export class WorkspaceSetup {
   private readonly store = inject(Store);
 
   protected readonly proposals = signal<readonly Proposal[] | null>(null);
-  protected readonly busy = signal(false);
+  protected readonly busy = signal<'search' | 'create' | null>(null);
   protected readonly error = signal<string | null>(null);
   protected readonly searched = signal('');
   protected readonly parent = computed(() => parentOf(this.searched()));
   protected readonly empty = computed(() => this.proposals()?.length === 0);
+  protected readonly colors = computed(() => assignColors(this.store.colors(), [...this.store.workspaces(), ...(this.proposals() ?? []).map((p) => p.look)].map((w) => w.id)));
   protected readonly chosen = computed(() => this.proposals()?.filter((p) => p.chosen) ?? []);
 
   constructor() {
@@ -114,7 +119,7 @@ export class WorkspaceSetup {
     this.searched.set(folder);
     this.proposals.set(null);
     if (!isAbsolutePath(folder)) { this.error.set('Scrivi il percorso completo della cartella, senza abbreviazioni come ~.'); return; }
-    await this.working(async () => {
+    await this.working('search', async () => {
       const found = await this.api.propose(folder);
       this.proposals.set(found.map((ws) => {
         const existing = this.store.workspaces().find((w) => w.roots.some((root) => ws.roots.includes(root)));
@@ -132,17 +137,17 @@ export class WorkspaceSetup {
 
   protected async create(): Promise<void> {
     const created = this.chosen().map((p) => ({ ...p.ws, name: p.name.trim() || p.ws.name }));
-    await this.working(async () => {
+    await this.working('create', async () => {
       await this.store.updateWorkspaces((fresh) => [...fresh, ...created]);
       this.store.selectWorkspace(created[0]!.id);
       this.dialog?.close();
     });
   }
 
-  private async working(work: () => Promise<void>): Promise<void> {
+  private async working(what: 'search' | 'create', work: () => Promise<void>): Promise<void> {
     this.error.set(null);
-    this.busy.set(true);
-    try { await work(); } catch (error) { this.error.set(error instanceof Error ? error.message : String(error)); } finally { this.busy.set(false); }
+    this.busy.set(what);
+    try { await work(); } catch (error) { this.error.set(error instanceof Error ? error.message : String(error)); } finally { this.busy.set(null); }
   }
 
 }

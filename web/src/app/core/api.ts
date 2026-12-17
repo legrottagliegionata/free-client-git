@@ -12,7 +12,7 @@ export interface CommitDetail { body: string; files: { code: string; path: strin
 export type DiffSource = { sha: string } | { staged: boolean };
 
 /** Ciò che cambia dello stato dell'interfaccia: il server sostituisce solo le voci presenti, e dei workspace solo quelli indicati. */
-export interface UiChange { active?: string | null; sidebar?: boolean; workspaces?: Record<string, unknown> }
+export interface UiChange { active?: string | null; sidebar?: boolean; colors?: Record<string, number>; workspaces?: Record<string, unknown> }
 
 /** status 0: il server non ha risposto. Il messaggio è pensato per l'utente. */
 export class ApiError extends Error {

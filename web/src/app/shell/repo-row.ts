@@ -1,9 +1,13 @@
 import { Component, computed, input, output } from '@angular/core';
 import type { RepoInfo, RepoStatus } from '../../../../shared/api';
-import { branchText, marksOf } from '../core/repos';
+import { branchText, marksOf, shortBranch } from '../core/repos';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
 import { Marks } from './marks';
+
+/** Quanti caratteri di un branch entrano, senza contatori, nella seconda riga e nella prima, che è in corpo più grande e rientrata. */
+const ROOM = 33;
+const ROOM_LINKED = 29;
 
 /** Riga della barra laterale. Si ridisegna solo quando cambiano i suoi dati: lo stato invariato resta lo stesso oggetto. */
 @Component({
@@ -13,7 +17,7 @@ import { Marks } from './marks';
     <button type="button" class="open" [appHint]="hint()" hintSide="right" [attr.aria-label]="label()" [attr.aria-description]="repo().path" [attr.aria-current]="current() ? 'true' : null"
       [tabindex]="reachable() ? 0 : -1" (click)="open.emit()">
       <app-icon [name]="repo().main === null ? 'repo' : 'worktree'" />
-      <span class="what"><span class="name">{{ name() }}</span> @if (place(); as where) { <span class="place">{{ where }}</span> }</span>
+      <span class="what"><span class="name">{{ name() }}</span> @if (where(); as where) { <span class="place">{{ where }}</span> }</span>
       <app-marks [marks]="marks()" [max]="3" />
       <span class="branch">@if (detail(); as text) { {{ text }} } @else { <span class="bone"></span> }</span>
     </button>
@@ -38,12 +42,17 @@ import { Marks } from './marks';
     .place { margin-left: .3em; color: var(--faint); font-weight: 400; }
     :host(.linked) .open { grid-template-columns: 16px 1fr auto; }
     :host(.linked) .name { font-weight: 500; }
+    /* Nei risultati di una ricerca, senza il suo repository sopra. */
+    :host(.linked.alone) { margin-left: 6px; }
+    :host(.linked.alone) .open { grid-template-columns: 20px 1fr auto; }
+    :host(.linked.alone) .name { font-weight: 600; }
     /* La stella prende il posto dell'icona, così non copre i contatori. */
     .star { position: absolute; top: 8px; left: 4px; color: var(--faint); opacity: 0; }
     .star.on { color: var(--mod); }
     :host(:hover) .star, :host(:has(:focus-visible)) .star { opacity: 1; }
     :host(:not(.linked):hover) .open > app-icon, :host(:not(.linked):has(:focus-visible)) .open > app-icon { visibility: hidden; }
   `,
+  host: { '[class.alone]': 'of() !== undefined' },
 })
 export class RepoRow {
   readonly repo = input.required<RepoInfo>();
@@ -57,18 +66,34 @@ export class RepoRow {
   readonly star = output();
 
   protected readonly marks = computed(() => marksOf(this.repo(), this.status()));
-  protected readonly name = computed(() => (this.repo().main !== null && this.status()?.branch) || this.repo().name);
+  /** Il branch come si vede. Con i contatori accanto non ci sta quasi mai: si decide così, non misurando, e la riga non cambia sotto gli occhi. */
+  private shown(branch: string, room: number): string { return this.marks().length || branch.length > room ? shortBranch(branch) : branch; }
+
+  private readonly branch = computed(() => (this.status()?.error === undefined ? this.status()?.branch ?? null : null));
+  private readonly local = computed(() => (this.branch() !== null && this.status()!.upstream === null ? ' · solo locale' : ''));
+  private readonly worktree = computed(() => this.repo().main !== null);
+
+  protected readonly name = computed(() => {
+    const branch = this.branch();
+    return this.worktree() ? this.of() ?? (branch === null ? this.repo().name : this.shown(branch, ROOM_LINKED)) : this.repo().name;
+  });
+  protected readonly where = computed(() => (this.of() === undefined ? this.place() : this.repo().name));
   /** null finché lo stato non è arrivato. */
   protected readonly detail = computed(() => {
-    const [repo, status] = [this.repo(), this.status()];
-    if (repo.main !== null) return `worktree${this.of() ? ` di ${this.of()}` : ''} · ${repo.name}`;
-    const branch = branchText(status);
-    if (branch === null) return null;
-    return status!.error === undefined && status!.branch !== null && status!.upstream === null ? `${branch} · solo locale` : branch;
+    if (this.worktree() && this.of() === undefined) return `worktree · ${this.repo().name}`;
+    const branch = this.branch();
+    return branch === null ? branchText(this.status()) : `${this.shown(branch, ROOM - this.local().length)}${this.local()}`;
   });
-  private readonly title = computed(() => `${this.name()}${this.place() ? ` in ${this.place()}` : ''}`);
+
+  // Nel nome accessibile e nel suggerimento il branch è sempre intero.
+  private readonly title = computed(() => {
+    const { name } = this.repo();
+    if (this.worktree()) return this.of() === undefined ? this.branch() ?? name : `${this.of()}, worktree ${name}`;
+    return this.place() ? `${name} in ${this.place()}` : name;
+  });
+  private readonly whole = computed(() => (this.branch() === null || (this.worktree() && this.of() === undefined) ? this.detail() : `${this.branch()}${this.local()}`));
   // Di un repository che non si legge il motivo è già il dettaglio.
-  private readonly facts = computed(() => [...new Set([this.title(), this.detail(), ...this.marks().map((m) => m.title)])].filter((text) => text !== null));
+  private readonly facts = computed(() => [...new Set([this.title(), this.whole(), ...this.marks().map((m) => m.title)])].filter((text) => text !== null));
   protected readonly label = computed(() => this.facts().join(', '));
   protected readonly hint = computed(() => [...this.facts(), this.repo().path].join('\n'));
   protected readonly starText = computed(() => (this.repo().favorite ? `Togli ${this.repo().name} dai preferiti` : `Aggiungi ${this.repo().name} ai preferiti`));

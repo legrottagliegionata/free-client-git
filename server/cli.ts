@@ -21,6 +21,9 @@ Opzioni:
   --version      scrive la versione
   -h, --help     mostra questo testo`;
 
+/** Versione del pacchetto più un identificativo della build: la scrive scripts/build.mjs. */
+declare const BUILD_ID: string;
+
 const SELF = fileURLToPath(import.meta.url);
 const WEB_DIR = fileURLToPath(new URL('./web', import.meta.url));
 const MANIFEST = new URL('../package.json', import.meta.url);
@@ -29,6 +32,7 @@ const MIN_NODE = [22, 22, 3];
 const TRIM_MS = 10 * 60_000;
 
 const UNKNOWN = 'Comando non riconosciuto.';
+const LATER = 'C\'è un\'operazione in corso, quindi resta attiva la versione precedente: l\'aggiornamento vale dal prossimo avvio.';
 
 class UsageError extends LaunchError {
   constructor(message: string) { super(`${message}\n\n${USAGE}`); }
@@ -88,21 +92,22 @@ function closeOnSignal(close: () => Promise<void>): void {
 }
 
 async function fromTerminal(folder: string | undefined, port: number | undefined, open: boolean): Promise<void> {
-  const started = await launch({ folder, port, icon: false, webDir: WEB_DIR });
+  const started = await launch({ build: BUILD_ID, folder, port, icon: false, webDir: WEB_DIR });
   const { server } = started;
   if (server) closeOnSignal(server.close);
   console.log(`GitWorkspaces è ${server ? '' : 'già '}attivo su http://127.0.0.1:${started.port}${server ? ' · Ctrl+C per chiudere' : ''}`);
+  if (started.outdated) console.log(LATER);
   if (!open) console.log(`Apri entro un minuto: ${address(started)}`);
   else {
     try { await openWindow(address(started)); } catch (error) {
       console.log(`${(error as Error).message}\nApri entro un minuto: ${address(started)}`);
     }
   }
-  await server?.closed;
+  if (await server?.closed) console.log('Chiuso: una versione aggiornata di GitWorkspaces ha preso il posto di questa.');
 }
 
 async function fromIcon(): Promise<void> {
-  const started = await launch({ icon: true, webDir: WEB_DIR });
+  const started = await launch({ build: BUILD_ID, icon: true, webDir: WEB_DIR });
   const { server } = started;
   if (server) {
     closeOnSignal(server.close);
@@ -113,9 +118,12 @@ async function fromIcon(): Promise<void> {
     await server?.close();
     throw new LaunchError((error as Error).message);
   }
+  if (started.outdated) {
+    log(LATER);
+    await showAlert('informational', 'GitWorkspaces è stato aggiornato', LATER);
+  }
   if (!server) return;
-  await server.closed;
-  log('spento');
+  log(await server.closed ? 'spento: una versione aggiornata ha preso il suo posto' : 'spento');
 }
 
 async function renewToken(): Promise<void> {
@@ -152,7 +160,7 @@ main().then(() => process.exit(0), async (error: unknown) => {
   const text = known ? error.message : `GitWorkspaces non si è avviato: ${error instanceof Error ? error.message : String(error)}`;
   if (process.argv.includes('--background')) {
     log(text);
-    await showAlert(text);
+    await showAlert('critical', 'GitWorkspaces non si avvia', text);
   } else console.error(text);
   process.exit(1);
 });

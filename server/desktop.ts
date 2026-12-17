@@ -48,10 +48,10 @@ export async function openWindow(url: string, { platform = process.platform, run
   throw new Error('Non è stato possibile aprire la finestra: nessun browser ha risposto.');
 }
 
-/** Mostra un errore a chi ha avviato dall'icona e non ha un terminale. Il testo è un argomento: dentro lo script potrebbe diventare codice. */
-export function showAlert(text: string): Promise<boolean> {
+/** Mostra un avviso a chi ha avviato dall'icona e non ha un terminale. I testi sono argomenti: dentro lo script potrebbero diventare codice. */
+export function showAlert(kind: 'critical' | 'informational', title: string, text: string): Promise<boolean> {
   if (process.platform !== 'darwin') return Promise.resolve(false);
-  return runProgram('osascript', ['-e', 'on run argv', '-e', 'display alert "GitWorkspaces non si avvia" message (item 1 of argv) as critical', '-e', 'end run', text], false);
+  return runProgram('osascript', ['-e', 'on run argv', '-e', `display alert (item 1 of argv) message (item 2 of argv) as ${kind}`, '-e', 'end run', '--', title, text], false);
 }
 
 export interface FolderChooser {
@@ -77,7 +77,7 @@ export function systemFolderChooser(platform: NodeJS.Platform = process.platform
   const open = new Set<() => void>();
   return {
     choose: () => new Promise((ok, ko) => {
-      const child = spawn('osascript', [...CHOOSE.flatMap((line) => ['-e', line]), 'Scegli la cartella'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      const child = spawn('osascript', [...CHOOSE.flatMap((line) => ['-e', line]), '--', 'Scegli la cartella'], { stdio: ['ignore', 'pipe', 'ignore'] });
       const kill = () => child.kill();
       open.add(kill);
       const chunks: Buffer[] = [];

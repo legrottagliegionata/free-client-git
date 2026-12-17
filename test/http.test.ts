@@ -504,15 +504,34 @@ describe('avvii successivi', () => {
   it('solo chi conosce il segreto ottiene un codice, e senza segreto nessuno', async () => {
     const ask = async (to: Running, body: object) => (await api(to)).raw({ method: 'POST', path: '/api/instance', headers: JSON_HEADERS, body: JSON.stringify(body), token: false });
     const closed = await start();
-    const guarded = await startServer({ port: 0, webDir, secret: 'a'.repeat(64) });
+    const guarded = await startServer({ port: 0, webDir, instance: { secret: 'a'.repeat(64), build: 'prova', opened() {}, stop() { throw new Error('non deve fermarsi'); } } });
     open.push(guarded);
     for (const target of [closed, guarded]) {
-      for (const body of [{}, { action: 'open' }, { action: 'token', nonce: 'n', proof: 'b'.repeat(64) }, { nonce: 'n', proof: 3 }]) {
+      for (const body of [{}, { action: 'open' }, { action: 'token', nonce: 'n', proof: 'b'.repeat(64) }, { action: 'stop', nonce: 'n', proof: 'b'.repeat(64) }, { nonce: 'n', proof: 3 }]) {
         const reply = await ask(target, body);
         expect(reply.status).toBe(401);
         expect(reply.body).toEqual({ error: expect.any(String) });
       }
     }
+  });
+});
+
+describe('versione del programma', () => {
+  it('la pagina e il flusso degli eventi dicono con quale build è in esecuzione il server', async () => {
+    const pages = join(base, 'web-build');
+    mkdirSync(pages);
+    writeFileSync(join(pages, 'index.html'), '<meta name="gitworkspaces-build" content="PAGE_BUILD">');
+    const build = '1.0.0+"<a>&$&';
+    const built = await startServer({ port: 0, webDir: pages, instance: { secret: 'a'.repeat(64), build, opened() {}, stop() {} } });
+    open.push(built);
+    const page = await (await api(built)).raw({ path: '/', token: false });
+    expect(page.body).toBe('<meta name="gitworkspaces-build" content="1.0.0+&#34;&#60;a&#62;&#38;$&#38;">');
+    const first = await (await api(built)).lines('/api/events', undefined, () => true);
+    expect(first).toEqual([{ type: 'alive', build }]);
+    // Senza build la pagina non ha nulla da confrontare.
+    const plain = await api(await start(pages));
+    expect((await plain.raw({ path: '/', token: false })).body).toBe('<meta name="gitworkspaces-build" content="">');
+    expect(await plain.lines('/api/events', undefined, () => true)).toEqual([{ type: 'alive' }]);
   });
 });
 

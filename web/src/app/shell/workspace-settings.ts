@@ -8,6 +8,7 @@ import { Api, ApiError } from '../core/api';
 import { placesOf } from '../core/repos';
 import { Store } from '../core/store';
 import { Badge } from '../ui/badge';
+import { Busy } from '../ui/busy';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
 import { ChooseFolder } from './choose-folder';
@@ -29,7 +30,7 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
  */
 @Component({
   selector: 'app-workspace-settings',
-  imports: [Badge, CdkDrag, CdkDragHandle, CdkDropList, ChooseFolder, Hint, Icon, WorkspaceMark],
+  imports: [Badge, Busy, CdkDrag, CdkDragHandle, CdkDropList, ChooseFolder, Hint, Icon, WorkspaceMark],
   template: `
     <header class="dialog-head">
       <app-workspace-mark class="large" [workspace]="{ id: base().id, name: value('name') || base().name }" />
@@ -83,11 +84,11 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
                   <span class="handle" cdkDragHandle aria-hidden="true"><app-icon name="grip" /></span>
                   <span class="what" [appHint]="repo.path"><span class="name">{{ repo.name }}</span> <span class="muted">{{ distinct().get(repo.id) }}</span></span>
                   <input class="field integration mono" name="integration" autocomplete="off" spellcheck="false" [value]="integration(repo)" [placeholder]="automatic(repo)"
-                    [attr.aria-label]="'Branch di integrazione di ' + repo.name" [attr.aria-invalid]="problem(repo) ? true : null" #ref (input)="setIntegration(repo, ref.value)">
+                    [attr.aria-label]="'Branch di integrazione di ' + repo.name" [attr.aria-description]="repo.path" [attr.aria-invalid]="problem(repo) ? true : null" #ref (input)="setIntegration(repo, ref.value)">
                   <span class="tail">
                     <button type="button" class="button bare small" data-move="up" [attr.aria-label]="'Sposta in su ' + repo.name" appHint="Sposta in su" [attr.aria-disabled]="first ? true : null" (click)="move(repo, -1, $event)"><app-icon name="up" /></button>
                     <button type="button" class="button bare small" data-move="down" [attr.aria-label]="'Sposta in giù ' + repo.name" appHint="Sposta in giù" [attr.aria-disabled]="last ? true : null" (click)="move(repo, 1, $event)"><app-icon name="down" /></button>
-                    <button type="button" class="button bare small" [attr.aria-label]="'Escludi ' + repo.name" appHint="Escludi dal workspace" (click)="exclude(repo)"><app-icon name="hide" /></button>
+                    <button type="button" class="button bare small" [attr.aria-label]="'Escludi ' + repo.name" [attr.aria-description]="repo.path" [appHint]="'Escludi dal workspace\n' + repo.path" (click)="exclude(repo)"><app-icon name="hide" /></button>
                   </span>
                   @if (problem(repo); as text) { <span class="error wide">{{ text }}</span> }
                 </li>
@@ -135,7 +136,7 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
     }
     <div class="dialog-foot">
       <button type="button" class="button" (click)="cancel()">Annulla</button>
-      <button type="button" class="button primary" [disabled]="busy()" [attr.aria-busy]="busy()" (click)="save()"><app-icon [name]="busy() ? 'wait' : 'check'" />Salva</button>
+      <button type="button" class="button primary" [appBusy]="busy()" (click)="save()"><app-icon name="check" />Salva</button>
     </div>
   `,
   styles: `

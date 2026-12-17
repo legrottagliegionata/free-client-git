@@ -30,6 +30,8 @@ gitworkspaces icon
 
 In `~/Applications` compare GitWorkspaces: si apre con un doppio clic e si spegne da solo qualche minuto dopo che hai chiuso l'ultima finestra. Ripeti il comando dopo un aggiornamento, o se hai spostato il programma.
 
+Dopo un aggiornamento riapri GitWorkspaces: la versione nuova prende il posto di quella attiva. Se c'è un'operazione in corso la lascia finire, e l'aggiornamento vale dall'apertura successiva.
+
 Dal terminale, su ogni sistema:
 
 ```sh

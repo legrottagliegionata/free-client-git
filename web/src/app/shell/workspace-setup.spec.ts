@@ -98,6 +98,40 @@ describe('WorkspaceSetup', () => {
     expect(textOf(page.el)).toContain('La finestra è già aperta');
   });
 
+  it('è in corso solo il pulsante premuto, che non perde il fuoco', async () => {
+    const api = new FakeApi();
+    api.proposals = [workspace('p1', { name: 's2' })];
+    const page = await render(WorkspaceSetup, api);
+    const busy = () => page.all('[aria-busy=true]').map(textOf);
+    const press = async (text: string, held: string) => {
+      const release = api.hold(held);
+      const button = page.byText('button', text);
+      button.focus();
+      await page.click(button);
+      await page.click(button);
+      const seen = [busy(), document.activeElement === button, api.count(held)];
+      release();
+      await page.settle();
+      return seen;
+    };
+    api.folders = [null];
+    expect(await press('Scegli', 'chooseFolder')).toEqual([['Scegli…'], true, 1]);
+    await page.type('input[name=folder]', '/progetti');
+    expect(await press('Cerca', 'propose')).toEqual([['Cerca'], true, 1]);
+    expect(await press('Crea 1 workspace', 'saveWorkspaces')).toEqual([['Crea 1 workspace'], true, 1]);
+    expect(busy()).toEqual([]);
+  });
+
+  it('le proposte hanno colori diversi tra loro e da quelli dei workspace che ci sono già', async () => {
+    const api = new FakeApi();
+    for (const id of ['w1', 'w2']) api.add(workspace(id));
+    api.proposals = [workspace('p0', { roots: ['/progetti/w2'] }), ...['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((id) => workspace(id))];
+    const page = await render(WorkspaceSetup, api);
+    await page.type('input[name=folder]', '/progetti');
+    await page.click(page.byText('button', 'Cerca'));
+    expect(page.all('app-workspace-mark').map((mark) => mark.getAttribute('data-color'))).toEqual(['1', '2', '3', '4', '5', '6', '7']);
+  });
+
   it('dove non si può scegliere una cartella il pulsante non c\'è', async () => {
     const api = new FakeApi();
     api.folders = null;

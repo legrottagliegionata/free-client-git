@@ -1,12 +1,13 @@
 import { Component, inject, output, signal } from '@angular/core';
 import { Api } from '../core/api';
+import { Busy } from '../ui/busy';
 import { Icon } from '../ui/icon';
 
 /** Pulsante che apre la finestra di sistema per scegliere una cartella. Non si vede dove il sistema non ce l'ha. */
 @Component({
   selector: 'app-choose-folder',
-  imports: [Icon],
-  template: `@if (available()) { <button type="button" class="button" aria-label="Scegli una cartella" [disabled]="open()" [attr.aria-busy]="open()" (click)="choose()"><app-icon name="folder" />Scegli…</button> }`,
+  imports: [Busy, Icon],
+  template: `@if (available()) { <button type="button" class="button" aria-label="Scegli una cartella" [appBusy]="open()" (click)="choose()"><app-icon name="folder" />Scegli…</button> }`,
   styles: `:host(:empty) { display: none; }`,
 })
 export class ChooseFolder {

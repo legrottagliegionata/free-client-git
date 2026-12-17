@@ -4,6 +4,7 @@ import { Api, ApiError } from './api';
 import { keepPresence } from './presence';
 import { totalsOf, type RepoFilter, type Totals } from './repos';
 import { EMPTY_UI, parseUi, uiChange, type OverviewView, type Tab, type UiState, type WorkspaceUi } from './ui-state';
+import { assignColors } from './workspace-mark';
 
 const SAVE_UI_MS = 400;
 const POLL_MS = 30_000;
@@ -69,7 +70,11 @@ export class Store {
   /** Lettura del workspace attivo in corso. */
   readonly refreshing = signal(false);
 
+  /** Build del server a cui si è collegati; null se non la dice. */
+  readonly build = signal<string | null>(null);
+
   readonly workspaces = computed(() => this.config() ?? []);
+  readonly colors = computed(() => this.ui().colors);
   readonly active = computed(() => this.workspaces().find((w) => w.id === this.selected()) ?? null);
   /** Falso finché l'elenco dei repository del workspace attivo non è arrivato. */
   readonly loaded = computed(() => this.current().repos !== null);
@@ -271,6 +276,7 @@ export class Store {
 
   private applyConfig(list: readonly Workspace[]): void {
     if (!list.some((w) => w.id === this.selected())) this.choose(list[0]?.id ?? null);
+    this.color(list);
     const before = this.config();
     if (same(before, list)) return;
     this.config.set(list);
@@ -282,6 +288,15 @@ export class Store {
     const known = new Set(list.map((w) => w.id));
     this.data.update((data) => new Map([...data].filter(([id]) => known.has(id))));
     for (const id of this.stale.keys()) if (!known.has(id)) this.stale.delete(id);
+  }
+
+  private color(list: readonly Workspace[]): void {
+    const before = this.ui().colors;
+    const colors = assignColors(before, list.map((w) => w.id));
+    if (colors.size === before.size && [...colors].every(([id, color]) => before.get(id) === color)) return;
+    this.ui.update((ui) => ({ ...ui, colors }));
+    this.colorsUnsaved = true;
+    this.scheduleSave();
   }
 
   /** Rilegge la configurazione e gli elenchi: dopo un salvataggio il server osserva di nuovo solo i workspace che gli vengono chiesti. */
@@ -589,10 +604,11 @@ export class Store {
     if (this.outage) { this.outage = false; this.notice.set(null); }
     for (const { id } of this.workspaces()) { this.mark(id, { repos: true, status: true }); this.touchTickets(id); }
     this.reload();
-    if (this.unsaved.size || this.generalUnsaved) this.scheduleSave();
+    if (this.unsaved.size || this.generalUnsaved || this.colorsUnsaved) this.scheduleSave();
   }
 
   private receive(event: ServerEvent): void {
+    if (event.type === 'alive') this.build.set(event.build ?? null);
     if (event.type === 'workspaces') this.reload();
     if (event.type !== 'changed') return;
     this.changed.add(event.repo);
@@ -656,6 +672,7 @@ export class Store {
   private saveFailed = false;
   private unsaved = new Set<string>();
   private generalUnsaved = false;
+  private colorsUnsaved = false;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private saving: Promise<void> = Promise.resolve();
 
@@ -678,25 +695,26 @@ export class Store {
   }
 
   private async saveUi(): Promise<void> {
-    const [workspaces, general] = [this.unsaved, this.generalUnsaved];
-    if (!workspaces.size && !general) return;
+    const [workspaces, general, colors] = [this.unsaved, this.generalUnsaved, this.colorsUnsaved];
+    if (!workspaces.size && !general && !colors) return;
     this.unsaved = new Set();
-    this.generalUnsaved = false;
+    this.generalUnsaved = this.colorsUnsaved = false;
     try {
-      await this.api.saveUi(uiChange(this.ui(), workspaces, general));
+      await this.api.saveUi(uiChange(this.ui(), workspaces, general, colors));
       this.saveFailed = false;
     } catch (error) {
       // Resta da salvare: si riprova al prossimo cambiamento o quando il server torna.
       for (const id of workspaces) this.unsaved.add(id);
       this.generalUnsaved ||= general;
+      this.colorsUnsaved ||= colors;
       if (!this.saveFailed) this.warn('Le tab e i filtri non si riescono a salvare.', error);
       this.saveFailed = true;
     }
   }
 
   private flushUi(): void {
-    if (!this.unsaved.size && !this.generalUnsaved) return;
+    if (!this.unsaved.size && !this.generalUnsaved && !this.colorsUnsaved) return;
     clearTimeout(this.saveTimer);
-    this.api.saveUi(uiChange(this.ui(), this.unsaved, this.generalUnsaved), true).catch(() => {});
+    this.api.saveUi(uiChange(this.ui(), this.unsaved, this.generalUnsaved, this.colorsUnsaved), true).catch(() => {});
   }
 }

@@ -47,8 +47,9 @@ describe('Sidebar', () => {
     await page.type('input[type=search]', 'libs');
     expect(names(page)).toEqual(['core']);
     await page.type('input[type=search]', 's3-704');
-    expect(names(page)).toEqual(['feature/S3-704']);
-    expect(textOf(page.all('li')[0])).toContain('worktree di core');
+    // Senza il suo repository sopra, un worktree si presenta con il nome del repository.
+    expect(textOf(page.all('li')[0])).toBe('core core-wt feature/S3-704');
+    expect(page.all('li button.open')[0]!.getAttribute('aria-label')).toBe('core, worktree core-wt, feature/S3-704');
     await page.type('input[type=search]', '');
     const filters = page.all('[role=group] button');
     expect(filters.map(textOf)).toEqual(['Da inviare 2', 'Modificati 1', 'Con stash 1', 'In sospeso 1']);
@@ -95,6 +96,20 @@ describe('Sidebar', () => {
     expect(textOf(row)).toContain('+3');
     expect(row.querySelector('.open')!.getAttribute('aria-label'))
       .toBe('jdbc, develop, merge non concluso, 1 commit da inviare, 2 commit da ricevere, all’ultimo fetch, 3 file modificati, 4 stash');
+  });
+
+  it('se lo spazio non basta il branch perde il prefisso, ma resta intero nel nome accessibile', async () => {
+    const long = 'feature/S3-704-cache-in-transazione';
+    api.statusBy.set('w1', [
+      status('core', { branch: 'feature/x/S3-1', ahead: 1 }), status('core-wt', { branch: long, files: changes(1) }), status('jdbc', { branch: long }),
+      status('p1', { branch: 'feature/S3-1' }), status('p2', { branch: 'hotfix', ahead: 1 }),
+    ]);
+    const page = await render(Sidebar, api);
+    const rows = page.all('li');
+    expect(rows.map((row) => textOf(row.querySelector(row.className.includes('linked') ? '.name' : '.branch'))))
+      .toEqual(['x/S3-1', 'S3-704-cache-in-transazione', 'S3-704-cache-in-transazione', 'feature/S3-1', 'hotfix']);
+    expect(rows.slice(0, 3).map((row) => row.querySelector('.open')!.getAttribute('aria-label')))
+      .toEqual(['core, feature/x/S3-1, 1 commit da inviare', `${long}, worktree · core-wt, 1 file modificato`, `jdbc, ${long}`]);
   });
 
   it('un preferito sale in cima e ci resta dopo un nuovo avvio', async () => {

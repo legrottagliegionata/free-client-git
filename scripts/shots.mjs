@@ -1,5 +1,6 @@
 // Schermate dell'interfaccia con i repository finti della demo: node scripts/shots.mjs <folder> [scene…]
-// Prima serve "pnpm build". Usa Chrome o Edge senza finestra, con un profilo temporaneo: quello dell'utente non si tocca.
+// Prima serve "pnpm build". Usa Chrome o Edge senza finestra, con profilo e cartella personale temporanei: quelli dell'utente non si toccano.
+// Nessuna attesa è senza limite, quindi finisce sempre.
 // Di ogni schermata controlla anche la console e il contrasto dei testi: un problema fa uscire con 1. Per aggiungerne una basta una voce in SCENES.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -8,6 +9,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const WAIT_MS = 15_000;
+const ANSWER_MS = 30_000;
+const START_MS = 60_000;
+const STOP_MS = 5_000;
 const LARGE = { width: 1440, height: 900 };
 const SMALL = { width: 1024, height: 700 };
 const TABS = ['piattaforma-ui', 'portal in clienti', 'piattaforma-jdbc', 'fw-lingue', 'portal in piattaforma', 'modulo-traduzioni'];
@@ -15,6 +19,8 @@ const TABS = ['piattaforma-ui', 'portal in clienti', 'piattaforma-jdbc', 'fw-lin
 const row = (name) => `#repositories button.open[aria-label^="${name}"]`;
 const ready = async (page) => {
   await page.until(() => document.querySelector('#repositories li') && !document.querySelector('#repositories .bone') && !document.querySelector('.top [aria-busy=true]'));
+  // I numeri degli altri workspace arrivano dopo e spostano ciò che sta alla loro destra.
+  await page.until(() => !document.querySelector('#ws-gestionale') || document.querySelector('#ws-gestionale app-badge'));
 };
 /** Le tab salvate dalla scena precedente si chiudono: ogni scena parte uguale. */
 const home = async (page) => {
@@ -58,7 +64,14 @@ async function extraWorkspaces(names) {
   await fetch('/api/workspaces', { method: 'PUT', headers, body: JSON.stringify([...list, ...more]) });
 }
 
-/** Eseguite in ordine. server: 'demo' (predefinito) o 'first-run'; guest: senza sessione; hover: il puntatore resta dov'è; fresh: repository appena creati, perché la scena li cambia; hold e block: richieste senza risposta o rifiutate; stop: il server si ferma a pagina aperta. */
+/** Nella pagina: dà un altro nome a un workspace. */
+async function renameWorkspace(id, name) {
+  const headers = { 'x-gitworkspaces-token': localStorage.getItem('gitworkspaces-token'), 'content-type': 'application/json' };
+  const list = await (await fetch('/api/workspaces', { headers })).json();
+  await fetch('/api/workspaces', { method: 'PUT', headers, body: JSON.stringify(list.map((w) => (w.id === id ? { ...w, name } : w))) });
+}
+
+/** Eseguite in ordine. server: 'demo' (predefinito) o 'first-run'; guest: senza sessione; hover: il puntatore resta dov'è; fresh: repository appena creati, perché la scena li cambia; script: eseguito nella pagina prima del resto; hold e block: richieste senza risposta o rifiutate; stop: il server si ferma a pagina aperta. */
 const SCENES = [
   { name: 'main-light', run: async (page) => { await main(page); await page.click('#tab-overview'); } },
   { name: 'main-dark', dark: true, run: async (page) => { await main(page); await page.click('#tab-overview'); } },
@@ -103,6 +116,35 @@ const SCENES = [
     await page.until(() => document.querySelectorAll('.dialog .error').length === 2);
     await page.click('.dialog-foot .button:not(.primary)');
   } },
+  { name: 'settings-saving', run: async (page) => {
+    await main(page);
+    await page.click('button[aria-label="Impostazioni del workspace"]');
+    await page.type('input[name=name]', 'Piattaforma nuova');
+    await page.hold('*/api/workspaces');
+    await page.click('.dialog-foot .primary');
+    await page.until(() => document.querySelector('.dialog-foot [aria-busy=true]'));
+  } },
+  { name: 'settings-path-keyboard', dark: true, run: async (page) => {
+    await main(page);
+    await page.click('button[aria-label="Impostazioni del workspace"]');
+    await page.until(() => document.querySelector('.repos'));
+    await page.evaluate(() => document.querySelector('.repos button[data-move=down]').focus());
+    await page.press('Tab', 9);
+    await page.until(() => document.querySelector('.hint'));
+  } },
+  { name: 'drag-tab', hover: true, run: async (page) => { await main(page); await page.drag('.scroller .tab.active', -150); } },
+  { name: 'drag-workspace', hover: true, dark: true, run: async (page) => { await main(page); await page.drag('[id="ws-gestionale"]', 90); } },
+  { name: 'updated', script: () => {
+    sessionStorage.setItem('gitworkspaces-reloaded', 'demo');
+    document.addEventListener('DOMContentLoaded', () => { document.querySelector('meta[name=gitworkspaces-build]').content = 'vecchia'; });
+  }, run: async (page) => { await main(page); await page.until(() => document.querySelector('.news')); } },
+  { name: 'add-workspace-long-small', size: SMALL, dark: true, run: async (page, server) => {
+    await home(page);
+    await page.evaluate(renameWorkspace, 'gestionale', 'Gestionale con un nome davvero molto lungo, scelto da chi non ama le abbreviazioni');
+    await page.until(() => document.querySelector('#ws-gestionale')?.textContent.includes('molto lungo'));
+    await page.click('button[aria-label="Aggiungi workspace"]');
+    await proposals(page, server);
+  }, after: (page) => page.evaluate(renameWorkspace, 'gestionale', 'Gestionale') },
   { name: 'add-workspace', run: async (page, server) => { await main(page); await page.click('button[aria-label="Aggiungi workspace"]'); await proposals(page, server); } },
   { name: 'workspace-menu', size: SMALL, run: async (page) => {
     await home(page);
@@ -126,6 +168,11 @@ const SCENES = [
     await page.until(() => document.querySelector('app-status-bar .run'));
   } },
   { name: 'first-run', server: 'first-run', run: (page) => page.until(() => document.querySelector('input[name=folder]')) },
+  { name: 'first-run-searching', server: 'first-run', hold: '*/api/workspaces/propose', run: async (page, { projects }) => {
+    await page.type('input[name=folder]', projects);
+    await page.click('button[type=submit]');
+    await page.until(() => document.querySelector('[type=submit][aria-busy=true]'));
+  } },
   { name: 'first-run-proposals', server: 'first-run', run: proposals },
   { name: 'first-run-proposals-dark', server: 'first-run', dark: true, run: proposals },
   { name: 'session-expired', guest: true, run: (page) => page.until(() => document.querySelector('.message')) },
@@ -145,7 +192,20 @@ function browserPath() {
   return path;
 }
 
-const ended = (child) => new Promise((ok) => { if (child.exitCode !== null || child.signalCode !== null) ok(); else child.once('exit', ok); });
+const gone = (child) => child.exitCode !== null || child.signalCode !== null;
+
+const within = (ms, what, promise) => {
+  let timer;
+  const late = new Promise((_, ko) => { timer = setTimeout(() => ko(new Error(`Nessuna risposta: ${what}`)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+};
+
+async function end(child) {
+  if (gone(child)) return;
+  const exit = new Promise((ok) => { child.once('exit', ok); });
+  child.kill('SIGTERM');
+  await within(STOP_MS, 'chiusura', exit).catch(() => { child.kill('SIGKILL'); return exit; });
+}
 
 async function startDemo(...args) {
   const child = spawn(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), 'demo.mjs'), '0', ...args], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -153,14 +213,15 @@ async function startDemo(...args) {
   let wake = () => {};
   child.stdout.setEncoding('utf8').on('data', (chunk) => { text += chunk; wake(); });
   child.once('exit', () => wake());
-  const match = async (pattern) => {
+  const search = async (pattern) => {
     for (;;) {
       const found = pattern.exec(text);
       if (found) return found;
-      if (child.exitCode !== null) throw new Error(`La demo è finita prima del tempo:\n${text}`);
+      if (gone(child)) throw new Error(`La demo è finita prima del tempo:\n${text}`);
       await new Promise((ok) => { wake = ok; });
     }
   };
+  const match = (pattern) => within(START_MS, 'demo', search(pattern)).catch(async (error) => { await end(child); throw error; });
   const address = /(http:\/\/127\.0\.0\.1:\d+)\/#c=\S+/;
   const origin = (await match(address))[1];
   return {
@@ -168,7 +229,7 @@ async function startDemo(...args) {
     projects: (await match(/^Repository in (.+)$/m))[1],
     /** Il codice vale una volta sola: se ne chiede uno per ogni pagina. */
     async address() { text = ''; child.stdin.write('\n'); return (await match(address))[0]; },
-    async stop() { child.kill('SIGTERM'); await ended(child); },
+    stop: () => end(child),
   };
 }
 
@@ -176,38 +237,47 @@ async function startBrowser() {
   const profile = mkdtempSync(join(tmpdir(), 'gitworkspaces-shots-'));
   const child = spawn(browserPath(), [
     '--headless=new', '--force-device-scale-factor=2', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions',
-    '--disable-background-networking', '--disable-component-update', '--disable-sync', '--use-mock-keychain', '--password-store=basic', 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'] });
-  const url = await new Promise((ok, ko) => {
+    '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-breakpad', '--use-mock-keychain', '--password-store=basic', 'about:blank',
+  ], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    // Anche con un profilo a parte il browser usa le sue cartelle in quella personale; su macOS la indica CFFIXED_USER_HOME.
+    env: { ...process.env, HOME: profile, CFFIXED_USER_HOME: profile, XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile },
+  });
+  const stop = async () => {
+    await end(child);
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  };
+  const giveUp = async (error) => { await stop(); throw error; };
+  const url = await within(START_MS, 'browser', new Promise((ok, ko) => {
     let text = '';
     child.stderr.setEncoding('utf8').on('data', (chunk) => { text += chunk; const found = /ws:\/\/\S+/.exec(text); if (found) ok(found[0]); });
     child.once('error', ko);
     child.once('exit', () => ko(new Error(`Il browser non è partito:\n${text}`)));
-  });
+  })).catch(giveUp);
   const socket = new WebSocket(url);
-  await new Promise((ok, ko) => { socket.onopen = ok; socket.onerror = ko; });
+  await within(ANSWER_MS, 'browser', new Promise((ok, ko) => { socket.onopen = ok; socket.onerror = () => ko(new Error('Il browser rifiuta il collegamento')); })).catch(giveUp);
   const waiting = new Map();
   const listeners = new Map();
   let last = 0;
   socket.onmessage = ({ data }) => {
     const { id, result, error, method, params, sessionId } = JSON.parse(data);
     if (method) { listeners.get(sessionId)?.(method, params); return; }
-    const { ok, ko } = waiting.get(id);
+    const asked = waiting.get(id);
     waiting.delete(id);
-    if (error) ko(new Error(error.message)); else ok(result);
+    if (error) asked?.ko(new Error(error.message)); else asked?.ok(result);
   };
+  socket.onclose = () => { for (const { ko } of waiting.values()) ko(new Error('Il browser si è chiuso')); waiting.clear(); };
   return {
-    send: (method, params = {}, sessionId) => new Promise((ok, ko) => { waiting.set(++last, { ok, ko }); socket.send(JSON.stringify({ id: last, method, params, sessionId })); }),
+    send: (method, params = {}, sessionId) => within(ANSWER_MS, method, new Promise((ok, ko) => {
+      waiting.set(++last, { ok, ko });
+      socket.send(JSON.stringify({ id: last, method, params, sessionId }));
+    })),
     listen: (session, listener) => listeners.set(session, listener),
-    async stop() {
-      child.kill();
-      await ended(child);
-      rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    },
+    stop,
   };
 }
 
-async function openPage(browser, { guest, dark, hover, hold, block, size = LARGE }) {
+async function openPage(browser, { guest, dark, hover, hold, block, script, size = LARGE }) {
   const context = guest ? (await browser.send('Target.createBrowserContext')).browserContextId : undefined;
   const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', browserContextId: context });
   const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
@@ -223,7 +293,9 @@ async function openPage(browser, { guest, dark, hover, hold, block, size = LARGE
   await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }] });
   await send('Emulation.setFocusEmulationEnabled', { enabled: true });
 
-  if (hold) await send('Fetch.enable', { patterns: [{ urlPattern: hold }] });
+  const holdBack = (pattern) => send('Fetch.enable', { patterns: [{ urlPattern: pattern }] });
+  if (hold) await holdBack(hold);
+  if (script) await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${script})()` });
   if (block) { await send('Network.enable'); await send('Network.setBlockedURLs', { urls: [block] }); }
 
   const evaluate = async (fn, ...args) => {
@@ -247,7 +319,7 @@ async function openPage(browser, { guest, dark, hover, hold, block, size = LARGE
   const press = async (key, code = 0) => { for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: code }); };
   const mouse = (type, at, more = {}) => send('Input.dispatchMouseEvent', { type, ...at, ...more });
   return {
-    problems, evaluate, until, press,
+    problems, evaluate, until, press, hold: holdBack,
     goto: (url) => send('Page.navigate', { url }),
     has: (selector) => evaluate((s) => document.querySelector(s) !== null, selector),
     async hover(selector) { await mouse('mouseMoved', await point(selector)); },
@@ -257,6 +329,14 @@ async function openPage(browser, { guest, dark, hover, hold, block, size = LARGE
       for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, at, { button: 'left', clickCount: 1 });
       await evaluate(() => new Promise((ok) => requestAnimationFrame(() => setTimeout(ok))));
     },
+    /** Lo prende e lo sposta di lato, senza lasciarlo. */
+    async drag(selector, by) {
+      const from = await point(selector);
+      await mouse('mouseMoved', from);
+      await mouse('mousePressed', from, { button: 'left', clickCount: 1 });
+      for (let step = 1; step <= 10; step++) await mouse('mouseMoved', { x: from.x + (by * step) / 10, y: from.y }, { button: 'left', buttons: 1 });
+      await until(() => document.querySelector('.cdk-drag-preview'));
+    },
     async type(selector, text) {
       await until((s) => document.querySelector(s), selector);
       await evaluate((s) => { const field = document.querySelector(s); field.focus(); field.select(); }, selector);
@@ -265,8 +345,8 @@ async function openPage(browser, { guest, dark, hover, hold, block, size = LARGE
     },
     async save(file) {
       if (!hover) await mouse('mouseMoved', { x: size.width / 2, y: size.height - 2 });
-      // Le transizioni brevi finiscono prima dello scatto.
-      await evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+      // Le transizioni brevi finiscono prima dello scatto; ciò che è in corso si muove senza fine.
+      await evaluate(() => Promise.all(document.getAnimations().filter((a) => a.effect.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))));
       problems.push(...await evaluate(lowContrast), ...await evaluate(outside));
       writeFileSync(file, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
     },
@@ -306,7 +386,7 @@ function lowContrast() {
 function outside() {
   return [...document.querySelectorAll('button, input:not(.unseen), kbd, app-badge')].filter((element) => {
     const { left, right, width } = element.getBoundingClientRect();
-    return width > 0 && !element.closest('.scroller, .ruler, .unseen') && (left < -1 || right > innerWidth + 1);
+    return width > 0 && !element.closest('.scroller, .ruler, .unseen, [style*="-999em"]') && (left < -1 || right > innerWidth + 1);
   }).map((element) => `fuori dalla finestra: ${element.getAttribute('aria-label') ?? element.textContent.trim()}`);
 }
 
@@ -321,6 +401,8 @@ const scenes = SCENES.filter((scene) => !only.length || only.includes(scene.name
 const servers = new Map();
 let browser;
 let failed = false;
+const cleanup = () => Promise.allSettled([browser?.stop(), ...[...servers.values()].map((server) => server.stop())]);
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, async () => { await cleanup(); process.exit(1); });
 try {
   browser = await startBrowser();
   for (const scene of scenes) {
@@ -339,8 +421,11 @@ try {
     console.log(`${scene.name}.png${problems.map((text) => `\n  ${text}`).join('')}`);
     failed ||= problems.length > 0;
   }
+} catch (error) {
+  console.error(error);
+  failed = true;
 } finally {
-  await browser?.stop();
-  for (const server of servers.values()) await server.stop();
+  await cleanup();
 }
-if (failed) process.exitCode = 1;
+// Esce anche se qualcosa è rimasto aperto.
+process.exit(failed ? 1 : 0);

@@ -66,4 +66,4 @@ export interface GroupResult {
 export type GroupLine = { type: 'start'; job: string } | GroupResult; // la prima riga porta l'id per /api/cancel
 /** Lavoro in corso o in coda. started: millisecondi. */
 export interface JobInfo { id: string; kind: Operation['op'] | `group-${GroupAction}`; repos: RepoId[]; started: number }
-export type ServerEvent = { type: 'changed'; repo: RepoId } | { type: 'workspaces' } | { type: 'alive' };
+export type ServerEvent = { type: 'changed'; repo: RepoId } | { type: 'workspaces' } | { type: 'alive'; build?: string };

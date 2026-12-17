@@ -8,7 +8,7 @@ import { GitError } from '../git/run';
 import { createPresence } from '../lifetime';
 import { ConfigError } from '../workspace/config';
 import { allowedHosts, createAuth, loadToken, originAllowed } from './auth';
-import { createRoutes, HttpError, type Call, type Route, type Stream } from './routes';
+import { createRoutes, HttpError, type Call, type InstanceOptions, type Route, type Stream } from './routes';
 
 const TOKEN_HEADER = 'x-gitworkspaces-token';
 const DEFAULT_BODY = 1024 * 1024;
@@ -19,6 +19,10 @@ const MAX_DISCARD = 64 * 1024 * 1024;
 const PAGE = '/index.html';
 /** Segnaposto in web/src/index.html, sostituito a ogni risposta. */
 const NONCE_MARK = 'CSP_NONCE';
+/** Come sopra: la build con cui la pagina è stata consegnata, per accorgersi di un aggiornamento. */
+const BUILD_MARK = 'PAGE_BUILD';
+
+const escapeHtml = (text: string) => text.replace(/[&<>"]/g, (char) => `&#${char.charCodeAt(0)};`);
 
 const csp = (styles = "'self'") => `default-src 'none'; script-src 'self'; style-src ${styles}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; font-src 'self'; manifest-src 'self'; form-action 'none'; frame-ancestors 'none'`;
 
@@ -40,10 +44,8 @@ const TYPES: Record<string, string> = {
 export interface ServerOptions {
   port: number;
   webDir: string;
-  /** Segreto con cui un altro avvio di GitWorkspaces può chiedere una finestra nuova. */
-  secret?: string;
-  /** Un altro avvio sta per aprire una finestra. */
-  opened?(): void;
+  /** Come rispondere a un altro avvio di GitWorkspaces; senza, nessuno può farsi riconoscere. */
+  instance?: InstanceOptions;
   /** Finestra di sistema per scegliere una cartella: senza, l'interfaccia non mostra il pulsante. */
   chooser?: FolderChooser;
 }
@@ -133,11 +135,12 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
   const closeEventClients = () => { for (const c of clients) c.end(); clients.clear(); };
   const presence = createPresence();
   const { routes, jobs, close: closeRoutes } = createRoutes({
-    auth, emit, presence, closeEventClients, secret: o.secret, opened: o.opened, chooser: o.chooser,
+    auth, emit, presence, closeEventClients, instance: o.instance, chooser: o.chooser,
     addEventClient(stream) {
       clients.add(stream);
-      stream.write({ type: 'alive' });
-      const timer = setInterval(() => stream.write({ type: 'alive' }), ALIVE_MS);
+      const alive: ServerEvent = { type: 'alive', build: o.instance?.build };
+      stream.write(alive);
+      const timer = setInterval(() => stream.write(alive), ALIVE_MS);
       timer.unref();
       stream.onClose(() => { clearInterval(timer); clients.delete(stream); });
     },
@@ -162,7 +165,7 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
     if (file === files.get(PAGE)) {
       // Angular e CDK aggiungono i propri stili mentre la pagina è aperta: li riconosce questo valore, che vale per una sola risposta.
       const nonce = randomBytes(16).toString('hex');
-      const page = (await readFile(file, 'utf8')).replaceAll(NONCE_MARK, nonce);
+      const page = (await readFile(file, 'utf8')).replaceAll(NONCE_MARK, nonce).replaceAll(BUILD_MARK, () => escapeHtml(o.instance?.build ?? ''));
       res.writeHead(200, { ...HEADERS, 'Content-Security-Policy': csp(`'self' 'nonce-${nonce}'`), 'Content-Type': TYPES['.html'] });
       res.end(page);
       return;
@@ -195,6 +198,7 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
     const call: Call = {
       query: url.searchParams, body,
       stream() { streamed = true; return startStream(res); },
+      afterReply(listener) { res.once('close', listener); },
     };
     const result = await route.handler(call);
     if (!streamed) sendJson(res, 200, result);

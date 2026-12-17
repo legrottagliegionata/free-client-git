@@ -36,6 +36,8 @@ export interface Call {
   body: unknown;
   /** Inizia una risposta a righe NDJSON: dopo questa chiamata il valore restituito dal gestore non si usa. */
   stream(): Stream;
+  /** Dopo che la risposta è partita, o che chi l'ha chiesta se n'è andato. */
+  afterReply(listener: () => void): void;
 }
 
 export interface Route {
@@ -48,16 +50,24 @@ export interface Route {
   handler(call: Call): Promise<unknown>;
 }
 
+export interface InstanceOptions {
+  /** Con questo un altro avvio si fa riconoscere. */
+  secret: string;
+  build: string;
+  /** Un altro avvio sta per aprire una finestra. */
+  opened(): void;
+  /** Un'altra versione prende il posto di questa: da qui in poi nessuna operazione può partire. */
+  stop(): void;
+}
+
 export interface Deps {
   auth: Auth;
   emit(event: ServerEvent): void;
   addEventClient(stream: Stream): void;
   closeEventClients(): void;
   presence: Presence;
-  /** Segreto con cui un altro avvio si fa riconoscere; senza, nessuno può farlo. */
-  secret?: string;
-  /** Un altro avvio sta per aprire una finestra. */
-  opened?(): void;
+  /** Assente: nessun altro avvio può farsi riconoscere. */
+  instance?: InstanceOptions;
   /** Assente dove il sistema non ha una finestra per scegliere le cartelle. */
   chooser?: FolderChooser;
 }
@@ -231,16 +241,26 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     },
     {
       method: 'POST', path: '/api/instance', open: true,
-      async handler({ body }) {
-        const sign = deps.secret !== undefined && isRecord(body) ? verifyRequest(deps.secret, body) : null;
-        if (!sign || !isRecord(body)) throw new HttpError(401, 'Richiesta non riconosciuta');
+      async handler({ body, afterReply }) {
+        const { instance } = deps;
+        const sign = instance && isRecord(body) ? verifyRequest(instance.secret, body) : null;
+        if (!instance || !sign || !isRecord(body)) throw new HttpError(401, 'Richiesta non riconosciuta');
         if (closing) throw new HttpError(503, 'Il server si sta chiudendo');
-        if (body.action === 'token') {
-          deps.auth.replace(await createToken());
-          deps.closeEventClients();
-        } else deps.opened?.();
-        const code = deps.auth.newCode(typeof body.folder === 'string' ? body.folder : undefined);
-        return { code, proof: sign(code) };
+        switch (body.action) {
+          case 'open':
+            instance.opened();
+            return sign({ code: deps.auth.newCode(typeof body.folder === 'string' ? body.folder : undefined), build: instance.build });
+          case 'token':
+            deps.auth.replace(await createToken());
+            deps.closeEventClients();
+            return sign({});
+          case 'stop':
+            if (jobs.size > 0) return sign({ stopped: false });
+            closing = true;
+            afterReply(instance.stop);
+            return sign({ stopped: true });
+          default: throw new HttpError(400, 'Richiesta sconosciuta', 'invalid');
+        }
       },
     },
     {

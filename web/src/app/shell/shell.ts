@@ -1,8 +1,10 @@
 import { Dialog } from '@angular/cdk/dialog';
 import { Component, effect, inject, untracked, viewChild } from '@angular/core';
 import { Api } from '../core/api';
+import { PageVersion } from '../core/page-version';
 import { Store } from '../core/store';
 import { Overview } from '../overview/overview';
+import { Busy } from '../ui/busy';
 import { Empty } from '../ui/empty';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
@@ -16,9 +18,15 @@ import { SETTINGS_DIALOG, WorkspaceSettings } from './workspace-settings';
 import { SETUP_DIALOG, WorkspaceSetup } from './workspace-setup';
 import { WorkspaceTabs } from './workspace-tabs';
 
+/** Qualcuno sta scrivendo, o ha scritto qualcosa che ricaricando si perderebbe. La ricerca non conta: il suo testo è salvato. */
+function isWriting(): boolean {
+  const texts = [...document.querySelectorAll<HTMLInputElement>('textarea, input:not([type=checkbox], [type=radio])')];
+  return texts.some((field) => field === document.activeElement || (field.type !== 'search' && field.value !== ''));
+}
+
 @Component({
   selector: 'app-root',
-  imports: [Empty, Hint, Icon, Overview, RepoSearch, RepoTabs, Sidebar, StatusBar, TabIntro, WorkspaceSetup, WorkspaceTabs],
+  imports: [Busy, Empty, Hint, Icon, Overview, RepoSearch, RepoTabs, Sidebar, StatusBar, TabIntro, WorkspaceSetup, WorkspaceTabs],
   template: `
     @if (api.expired()) {
       <main class="message">
@@ -47,7 +55,7 @@ import { WorkspaceTabs } from './workspace-tabs';
         <app-workspace-tabs />
         <app-repo-search [list]="sidebar()" />
         <button type="button" class="button bare" aria-label="Aggiorna: rileggi lo stato di tutti i repository" [appHint]="store.refreshing() ? 'Lettura in corso' : 'Rileggi lo stato di tutti i repository'"
-          [attr.aria-busy]="store.refreshing()" (click)="store.refresh()"><app-icon [name]="store.refreshing() ? 'wait' : 'reload'" /></button>
+          [appBusy]="store.refreshing()" (click)="store.refresh()"><app-icon name="reload" /></button>
         <button type="button" class="button bare" aria-label="Impostazioni del workspace" appHint="Impostazioni del workspace" (click)="settings()"><app-icon name="settings" /></button>
       </header>
       <div id="workspace-panel" role="tabpanel" [attr.aria-labelledby]="'ws-' + store.active()!.id">
@@ -61,6 +69,9 @@ import { WorkspaceTabs } from './workspace-tabs';
     <div role="status">
       @if (store.offline() && !api.expired()) {
         <p class="strip"><app-icon name="offline" /><span><strong>Server non raggiungibile, nuovo tentativo tra poco.</strong> Ciò che vedi è l’ultimo stato letto.</span></p>
+      }
+      @if (version.outdated()) {
+        <p class="strip news"><app-icon name="reload" /><span><strong>GitWorkspaces è stato aggiornato.</strong> Questa finestra mostra ancora la versione di prima.</span> <button type="button" class="button" (click)="version.reload()">Ricarica</button></p>
       }
     </div>
     @if (store.notice(); as text) {
@@ -83,13 +94,16 @@ import { WorkspaceTabs } from './workspace-tabs';
     .setup { display: flex; width: 660px; max-width: 100%; min-height: 0; }
     .strip { display: flex; flex: none; align-items: center; gap: 10px; min-height: 40px; padding: 6px 14px; border-top: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); background: var(--bad-bg); color: var(--bad); overflow-wrap: anywhere; }
     .strip span { flex: 1; }
-    .strip .button { color: var(--bad); }
+    .strip .button.quiet { color: var(--bad); }
+    .strip.news { border-color: var(--accent-line); background: var(--accent-bg); color: var(--text); }
+    .strip.news app-icon { color: var(--accent); }
   `,
   host: { '(document:keydown)': 'key($event)', '(window:hashchange)': 'reopened()' },
 })
 export class Shell {
   protected readonly api = inject(Api);
   protected readonly store = inject(Store);
+  protected readonly version = inject(PageVersion);
   private readonly dialog = inject(Dialog);
   protected readonly sidebar = viewChild(Sidebar);
   private readonly search = viewChild(RepoSearch);
@@ -99,6 +113,10 @@ export class Shell {
     // Avviato con una cartella: senza workspace la usa la prima schermata, altrimenti il dialogo.
     effect(() => {
       if (this.store.active() && this.api.folder() !== null) untracked(() => this.dialog.open(WorkspaceSetup, SETUP_DIALOG));
+    });
+    effect(() => {
+      const build = this.store.build();
+      if (build !== null) untracked(() => this.version.compare(build, this.dialog.openDialogs.length > 0 || isWriting()));
     });
   }
 

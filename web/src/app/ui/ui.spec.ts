@@ -1,21 +1,28 @@
 import { Component, signal } from '@angular/core';
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
+import { OverlayRef } from '@angular/cdk/overlay';
+import { Busy } from './busy';
 import { Hint } from './hint';
 import { SearchField } from './search-field';
 import { Segments, type Segment } from './segments';
 
 @Component({
-  imports: [Hint, SearchField, Segments],
+  imports: [Busy, Hint, SearchField, Segments],
   template: `
-    <button appHint="Rileggi tutto" aria-label="Rileggi tutto">x</button>
+    <div id="near"><button [appHint]="hint()" aria-label="Rileggi tutto">x</button></div>
+    <div id="far"></div>
+    <form (submit)="$event.preventDefault(); done.push('submit')"><button type="submit" id="save" [appBusy]="busy()" (click)="done.push('click')">Salva</button></form>
     <app-search-field label="Filtra" shortcut="⌘T" [(value)]="text" />
     <app-segments label="Vista" [options]="options" [(value)]="view" />
   `,
 })
 class Host {
   readonly text = signal('');
+  readonly hint = signal('Rileggi tutto');
+  readonly busy = signal(false);
+  readonly done: string[] = [];
   readonly view = signal('tickets');
-  readonly options: Segment[] = [{ key: 'repos', label: 'Repository', icon: 'repo' }, { key: 'tickets', label: 'Ticket', count: 3 }];
+  readonly options: Segment[] = [{ key: 'repos', label: 'Repository', icon: 'repo' }, { key: 'tickets', label: 'Ticket', count: 3, tone: 'mod' }];
 }
 
 describe('componenti condivisi', () => {
@@ -27,7 +34,7 @@ describe('componenti condivisi', () => {
     document.body.append(fixture.nativeElement);
     fixture.detectChanges();
   });
-  afterEach(() => { vi.useRealTimers(); TestBed.resetTestingModule(); document.body.replaceChildren(); });
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); TestBed.resetTestingModule(); document.body.replaceChildren(); });
 
   it('il suggerimento compare dopo un momento al passaggio del mouse, resta se ci si va sopra ed Esc lo chiude', () => {
     const button = find('button')!;
@@ -54,6 +61,86 @@ describe('componenti condivisi', () => {
     expect(find('.hint')).toBeNull();
   });
 
+  /** Come con il tasto Tab: jsdom non distingue il fuoco da tastiera. */
+  const focusByKey = (button: HTMLElement) => {
+    vi.spyOn(button, 'matches').mockImplementation((selector) => selector === ':focus-visible');
+    button.focus();
+    fixture.detectChanges();
+  };
+
+  it('finché è aperto il suggerimento segue ciò che dice il suo elemento, e si ricolloca', () => {
+    focusByKey(find('button')!);
+    const moved = vi.spyOn(OverlayRef.prototype, 'updatePosition');
+    fixture.componentInstance.hint.set('Lettura in corso\ntre repository');
+    fixture.detectChanges();
+    TestBed.tick();
+    expect(find('.hint')!.textContent).toBe('Lettura in corso\ntre repository');
+    expect(moved).toHaveBeenCalled();
+    fixture.componentInstance.hint.set('');
+    fixture.detectChanges();
+    expect(find('.hint')).toBeNull();
+  });
+
+  it('attivare l\'elemento da tastiera chiude il suggerimento, che non torna se il fuoco viene rimesso lì', () => {
+    const button = find('button')!;
+    focusByKey(button);
+    button.click(); // Invio e Spazio arrivano così, senza pointerdown
+    expect(find('.hint')).toBeNull();
+    button.blur();
+    button.focus();
+    expect(find('.hint')).toBeNull();
+    vi.advanceTimersByTime(1_000);
+    button.blur();
+    button.focus();
+    expect(find('.hint')).not.toBeNull();
+  });
+
+  it('il suggerimento si chiude se scorre qualcosa che contiene il suo elemento, non se scorre altro', () => {
+    focusByKey(find('button')!);
+    vi.advanceTimersByTime(1_000);
+    find('#far')!.dispatchEvent(new Event('scroll'));
+    expect(find('.hint')).not.toBeNull();
+    find('#near')!.dispatchEvent(new Event('scroll'));
+    expect(find('.hint')).toBeNull();
+  });
+
+  it('lo scorrimento che porta in vista l\'elemento appena raggiunto da tastiera ricolloca il suggerimento senza chiuderlo', () => {
+    focusByKey(find('button')!);
+    const moved = vi.spyOn(OverlayRef.prototype, 'updatePosition');
+    find('#near')!.dispatchEvent(new Event('scroll'));
+    expect(moved).toHaveBeenCalledTimes(1);
+    expect(find('.hint')).not.toBeNull();
+  });
+
+  it('Esc chiude prima il suggerimento e solo alla seconda volta arriva al resto della pagina', () => {
+    const heard = vi.fn();
+    document.body.addEventListener('keydown', heard);
+    const escape = () => find('button')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    focusByKey(find('button')!);
+    escape();
+    expect([find('.hint'), heard.mock.calls.length]).toEqual([null, 0]);
+    escape();
+    expect(heard).toHaveBeenCalledTimes(1);
+    document.body.removeEventListener('keydown', heard);
+  });
+
+  it('un pulsante in corso lo dice, tiene il fuoco e non fa nulla né con il clic né con Invio', () => {
+    const { busy, done } = fixture.componentInstance;
+    const button = find<HTMLButtonElement>('#save')!;
+    button.focus();
+    button.click();
+    expect([done, button.getAttribute('aria-busy')]).toEqual([['click', 'submit'], null]);
+    busy.set(true);
+    fixture.detectChanges();
+    button.click();
+    expect(done).toEqual(['click', 'submit']);
+    expect([button.getAttribute('aria-busy'), button.disabled, document.activeElement]).toEqual(['true', false, button]);
+    busy.set(false);
+    fixture.detectChanges();
+    button.click();
+    expect([done.length, button.getAttribute('aria-busy')]).toEqual([4, null]);
+  });
+
   it('il campo di ricerca mostra la scorciatoia da vuoto e il pulsante per svuotarlo da pieno', () => {
     const field = find<HTMLInputElement>('input[type=search]')!;
     expect(field.getAttribute('aria-label')).toBe('Filtra');
@@ -74,5 +161,6 @@ describe('componenti condivisi', () => {
     options[0]!.click();
     fixture.detectChanges();
     expect(fixture.componentInstance.view()).toBe('repos');
+    expect(group.querySelector('app-badge')!.getAttribute('data-tone')).toBe('mod');
   });
 });

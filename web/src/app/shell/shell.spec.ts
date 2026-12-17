@@ -1,3 +1,6 @@
+import { By } from '@angular/platform-browser';
+import { PageVersion } from '../core/page-version';
+import { Hint } from '../ui/hint';
 import { FakeApi, changes, repo, status, workspace } from '../testing/fake-api';
 import { cleanup, render, textOf } from '../testing/render';
 import { Shell } from './shell';
@@ -118,6 +121,103 @@ describe('Shell', () => {
     (document.activeElement as HTMLElement).blur();
     await page.key(document.body, { key: 'Escape', code: 'Escape', keyCode: 27 });
     expect(textOf(page.all('[role=dialog]')[0])).toContain('Ci sono modifiche non salvate');
+  });
+
+  it('in un dialogo Esc chiude prima il suggerimento, poi il dialogo', async () => {
+    const page = await render(Shell, api);
+    await page.click(page.byText('button', 'Impostazioni'));
+    const button = page.byText('[role=dialog] button', 'Escludi a');
+    vi.spyOn(button, 'matches').mockImplementation((selector) => selector === ':focus-visible');
+    button.focus();
+    await page.settle();
+    const seen = () => [page.all('.hint').length, page.all('[role=dialog]').length];
+    expect(seen()).toEqual([1, 1]);
+    await page.key(button, { key: 'Escape', code: 'Escape', keyCode: 27 });
+    expect(seen()).toEqual([0, 1]);
+    await page.key(button, { key: 'Escape', code: 'Escape', keyCode: 27 });
+    expect(seen()).toEqual([0, 0]);
+  });
+
+  it('ogni pulsante di sola icona ha un suggerimento', async () => {
+    const page = await render(Shell, api);
+    await page.type('input[type=search]', 'a');
+    const hinted = page.fixture.debugElement.queryAll(By.directive(Hint)).map((d) => d.nativeElement as HTMLElement);
+    const bare = page.all('.button.bare');
+    expect(bare.length).toBeGreaterThan(6);
+    expect(bare.filter((button) => !hinted.includes(button)).map((button) => button.getAttribute('aria-label'))).toEqual([]);
+  });
+
+  it('durante una lettura il pulsante Aggiorna è in corso e non ne avvia un\'altra', async () => {
+    const page = await render(Shell, api);
+    const button = page.byText('button', 'Aggiorna');
+    const release = api.hold('repos:w1');
+    const before = api.count('repos:w1');
+    await page.click(button);
+    await page.click(button);
+    expect([button.getAttribute('aria-busy'), api.count('repos:w1')]).toEqual(['true', before + 1]);
+    release();
+    await page.settle();
+    expect(button.getAttribute('aria-busy')).toBeNull();
+  });
+
+  describe('dopo un aggiornamento del programma', () => {
+    let reload: ReturnType<typeof vi.spyOn>;
+    const meta = document.createElement('meta');
+    const notice = (page: { all(selector: string): HTMLElement[] }) => page.all('.strip').map(textOf).filter((text) => text.includes('aggiornato'));
+    beforeEach(() => {
+      reload = vi.spyOn(PageVersion.prototype, 'reload').mockImplementation(() => {});
+      meta.name = 'gitworkspaces-build';
+      meta.content = 'vecchia';
+      document.head.append(meta);
+      api.build = 'vecchia';
+    });
+    afterEach(() => { meta.remove(); sessionStorage.clear(); });
+
+    it('al ricollegamento la finestra si ricarica da sola, una volta; con la stessa build no', async () => {
+      const page = await render(Shell, api);
+      const reconnect = async () => {
+        api.drop();
+        await vi.waitFor(() => expect(api.streams()).toBe(0));
+        await vi.waitFor(() => expect(api.streams()).toBe(1), 3_000);
+        await page.settle();
+      };
+      await reconnect();
+      expect([reload.mock.calls.length, notice(page)]).toEqual([0, []]);
+      api.build = 'nuova';
+      await reconnect();
+      await reconnect();
+      expect(reload).toHaveBeenCalledTimes(1);
+    }, 10_000);
+
+    it('se ricaricando non cambia nulla non ci riprova: lo dice e basta', async () => {
+      api.build = 'nuova';
+      await render(Shell, api);
+      expect(reload).toHaveBeenCalledTimes(1);
+      const page = await render(Shell, api);
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(notice(page).length).toBe(1);
+      await page.click(page.byText('button', 'Ricarica'));
+      expect(reload).toHaveBeenCalledTimes(2);
+    });
+
+    it('con un dialogo aperto o un testo in corso non si ricarica: mostra un avviso con "Ricarica"', async () => {
+      for (const start of ['dialogo', 'testo'] as const) {
+        api.build = 'vecchia';
+        const page = await render(Shell, api);
+        if (start === 'dialogo') await page.click(page.byText('button', 'Impostazioni'));
+        else page.all('input[type=search]')[0]!.focus();
+        api.build = 'nuova';
+        api.emit({ type: 'alive', build: 'nuova' });
+        await page.settle();
+        expect([start, reload.mock.calls.length, notice(page).length]).toEqual([start, 0, 1]);
+      }
+    });
+
+    it('un server che non dice la sua build non fa ricaricare', async () => {
+      api.build = undefined;
+      const page = await render(Shell, api);
+      expect([reload.mock.calls.length, notice(page)]).toEqual([0, []]);
+    });
   });
 
   it('con la sessione scaduta dice di riaprire GitWorkspaces dalla sua icona', async () => {
