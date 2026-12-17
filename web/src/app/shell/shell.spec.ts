@@ -1,4 +1,4 @@
-import { FakeApi, repo, workspace } from '../testing/fake-api';
+import { FakeApi, changes, repo, status, workspace } from '../testing/fake-api';
 import { cleanup, render, textOf } from '../testing/render';
 import { Shell } from './shell';
 
@@ -58,9 +58,42 @@ describe('Shell', () => {
     expect(document.activeElement).toBe(page.all('input[type=search]')[0]);
     page.store.setSidebar(false);
     await page.settle();
-    expect(page.all('input[type=search]').length).toBe(0);
+    expect(page.all('app-sidebar').length).toBe(0);
+    (document.activeElement as HTMLElement).blur();
     expect((await page.key(document.body, { code: 'KeyT', metaKey: true })).defaultPrevented).toBe(true);
     expect(document.activeElement).toBe(page.all('input[type=search]')[0]);
+    expect(page.all('app-sidebar').length).toBe(1);
+  });
+
+  it('scrivere nella ricerca con la barra laterale chiusa la riapre, e Invio apre il primo risultato', async () => {
+    const page = await render(Shell, api);
+    page.store.setSidebar(false);
+    await page.settle();
+    await page.type('input[type=search]', 'a');
+    expect(page.all('li .name').map(textOf)).toEqual(['a']);
+    await page.key(page.all('input[type=search]')[0]!, { key: 'Enter' });
+    expect(page.store.activeTab()).toBe('a');
+  });
+
+  it('la tab di un worktree si intitola al suo repository, con branch e contatori letti per nome', async () => {
+    api.reposBy.set('w1', [repo('a'), repo('a-704', { main: 'a' })]);
+    api.statusBy.set('w1', [status('a'), status('a-704', { branch: 'feature/S3-704', upstream: 'origin/feature/S3-704', ahead: 2, files: changes(1) })]);
+    api.saved = { workspaces: { w1: { tabs: ['a-704'], active: 'a-704' } } };
+    const page = await render(Shell, api);
+    const panel = page.all('#tab-panel')[0]!;
+    expect(textOf(panel.querySelector('h1'))).toBe('a a-704');
+    expect(textOf(panel.querySelector('header'))).toContain('feature/S3-704 origin/feature/S3-704');
+    expect(panel.querySelector('app-marks')!.getAttribute('aria-label')).toBe('2 commit da inviare, 1 file modificato');
+  });
+
+  it('finché l\'elenco non arriva lo dice, senza numeri che sembrano veri', async () => {
+    const release = api.hold('repos:w1');
+    const page = await render(Shell, api);
+    expect(textOf(page.all('#tab-panel')[0])).toContain('Lettura dei repository');
+    expect(page.all('[role=group] button').map(textOf)).toEqual(['Da inviare –', 'Modificati –', 'Con stash –', 'In sospeso –']);
+    release();
+    await page.settle();
+    expect(textOf(page.all('[role=group] button')[0])).toBe('Da inviare 0');
   });
 
   it('con un dialogo aperto le scorciatoie non agiscono sotto, ma la finestra non si chiude', async () => {

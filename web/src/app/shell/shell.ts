@@ -1,71 +1,88 @@
 import { Dialog } from '@angular/cdk/dialog';
-import { afterNextRender, Component, computed, effect, inject, Injector, untracked, viewChild } from '@angular/core';
+import { Component, effect, inject, untracked, viewChild } from '@angular/core';
 import { Api } from '../core/api';
-import { branchText, placesOf, plural } from '../core/repos';
 import { Store } from '../core/store';
+import { Empty } from '../ui/empty';
+import { Hint } from '../ui/hint';
+import { Icon } from '../ui/icon';
+import { RepoSearch } from './repo-search';
 import { RepoTabs } from './repo-tabs';
 import { readShortcut, type Shortcut } from './shortcuts';
 import { Sidebar } from './sidebar';
+import { StatusBar } from './status-bar';
+import { TabIntro } from './tab-intro';
+import { SETTINGS_DIALOG, WorkspaceSettings } from './workspace-settings';
 import { SETUP_DIALOG, WorkspaceSetup } from './workspace-setup';
 import { WorkspaceTabs } from './workspace-tabs';
 
 @Component({
   selector: 'app-root',
-  imports: [RepoTabs, Sidebar, WorkspaceSetup, WorkspaceTabs],
+  imports: [Empty, Hint, Icon, RepoSearch, RepoTabs, Sidebar, StatusBar, TabIntro, WorkspaceSetup, WorkspaceTabs],
   template: `
     @if (api.expired()) {
       <main class="message">
-        <h1>La sessione non è più valida</h1>
-        <p>Riapri GitWorkspaces dalla sua icona. Questa finestra si può chiudere.</p>
+        <span class="logo large"><app-icon name="branch" /></span>
+        <section class="card notice">
+          <app-empty icon="lock" [level]="1" heading="La sessione non è più valida"><p>Riapri GitWorkspaces dalla sua icona. Questa finestra si può chiudere.</p></app-empty>
+        </section>
       </main>
     } @else if (store.failure(); as why) {
       <main class="message">
-        <h1>GitWorkspaces non si è avviato</h1>
-        <p>{{ why }}</p>
-        <button type="button" class="button primary" (click)="store.start()">Riprova</button>
+        <span class="logo large"><app-icon name="branch" /></span>
+        <section class="card notice">
+          <app-empty icon="offline" [level]="1" heading="GitWorkspaces non si è avviato">
+            <p>{{ why }}</p>
+            <button type="button" class="button primary" (click)="store.start()"><app-icon name="reload" />Riprova</button>
+          </app-empty>
+        </section>
       </main>
     } @else if (!store.ready()) {
-      <main class="message"><p role="status">Caricamento…</p></main>
+      <main class="message"><span class="logo large"><app-icon name="branch" /></span><p class="muted" role="status">Caricamento…</p></main>
     } @else if (!store.active()) {
-      <main class="message"><app-workspace-setup /></main>
+      <main class="message"><span class="logo large"><app-icon name="branch" /></span><section class="card setup"><app-workspace-setup /></section></main>
     } @else {
-      <app-workspace-tabs />
+      <header class="top">
+        <span class="logo"><app-icon name="branch" /></span>
+        <app-workspace-tabs />
+        <app-repo-search [list]="sidebar()" />
+        <button type="button" class="button bare" aria-label="Aggiorna: rileggi lo stato di tutti i repository" [appHint]="store.refreshing() ? 'Lettura in corso' : 'Rileggi lo stato di tutti i repository'"
+          [attr.aria-busy]="store.refreshing()" (click)="store.refresh()"><app-icon [name]="store.refreshing() ? 'wait' : 'reload'" /></button>
+        <button type="button" class="button bare" aria-label="Impostazioni del workspace" appHint="Impostazioni del workspace" (click)="settings()"><app-icon name="settings" /></button>
+      </header>
       <div id="workspace-panel" role="tabpanel" [attr.aria-labelledby]="'ws-' + store.active()!.id">
-        <app-repo-tabs />
-        <div class="body">
-          @if (store.sidebar()) { <app-sidebar /> }
-          <main>
-            <section id="tab-panel" role="tabpanel" tabindex="0" [attr.aria-labelledby]="'tab-' + store.activeTab()">
-              <h1>{{ title().name }} @if (title().place) { <span class="muted">{{ title().place }}</span> }</h1>
-              <p class="muted">{{ title().detail }}</p>
-            </section>
-          </main>
-        </div>
+        @if (store.sidebar()) { <app-sidebar /> }
+        <main>
+          <app-repo-tabs />
+          <section id="tab-panel" role="tabpanel" tabindex="0" [attr.aria-labelledby]="'tab-' + store.activeTab()"><app-tab-intro /></section>
+        </main>
       </div>
     }
-    <div class="foot">
-      <div class="connection" role="status">@if (store.offline() && !api.expired()) { <span>Server non raggiungibile, nuovo tentativo tra poco</span> }</div>
-      @if (store.notice(); as text) {
-        <p class="strip" role="alert">{{ text }} <button type="button" class="button" (click)="store.notice.set(null)">Chiudi</button></p>
+    <div role="status">
+      @if (store.offline() && !api.expired()) {
+        <p class="strip"><app-icon name="offline" /><span><strong>Server non raggiungibile, nuovo tentativo tra poco.</strong> Ciò che vedi è l’ultimo stato letto.</span></p>
       }
     </div>
+    @if (store.notice(); as text) {
+      <p class="strip" role="alert"><app-icon name="warn" /><span>{{ text }}</span> <button type="button" class="button quiet" (click)="store.notice.set(null)">Chiudi</button></p>
+    }
+    @if (store.active() && !api.expired() && !store.failure()) { <app-status-bar /> }
   `,
   styles: `
     :host { display: flex; flex-direction: column; height: 100vh; }
-    .message { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 0; padding: 24px; text-align: center; }
-    .message > p { max-width: 560px; overflow-wrap: anywhere; }
-    .message h1 { font-size: 18px; font-weight: 650; }
-    app-workspace-setup { text-align: left; }
-    #workspace-panel { display: flex; flex: 1; flex-direction: column; min-height: 0; }
-    .body { display: flex; flex: 1; min-height: 0; }
-    main { display: flex; flex: 1; flex-direction: column; min-width: 0; }
-    #tab-panel { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px; }
-    #tab-panel h1 { overflow-wrap: anywhere; font-size: 15px; font-weight: 650; }
-    #tab-panel h1 .muted { font-weight: 400; }
-    .strip { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 14px; border-top: 1px solid var(--bad); background: var(--side); color: var(--bad); overflow-wrap: anywhere; }
-    .foot { position: relative; flex: none; }
-    .connection { position: absolute; right: 14px; bottom: calc(100% + 14px); }
-    .connection span { display: block; padding: 5px 11px; border: 1px solid var(--warn); border-radius: 7px; background: var(--bg); color: var(--warn); }
+    .top { display: flex; flex: none; align-items: center; gap: 6px; height: 48px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--chrome); }
+    .top .logo { margin-right: 8px; }
+    app-repo-search { flex: 0 1 270px; min-width: 190px; margin-left: 8px; }
+    #workspace-panel { display: flex; flex: 1; min-height: 0; }
+    #workspace-panel main { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+    #tab-panel { flex: 1; min-height: 0; overflow: auto; background: var(--bg); }
+    #tab-panel:focus-visible { outline-offset: -2px; }
+    .message { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 22px; min-height: 0; padding: 24px; }
+    .notice { width: 440px; max-width: 100%; overflow-wrap: anywhere; }
+    .notice .button { margin-top: 12px; }
+    .setup { display: flex; width: 660px; max-width: 100%; min-height: 0; }
+    .strip { display: flex; flex: none; align-items: center; gap: 10px; min-height: 40px; padding: 6px 14px; border-top: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); background: var(--bad-bg); color: var(--bad); overflow-wrap: anywhere; }
+    .strip span { flex: 1; }
+    .strip .button { color: var(--bad); }
   `,
   host: { '(document:keydown)': 'key($event)', '(window:hashchange)': 'reopened()' },
 })
@@ -73,23 +90,8 @@ export class Shell {
   protected readonly api = inject(Api);
   protected readonly store = inject(Store);
   private readonly dialog = inject(Dialog);
-  private readonly injector = inject(Injector);
-  private readonly sidebar = viewChild(Sidebar);
-
-  // Intestazione della tab attiva: panoramica, grafo e modifiche riempiono quest'area nei passi successivi.
-  protected readonly title = computed(() => {
-    const repos = this.store.repos();
-    const repo = repos.find((r) => r.id === this.store.activeTab());
-    if (!repo) {
-      const count = repos.filter((r) => r.main === null).length;
-      return { name: 'Panoramica', place: '', detail: this.store.loaded() ? plural(count, 'repository', 'repository') : 'Lettura dei repository…' };
-    }
-    const status = this.store.status().get(repo.id);
-    return {
-      name: repo.name, place: placesOf(repos).get(repo.id) ?? '',
-      detail: [branchText(status) ?? '…', ...(status?.upstream ? [`segue ${status.upstream}`] : [])].join(' · '),
-    };
-  });
+  protected readonly sidebar = viewChild(Sidebar);
+  private readonly search = viewChild(RepoSearch);
 
   constructor() {
     void this.store.start();
@@ -122,11 +124,11 @@ export class Shell {
       case 'workspace': { const ws = store.workspaces()[shortcut.index]; if (ws) store.selectWorkspace(ws.id); break; }
       case 'step': { const all = ['overview', ...tabs]; store.activate(all.at((all.indexOf(tab) + shortcut.by) % all.length)!); break; }
       case 'move': store.moveTab(tab, tabs.indexOf(tab) + shortcut.by); break;
-      case 'search':
-        // Subito, se si può: ciò che si scrive dopo la scorciatoia deve finire nella ricerca.
-        if (this.sidebar()) { this.sidebar()!.focusSearch(); break; }
-        store.setSidebar(true);
-        afterNextRender({ write: () => this.sidebar()?.focusSearch() }, { injector: this.injector });
+      case 'search': this.search()?.focus();
     }
+  }
+
+  protected settings(): void {
+    this.dialog.open(WorkspaceSettings, SETTINGS_DIALOG);
   }
 }

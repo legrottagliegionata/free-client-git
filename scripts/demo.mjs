@@ -69,54 +69,89 @@ function repository(path, { remote = true, main = 'develop', commits = 4 } = {})
   return repo;
 }
 
+const CACHE = 'feature/PIA-704-cache-in-transazione';
+const THEME = 'feature/PIA-712-tema-scuro';
+
 function create() {
-  const core = repository('piattaforma/piattaforma-core', { commits: 12 });
-  core.branch('feature/PIA-704-cache-in-transazione', 'PIA-704 cache nella transazione', 'PIA-704 test della cache');
-  core.push('feature/PIA-704-cache-in-transazione');
-  core.commit('PIA-704 scadenza configurabile');
+  const platform = (name, options) => repository(`piattaforma/${name}`, options);
+  /** Un branch già sul remoto, poi qualche commit da inviare. */
+  const ahead = (repo, branch, count, message) => {
+    repo.branch(branch, `${message}: prima parte`);
+    repo.push(branch);
+    for (let n = 1; n <= count; n++) repo.commit(`${message}: passo ${n}`);
+  };
+
+  const core = platform('piattaforma-core', { commits: 12 });
+  ahead(core, CACHE, 1, 'PIA-704 cache nella transazione');
   core.git('switch', 'develop');
-  core.git('worktree', 'add', join(projects, 'piattaforma', 'core-PIA-704'), 'feature/PIA-704-cache-in-transazione');
+  core.git('worktree', 'add', join(projects, 'piattaforma', 'core-PIA-704'), CACHE);
+  for (const name of ['cache/transaction-cache.ts', 'cache/cache-options.ts', 'docs/cache.md']) {
+    mkdirSync(dirname(join(projects, 'piattaforma', 'core-PIA-704', name)), { recursive: true });
+    writeFileSync(join(projects, 'piattaforma', 'core-PIA-704', name), 'in corso\n');
+  }
   core.git('worktree', 'add', '-b', 'hotfix/PIA-690-avvio-lento', join(base, 'altrove', 'core-hotfix'), 'develop');
-  writeFileSync(join(base, 'altrove', 'core-hotfix', 'README.md'), 'modifica nel worktree\n');
   core.commit('Documenta la configurazione');
   core.commit('Aggiorna le dipendenze');
 
-  const jdbc = repository('piattaforma/piattaforma-jdbc');
-  jdbc.branch('feature/PIA-704-cache-in-transazione', 'PIA-704 chiude le connessioni');
+  const ui = platform('piattaforma-ui');
+  ahead(ui, THEME, 3, 'PIA-712 tema scuro');
+  ui.receive(THEME, 'PIA-712 corregge il contrasto');
+
+  const clients = platform('clienti/portal');
+  clients.branch(THEME, 'PIA-712 colori');
+  clients.git('switch', 'develop');
+  clients.commit('Colori del tema', 'src/tema.ts', 'export const tema = "chiaro";\n');
+  clients.push('develop');
+  clients.git('switch', THEME);
+  clients.commit('PIA-712 tema predefinito', 'src/tema.ts', 'export const tema = "scuro";\n');
+  clients.push(THEME);
+  try { clients.git('merge', 'develop'); } catch { /* il conflitto è voluto: resta un merge in sospeso */ }
+
+  const jdbc = platform('piattaforma-jdbc');
+  ahead(jdbc, CACHE, 1, 'PIA-704 chiude le connessioni');
   for (let n = 1; n <= 4; n++) jdbc.write(`src/modificato-${n}.ts`, 'in corso\n');
 
-  const ui = repository('piattaforma/piattaforma-ui');
-  ui.receive('develop', 'Corregge il contrasto', 'Nuova icona');
+  ahead(platform('piattaforma-utils'), CACHE, 2, 'PIA-704 chiavi tipizzate');
+  platform('piattaforma-iam').receive('develop', 'Ruoli', 'Permessi', 'Gruppi', 'Sessioni', 'Revoca');
+  ahead(platform('piattaforma-dao'), 'hotfix/PIA-690-avvio-lento', 1, 'PIA-690 indici');
+  platform('piattaforma-docs');
 
-  const languages = repository('piattaforma/modulo-traduzioni-e-impostazioni-internazionali-condivise');
-  languages.branch('feature/PIA-650-un-nome-di-branch-davvero-molto-lungo-per-vedere-come-si-comporta-l-interfaccia', 'PIA-650 traduzioni');
-  languages.push('HEAD');
-  languages.commit('PIA-650 altre traduzioni');
-  languages.receive('feature/PIA-650-un-nome-di-branch-davvero-molto-lungo-per-vedere-come-si-comporta-l-interfaccia', 'PIA-650 revisione');
+  const languages = platform('fw-lingue');
+  ahead(languages, 'feature/PIA-650-traduzioni', 4, 'PIA-650 traduzioni');
+  languages.write('src/bozza.ts', 'bozza\n');
+  languages.git('add', '-A');
+  languages.git('stash', 'push', '-m', 'traduzioni da rivedere');
 
-  const portal = repository('piattaforma/portal', { main: 'master' });
+  platform('fw-configurazione');
+  platform('fw-notifiche').receive('develop', 'Coda delle notifiche', 'Notifiche raggruppate');
+  ahead(platform('fw-documenti'), 'feature/PIA-731-anteprime', 1, 'PIA-731 anteprime');
+
+  const portal = platform('portal', { main: 'master' });
   portal.write('src/bozza.ts', 'bozza\n');
   portal.git('add', '-A');
   portal.git('stash', 'push', '-m', 'bozza della pagina');
 
-  const other = repository('piattaforma/clienti/portal');
-  other.branch('feature/PIA-712-tema', 'PIA-712 tema scuro');
-  other.git('switch', 'develop');
-  other.commit('Colori del tema', 'src/tema.ts', 'export const tema = "chiaro";\n');
-  other.git('switch', 'feature/PIA-712-tema');
-  other.commit('PIA-712 tema predefinito', 'src/tema.ts', 'export const tema = "scuro";\n');
-  try { other.git('merge', 'develop'); } catch { /* il conflitto è voluto: resta un merge in sospeso */ }
+  platform('modulo-magazzino');
+  platform('modulo-vendite').write('src/ordini.ts', 'in corso\n');
+  platform('modulo-acquisti').receive('develop', 'Ordini ai fornitori');
 
-  const scripts = repository('piattaforma/script-locali', { remote: false });
-  scripts.git('switch', '--detach', 'HEAD~1');
-
-  const docs = repository('piattaforma/documentazione');
-  docs.branch('feature/<img/src=x/onerror=alert(1)>', 'Nome di branch ostile');
+  // Casi scomodi: nomi lunghissimi, molti contatori insieme, nessun remoto, HEAD staccato, un nome di branch ostile.
+  const longBranch = 'feature/PIA-655-un-nome-di-branch-davvero-molto-lungo-per-vedere-come-si-comporta-l-interfaccia';
+  const long = platform('modulo-traduzioni-e-impostazioni-internazionali-condivise');
+  long.write('src/bozza.ts', 'bozza\n');
+  long.git('add', '-A');
+  long.git('stash', 'push', '-m', 'bozza');
+  ahead(long, longBranch, 2, 'PIA-655 impostazioni');
+  long.receive(longBranch, 'PIA-655 revisione');
+  long.write('src/altro.ts', 'in corso\n');
+  platform('script-locali', { remote: false }).git('switch', '--detach', 'HEAD~1');
+  platform('strumenti').branch('feature/<img/src=x/onerror=alert(1)>', 'Nome di branch ostile');
+  for (const name of ['modulo-produzione', 'modulo-logistica']) platform(name);
 
   for (const [name, count] of [['gestionale', 3], ['servizi-esterni', 2]]) {
     for (let n = 1; n <= count; n++) {
       const repo = repository(`${name}/${name}-${n}`, { commits: 2 });
-      if (n === 1) repo.commit('Da inviare');
+      if (name === 'gestionale' && n === 1) repo.commit('Da inviare');
     }
   }
 }
@@ -125,9 +160,17 @@ console.log('Preparo i repository di prova…');
 create();
 mkdirSync(process.env.GITWORKSPACES_HOME, { recursive: true });
 if (!firstRun) {
-  const workspace = (id, name) => ({ id, name, roots: [join(projects, id)] });
+  const workspace = (id, name, more) => ({ id, name, roots: [join(projects, id)], ...more });
+  const paths = (...names) => names.map((name) => join(projects, 'piattaforma', name));
+  const platform = workspace('piattaforma', 'Piattaforma', {
+    favorites: paths('piattaforma-core', 'piattaforma-ui'),
+    order: paths(
+      'piattaforma-core', 'piattaforma-ui', join('clienti', 'portal'), 'piattaforma-jdbc', 'piattaforma-utils', 'piattaforma-iam', 'piattaforma-dao', 'piattaforma-docs',
+      'fw-lingue', 'fw-configurazione', 'fw-notifiche', 'fw-documenti', 'portal',
+    ),
+  });
   writeFileSync(join(process.env.GITWORKSPACES_HOME, 'workspaces.json'), JSON.stringify({
-    version: 1, workspaces: [workspace('piattaforma', 'Piattaforma'), workspace('gestionale', 'Gestionale'), workspace('servizi-esterni', 'Servizi esterni')],
+    version: 1, workspaces: [platform, workspace('gestionale', 'Gestionale'), workspace('servizi-esterni', 'Servizi esterni')],
   }));
 }
 

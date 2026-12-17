@@ -5,9 +5,11 @@ import { afterRenderEffect, Component, computed, DestroyRef, ElementRef, inject,
 import type { Workspace } from '../../../../shared/api';
 import type { Mark } from '../core/repos';
 import { Store } from '../core/store';
+import { Hint } from '../ui/hint';
+import { Icon } from '../ui/icon';
 import { Marks } from './marks';
 import { HORIZONTAL, moveFocus } from './tab-keys';
-import { WorkspaceSettings } from './workspace-settings';
+import { WorkspaceMark } from './workspace-mark';
 import { SETUP_DIALOG, WorkspaceSetup } from './workspace-setup';
 
 const ADD_WIDTH = 32;
@@ -30,35 +32,33 @@ export function fitTabs(widths: readonly number[], available: number, active: nu
   return all.filter((n) => shown.has(n));
 }
 
-interface Item { ws: Workspace; marks: Mark[]; label: string }
+interface Item { ws: Workspace; marks: Mark[]; label: string; hint: string }
 
 @Component({
   selector: 'app-workspace-tabs',
-  imports: [CdkDrag, CdkDropList, CdkMenu, CdkMenuItem, CdkMenuTrigger, Marks],
+  imports: [CdkDrag, CdkDropList, CdkMenu, CdkMenuItem, CdkMenuTrigger, Hint, Icon, Marks, WorkspaceMark],
   template: `
     <div class="strip" #strip>
       <div class="tabs" role="tablist" aria-label="Workspace" #list
         cdkDropList cdkDropListOrientation="horizontal" (cdkDropListDropped)="drop($event)" (keydown)="roam($event, list)">
         @for (item of visible(); track item.ws.id) {
           <button type="button" role="tab" class="tab" cdkDrag cdkDragLockAxis="x" aria-controls="workspace-panel"
-            [id]="'ws-' + item.ws.id" [title]="item.label" [attr.aria-label]="item.label"
+            [id]="'ws-' + item.ws.id" [appHint]="item.hint" [attr.aria-label]="item.label"
             [attr.aria-selected]="item.ws.id === store.active()?.id" [tabindex]="item.ws.id === store.active()?.id ? 0 : -1"
             (click)="store.selectWorkspace(item.ws.id)">
-            <span class="name">{{ item.ws.name }}</span> <app-marks [marks]="item.marks" />
+            <app-workspace-mark [workspace]="item.ws" /><span class="name">{{ item.ws.name }}</span><app-marks [marks]="item.marks" />
           </button>
         }
       </div>
       @if (hidden().length) {
-        <button type="button" class="icon more" [cdkMenuTriggerFor]="more" [attr.aria-label]="'Altri workspace: ' + hidden().length">⋯ {{ hidden().length }}</button>
+        <button type="button" class="button bare more" [cdkMenuTriggerFor]="more" [attr.aria-label]="'Altri workspace: ' + hidden().length" [appHint]="'Altri workspace: ' + hidden().length"><app-icon name="dots" />{{ hidden().length }}</button>
       }
-      <button type="button" class="icon" aria-label="Aggiungi workspace" title="Aggiungi workspace" (click)="add()">+</button>
+      <button type="button" class="button bare" aria-label="Aggiungi workspace" appHint="Aggiungi workspace" (click)="add()"><app-icon name="plus" /></button>
     </div>
-    <button type="button" class="button" title="Rileggi lo stato di tutti i repository" [attr.aria-busy]="store.refreshing()" (click)="store.refresh()">Aggiorna</button>
-    <button type="button" class="icon" aria-label="Impostazioni del workspace" title="Impostazioni del workspace" (click)="settings()">⚙</button>
 
     <div class="ruler" aria-hidden="true" #ruler>
       @for (item of items(); track item.ws.id) {
-        <span class="tab"><span class="name">{{ item.ws.name }}</span> <app-marks [marks]="item.marks" /></span>
+        <span class="tab" aria-selected="true"><app-workspace-mark [workspace]="item.ws" /><span class="name">{{ item.ws.name }}</span><app-marks [marks]="item.marks" /></span>
       }
     </div>
 
@@ -66,22 +66,21 @@ interface Item { ws: Workspace; marks: Mark[]; label: string }
       <div class="menu" cdkMenu>
         @for (item of hidden(); track item.ws.id) {
           <button type="button" cdkMenuItem [attr.aria-label]="item.label" (cdkMenuItemTriggered)="store.selectWorkspace(item.ws.id)">
-            <span>{{ item.ws.name }}</span> <app-marks [marks]="item.marks" />
+            <app-workspace-mark [workspace]="item.ws" /><span class="grow">{{ item.ws.name }}</span><app-marks [marks]="item.marks" />
           </button>
         }
       </div>
     </ng-template>
   `,
   styles: `
-    :host { position: relative; display: flex; align-items: center; gap: 6px; height: 42px; padding: 0 10px; border-bottom: 1px solid var(--line); background: var(--side); }
+    :host { position: relative; display: flex; flex: 1; align-items: center; min-width: 0; }
     .strip { display: flex; flex: 1; align-items: center; gap: 4px; min-width: 0; }
     .tabs { display: flex; gap: 4px; min-width: 0; }
-    .tab { display: inline-flex; flex: none; align-items: center; gap: 8px; max-width: 240px; height: 30px; padding: 0 12px; border: 1px solid transparent; border-radius: 7px; background: none; color: var(--muted); white-space: nowrap; }
-    .name { overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
-    .tab:hover { background: color-mix(in srgb, var(--select) 55%, transparent); color: var(--text); }
-    .tab[aria-selected=true] { border-color: var(--accent); background: var(--select); color: var(--text); }
-    .more { width: auto; padding: 0 8px; font-size: 13px; }
-    .button[aria-busy=true] { color: var(--muted); }
+    .tab { display: inline-flex; flex: none; align-items: center; gap: 8px; max-width: 280px; height: 34px; padding: 0 12px 0 7px; border: 0; border-radius: var(--radius); background: none; color: var(--muted); font-weight: 500; white-space: nowrap; }
+    .name { overflow: hidden; text-overflow: ellipsis; }
+    .tab:hover { background: var(--hover); color: var(--text); }
+    .tab[aria-selected=true] { background: var(--panel); color: var(--text); box-shadow: var(--shadow), 0 0 0 1px var(--line); font-weight: 620; }
+    .more { width: 52px; gap: 5px; }
     .ruler { position: absolute; top: 0; left: 0; display: flex; gap: 4px; width: 0; height: 0; overflow: hidden; visibility: hidden; }
   `,
 })
@@ -96,9 +95,10 @@ export class WorkspaceTabs {
   protected readonly items = computed<Item[]>(() => this.store.workspaces().map((ws) => {
     const totals = this.store.totals().get(ws.id);
     const marks: Mark[] = [];
-    if (totals?.push) marks.push({ kind: 'push', text: `↑${totals.push}`, title: `${totals.push} repository con commit da inviare` });
-    if (totals?.dirty) marks.push({ kind: 'dirty', text: `±${totals.dirty}`, title: `${totals.dirty} repository con modifiche` });
-    return { ws, marks, label: [ws.name, ...marks.map((m) => m.title)].join(', ') };
+    if (totals?.push) marks.push({ kind: 'push', text: `${totals.push}`, title: `${totals.push} repository con commit da inviare` });
+    if (totals?.dirty) marks.push({ kind: 'dirty', text: `${totals.dirty}`, title: `${totals.dirty} repository con modifiche` });
+    const facts = [ws.name, ...marks.map((m) => m.title)];
+    return { ws, marks, label: facts.join(', '), hint: facts.join('\n') };
   }));
   private readonly shown = computed(() => {
     const items = this.items();
@@ -143,9 +143,5 @@ export class WorkspaceTabs {
 
   protected add(): void {
     this.dialog.open(WorkspaceSetup, SETUP_DIALOG);
-  }
-
-  protected settings(): void {
-    this.dialog.open(WorkspaceSettings, { panelClass: 'dialog', width: '820px', maxWidth: '94vw', ariaLabelledBy: 'settings-title', disableClose: true });
   }
 }

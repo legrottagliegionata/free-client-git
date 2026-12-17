@@ -673,6 +673,9 @@ describe('pacchetto', () => {
     const files = readdirSync(installed, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => relative(installed, join(f.parentPath, f.name)).split(sep).join('/'));
     expect(files.filter((file) => !file.startsWith('dist/web/')).sort()).toEqual(['README.md', 'assets/icon.icns', 'dist/cli.js', 'package.json']);
     expect(files.filter((file) => /prototipo|test|src|\.ts$|\.map$/.test(file))).toEqual([]);
+    // Le licenze di ciò che è compilato dentro l'interfaccia.
+    const licenses = readFileSync(join(installed, 'dist', 'web', '3rdpartylicenses.txt'), 'utf8');
+    for (const name of ['@angular/core', '@angular/cdk', 'rxjs']) expect(licenses).toContain(`Package: ${name}\n`);
     const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
     expect([manifest.private, manifest.dependencies]).toEqual([true, {}]);
 

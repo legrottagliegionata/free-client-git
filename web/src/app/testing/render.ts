@@ -31,6 +31,10 @@ export function textOf(node: Node | null | undefined): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+/** Contatori dentro un elemento: che cosa contano, e quanto. */
+export const countersOf = (element: HTMLElement | undefined): string[] =>
+  [...element?.querySelectorAll<HTMLElement>('app-badge[data-kind]') ?? []].map((badge) => `${badge.dataset['kind']} ${textOf(badge)}`);
+
 export async function render<T>(component: Type<T>, api: FakeApi, providers: unknown[] = []): Promise<Page<T>> {
   vi.stubGlobal('ResizeObserver', OnceResizeObserver);
   TestBed.resetTestingModule();

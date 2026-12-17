@@ -18,7 +18,9 @@ describe('RepoTabs', () => {
 
   it('la Panoramica è sempre la prima e non si chiude; un worktree si riconosce dal branch', async () => {
     const page = await render(RepoTabs, api);
-    expect(page.all('[role=tab]').map(textOf)).toEqual(['Panoramica', 'core ↑1', 'core feature/S3-704-cache', 'portal s2', 'portal smi']);
+    expect(page.all('[role=tab]').map(textOf)).toEqual(['Panoramica', 'core', 'core S3-704-cache', 'portal s2', 'portal smi']);
+    // Il branch intero e i numeri, che nella tab non si vedono, restano nel nome accessibile.
+    expect(page.all('[role=tab]').slice(1, 3).map((t) => t.getAttribute('aria-label'))).toEqual(['core, 1 commit da inviare', 'core feature/S3-704-cache']);
     expect(page.all('button[aria-label^=Chiudi]').length).toBe(4);
     expect(page.all('[role=tab] button').length).toBe(0);
   });
@@ -64,6 +66,25 @@ describe('RepoTabs', () => {
     scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 40, ctrlKey: true }));
     scroller.dispatchEvent(new WheelEvent('wheel', { deltaX: 50, deltaY: 10 }));
     expect(left).toBe(40);
+  });
+
+  it('se ci sono tab fuori vista lo si vede, e le frecce ci arrivano', async () => {
+    const page = await render(RepoTabs, api);
+    const arrows = () => page.all('button[aria-label^="Tab "]');
+    expect(arrows()).toEqual([]);
+    const scroller = page.all('.scroller')[0]!;
+    let left = 0;
+    Object.defineProperties(scroller, {
+      scrollLeft: { get: () => left, set: (value: number) => { left = Math.max(0, Math.min(200, value)); scroller.dispatchEvent(new Event('scroll')); } },
+      clientWidth: { value: 300 }, scrollWidth: { value: 500 },
+    });
+    scroller.dispatchEvent(new Event('scroll'));
+    await page.settle();
+    expect(arrows().map((b) => b.getAttribute('aria-disabled'))).toEqual(['true', null]);
+    expect(scroller.className).toContain('after');
+    await page.click(arrows()[1]!);
+    expect(left).toBe(200);
+    expect(arrows().map((b) => b.getAttribute('aria-disabled'))).toEqual([null, 'true']);
   });
 
   it('la barra laterale si chiude e si riapre', async () => {

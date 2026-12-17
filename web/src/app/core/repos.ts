@@ -52,7 +52,8 @@ export function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-export interface Mark { kind: 'push' | 'other' | 'dirty' | 'op' | 'plain'; text: string; title: string }
+export type MarkKind = 'op' | 'dirty' | 'push' | 'other' | 'pull' | 'stash';
+export interface Mark { kind: MarkKind; text: string; title: string }
 
 /** I segni accanto al nome di un repository, in ordine di importanza. */
 export function marksOf(repo: RepoInfo, s: RepoStatus | undefined): Mark[] {
@@ -61,13 +62,13 @@ export function marksOf(repo: RepoInfo, s: RepoStatus | undefined): Mark[] {
   const marks: Mark[] = [];
   const worktree = repo.main !== null;
   if (s.pending) marks.push({ kind: 'op', text: s.pending, title: `${s.pending} non concluso` });
-  if (s.files.length) marks.push({ kind: 'dirty', text: `±${s.files.length}`, title: plural(s.files.length, 'file modificato', 'file modificati') });
-  if (s.ahead) marks.push({ kind: 'push', text: `↑${s.ahead}`, title: `${s.ahead} commit da inviare` });
+  if (s.ahead) marks.push({ kind: 'push', text: `${s.ahead}`, title: `${s.ahead} commit da inviare` });
+  if (s.behind) marks.push({ kind: 'pull', text: `${s.behind}`, title: `${s.behind} commit da ricevere, all’ultimo fetch` });
+  if (s.files.length) marks.push({ kind: 'dirty', text: `${s.files.length}`, title: plural(s.files.length, 'file modificato', 'file modificati') });
   if (!worktree && s.otherAhead) {
-    marks.push({ kind: 'other', text: `↑ altri ${s.otherAhead}`, title: plural(s.otherAhead, 'altro branch con commit da inviare', 'altri branch con commit da inviare') });
+    marks.push({ kind: 'other', text: `${s.otherAhead}`, title: plural(s.otherAhead, 'altro branch con commit da inviare', 'altri branch con commit da inviare') });
   }
-  if (s.behind) marks.push({ kind: 'plain', text: `↓${s.behind}`, title: `${s.behind} commit da ricevere, all’ultimo fetch` });
-  if (!worktree && s.stash) marks.push({ kind: 'plain', text: `≡${s.stash}`, title: `${s.stash} stash` });
+  if (!worktree && s.stash) marks.push({ kind: 'stash', text: `${s.stash}`, title: `${s.stash} stash` });
   return marks;
 }
 
@@ -77,3 +78,6 @@ export function branchText(s: RepoStatus | undefined): string | null {
   if (s.error !== undefined) return s.error;
   return s.branch ?? `HEAD staccato${s.head ? ` su ${s.head.slice(0, 8)}` : ''}`;
 }
+
+/** Il branch senza il prefisso (feature/, hotfix/), dove lo spazio è poco e il nome intero si legge altrove. */
+export const shortBranch = (branch: string): string => branch.slice(branch.lastIndexOf('/') + 1) || branch;

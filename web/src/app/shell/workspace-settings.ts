@@ -7,8 +7,15 @@ import type { RepoInfo, Workspace } from '../../../../shared/api';
 import { Api, ApiError } from '../core/api';
 import { placesOf } from '../core/repos';
 import { Store } from '../core/store';
+import { Badge } from '../ui/badge';
+import { Hint } from '../ui/hint';
+import { Icon } from '../ui/icon';
 import { ChooseFolder } from './choose-folder';
+import { WorkspaceMark } from './workspace-mark';
 import { applyEdit, EditConflict, isAbsolutePath, withoutConflicts, type EditField, type WorkspaceEdit } from '../core/workspace-edit';
+
+/** Come si apre: con modifiche in sospeso Esc e il clic fuori non la chiudono da soli. */
+export const SETTINGS_DIALOG = { panelClass: 'dialog', backdropClass: 'shade', width: '820px', maxWidth: '94vw', ariaLabelledBy: 'settings-title', disableClose: true };
 
 const REMOTES = 'refs/remotes/';
 const MAX_MINUTES = 1440;
@@ -22,11 +29,17 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
  */
 @Component({
   selector: 'app-workspace-settings',
-  imports: [CdkDrag, CdkDragHandle, CdkDropList, ChooseFolder],
+  imports: [Badge, CdkDrag, CdkDragHandle, CdkDropList, ChooseFolder, Hint, Icon, WorkspaceMark],
   template: `
-    <h1 id="settings-title">Impostazioni di {{ base().name }}</h1>
+    <header class="dialog-head">
+      <app-workspace-mark class="large" [workspace]="{ id: base().id, name: value('name') || base().name }" />
+      <div>
+        <h1 id="settings-title">Impostazioni di {{ base().name }}</h1>
+        <p>{{ units().length }} repository</p>
+      </div>
+    </header>
     <form (submit)="$event.preventDefault(); save()">
-      <div class="pair">
+      <section class="pair">
         <label>Nome
           <input class="field" name="name" [value]="value('name')" [attr.aria-invalid]="problems().has('name') ? true : null" #name (input)="set('name', name.value)">
           @if (problems().get('name'); as text) { <span class="error">{{ text }}</span> }
@@ -38,113 +51,128 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
             </select>
           </label>
         }
-      </div>
+      </section>
 
       <fieldset>
         <legend>Cartelle in cui cercare i repository</legend>
-        <ul>
-          @for (root of value('roots'); track root) {
-            <li><span class="path">{{ root }}</span> <button type="button" class="button" [attr.aria-label]="'Togli la cartella ' + root" (click)="removeRoot(root)">Togli</button></li>
-          }
-        </ul>
-        <div class="add">
-          <input class="field" name="root" aria-label="Percorso di una cartella da aggiungere" placeholder="Percorso completo di una cartella" autocomplete="off" spellcheck="false"
-            #root (keydown.enter)="$event.preventDefault(); addRoot(root)">
-          <app-choose-folder (chosen)="root.value = $event; addRoot(root)" (failed)="note('roots', $event)" />
-          <button type="button" class="button" (click)="addRoot(root)">Aggiungi cartella</button>
+        <div class="card">
+          <ul>
+            @for (root of value('roots'); track root) {
+              <li><app-icon name="folder" /><span class="path">{{ root }}</span> <button type="button" class="button quiet" [attr.aria-label]="'Togli la cartella ' + root" (click)="removeRoot(root)">Togli</button></li>
+            }
+          </ul>
+          <div class="add">
+            <input class="field" name="root" aria-label="Percorso di una cartella da aggiungere" placeholder="Percorso completo di una cartella" autocomplete="off" spellcheck="false"
+              #root (keydown.enter)="$event.preventDefault(); addRoot(root)">
+            <app-choose-folder (chosen)="root.value = $event; addRoot(root)" (failed)="note('roots', $event)" />
+            <button type="button" class="button" (click)="addRoot(root)"><app-icon name="plus" />Aggiungi cartella</button>
+          </div>
         </div>
         @if (problems().get('roots'); as text) { <p class="error" role="status">{{ text }}</p> }
       </fieldset>
 
       <fieldset>
-        <legend>Repository</legend>
+        <legend>Repository <app-badge>{{ units().length }}</app-badge></legend>
         <p class="muted">L’ordine vale per la barra laterale e per i ticket: metti prima i repository da cui gli altri dipendono. Il branch di integrazione si scrive solo se quello automatico non va bene.</p>
-        <ul class="repos" cdkDropList (cdkDropListDropped)="drop($event)">
-          @for (repo of units(); track repo.id; let first = $first; let last = $last) {
-            <li cdkDrag cdkDragLockAxis="y">
-              <span class="handle" cdkDragHandle aria-hidden="true">⠿</span>
-              <span class="what"><span class="name" [title]="repo.path">{{ repo.name }}</span> <span class="muted">{{ distinct().get(repo.id) }}</span></span>
-              <input class="field" name="integration" autocomplete="off" spellcheck="false" [value]="integration(repo)" [placeholder]="automatic(repo)"
-                [attr.aria-label]="'Branch di integrazione di ' + repo.name" [attr.aria-invalid]="problem(repo) ? true : null" #ref (input)="setIntegration(repo, ref.value)">
-              <button type="button" class="icon" data-move="up" [attr.aria-label]="'Sposta in su ' + repo.name" [attr.aria-disabled]="first ? true : null" (click)="move(repo, -1, $event)">↑</button>
-              <button type="button" class="icon" data-move="down" [attr.aria-label]="'Sposta in giù ' + repo.name" [attr.aria-disabled]="last ? true : null" (click)="move(repo, 1, $event)">↓</button>
-              <button type="button" class="button" [attr.aria-label]="'Escludi ' + repo.name" (click)="exclude(repo)">Escludi</button>
-              @if (problem(repo); as text) { <span class="error wide">{{ text }}</span> }
-            </li>
-          }
-        </ul>
+        @if (units().length) {
+          <div class="card">
+            <div class="columns" aria-hidden="true"><span class="what">Nome</span><span class="integration">Branch di integrazione</span><span class="tail"></span></div>
+            <ul class="repos" cdkDropList (cdkDropListDropped)="drop($event)">
+              @for (repo of units(); track repo.id; let first = $first; let last = $last) {
+                <li cdkDrag cdkDragLockAxis="y">
+                  <span class="handle" cdkDragHandle aria-hidden="true"><app-icon name="grip" /></span>
+                  <span class="what" [appHint]="repo.path"><span class="name">{{ repo.name }}</span> <span class="muted">{{ distinct().get(repo.id) }}</span></span>
+                  <input class="field integration mono" name="integration" autocomplete="off" spellcheck="false" [value]="integration(repo)" [placeholder]="automatic(repo)"
+                    [attr.aria-label]="'Branch di integrazione di ' + repo.name" [attr.aria-invalid]="problem(repo) ? true : null" #ref (input)="setIntegration(repo, ref.value)">
+                  <span class="tail">
+                    <button type="button" class="button bare small" data-move="up" [attr.aria-label]="'Sposta in su ' + repo.name" appHint="Sposta in su" [attr.aria-disabled]="first ? true : null" (click)="move(repo, -1, $event)"><app-icon name="up" /></button>
+                    <button type="button" class="button bare small" data-move="down" [attr.aria-label]="'Sposta in giù ' + repo.name" appHint="Sposta in giù" [attr.aria-disabled]="last ? true : null" (click)="move(repo, 1, $event)"><app-icon name="down" /></button>
+                    <button type="button" class="button bare small" [attr.aria-label]="'Escludi ' + repo.name" appHint="Escludi dal workspace" (click)="exclude(repo)"><app-icon name="hide" /></button>
+                  </span>
+                  @if (problem(repo); as text) { <span class="error wide">{{ text }}</span> }
+                </li>
+              }
+            </ul>
+          </div>
+        }
         @if (value('excluded').length) {
           <h2>Esclusi</h2>
-          <ul>
+          <ul class="card">
             @for (path of value('excluded'); track path) {
-              <li><span class="path">{{ path }}</span> <button type="button" class="button" [attr.aria-label]="'Riprendi ' + path" (click)="include(path)">Riprendi</button></li>
+              <li><app-icon name="hide" /><span class="path">{{ path }}</span> <button type="button" class="button quiet" [attr.aria-label]="'Riprendi ' + path" (click)="include(path)"><app-icon name="undo" />Riprendi</button></li>
             }
           </ul>
         }
       </fieldset>
 
-      <div class="pair">
+      <section class="pair">
         <label>Espressione per riconoscere i ticket nei nomi dei branch
           <input class="field mono" name="ticketPattern" autocomplete="off" spellcheck="false" [value]="value('ticketPattern')"
             [attr.aria-invalid]="problems().has('ticketPattern') ? true : null" #pattern (input)="set('ticketPattern', pattern.value)">
           @if (problems().get('ticketPattern'); as text) { <span class="error">{{ text }}</span> }
         </label>
-      </div>
+      </section>
 
-      <div class="fetch">
+      <div class="fetch card">
         <label class="check"><input type="checkbox" name="autoFetch" [checked]="value('autoFetchMinutes') !== null" #periodic (change)="set('autoFetchMinutes', periodic.checked ? defaultMinutes : null)"> Fetch periodico</label>
         @if (value('autoFetchMinutes') !== null) {
           <label class="check">ogni <input type="number" class="field" name="minutes" min="1" [max]="maxMinutes" [value]="value('autoFetchMinutes')"
             [attr.aria-invalid]="problems().has('minutes') ? true : null" #minutes (input)="set('autoFetchMinutes', minutes.value === '' ? 0 : +minutes.value)"> minuti</label>
-        }
+        } @else { <span class="muted">Spento: i commit da ricevere si aggiornano solo quando fai fetch.</span> }
         @if (problems().get('minutes'); as text) { <span class="error">{{ text }}</span> }
       </div>
     </form>
 
     @if (conflict(); as found) {
-      <div class="bar" role="alert"><p>{{ found.message }}</p>
+      <div class="strip" role="alert"><app-icon name="warn" /><p>{{ found.message }}</p>
         <button type="button" class="button" (click)="keepTheirs(found)">Tieni quelle</button>
         <button type="button" class="button" (click)="keepMine(found)">Usa le mie</button></div>
     } @else if (failure(); as text) {
-      <div class="bar" role="alert"><p>{{ text }}</p></div>
+      <div class="strip" role="alert"><app-icon name="warn" /><p>{{ text }}</p></div>
     } @else if (leaving()) {
-      <div class="bar" role="alert"><p>Ci sono modifiche non salvate.</p>
+      <div class="strip" role="alert"><app-icon name="warn" /><p>Ci sono modifiche non salvate.</p>
         <button type="button" class="button" (click)="dialog.close()">Scarta le modifiche</button></div>
     }
-    <div class="actions">
+    <div class="dialog-foot">
       <button type="button" class="button" (click)="cancel()">Annulla</button>
-      <button type="button" class="button primary" [disabled]="busy()" (click)="save()">Salva</button>
+      <button type="button" class="button primary" [disabled]="busy()" [attr.aria-busy]="busy()" (click)="save()"><app-icon [name]="busy() ? 'wait' : 'check'" />Salva</button>
     </div>
   `,
   styles: `
-    :host { display: flex; flex-direction: column; max-height: 88vh; }
-    h1 { padding: 16px 20px 10px; font-size: 17px; font-weight: 650; overflow-wrap: anywhere; }
-    h2 { margin-top: 12px; font-size: 12px; font-weight: 600; color: var(--muted); }
-    form { display: flex; flex: 1; flex-direction: column; gap: 18px; min-height: 0; overflow-y: auto; padding: 4px 20px 18px; }
+    :host { display: flex; flex-direction: column; min-height: 0; max-height: 88vh; }
+    h2 { margin: 14px 0 6px; color: var(--muted); font-size: 12px; }
+    form { display: flex; flex: 1; flex-direction: column; gap: 20px; min-height: 0; overflow-y: auto; padding: 18px 20px 20px; background: var(--panel2); }
     fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
-    legend, label { font-weight: 600; }
-    legend { padding: 0; margin-bottom: 4px; }
+    legend, .pair label { font-weight: 620; }
+    legend { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; padding: 0; }
+    legend + p { margin: -4px 0 10px; font-size: 12px; }
     .pair { display: flex; gap: 14px; }
-    .pair label { display: flex; flex: 1; flex-direction: column; gap: 4px; }
+    .pair label { display: flex; flex: 1; flex-direction: column; gap: 6px; }
     .pair .position { flex: none; }
-    .field, .select, .error { font-weight: 400; }
-    .mono { font-family: var(--mono); font-size: 12px; }
-    li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); background: var(--bg); }
+    .error { margin-top: 4px; font-weight: 400; }
+    li { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; min-height: 42px; padding: 4px 8px 4px 14px; background: var(--panel); }
+    li + li, .add { border-top: 1px solid var(--line2); }
+    li > app-icon { color: var(--faint); }
     .path { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-    .add { display: flex; gap: 8px; margin-top: 8px; }
+    .add { display: flex; gap: 8px; padding: 9px 10px; background: var(--panel2); }
     .add .field { flex: 1; min-width: 0; }
-    .repos { margin-top: 8px; border-top: 1px solid var(--line); }
-    .repos .field { width: 190px; }
-    .handle { width: 18px; text-align: center; color: var(--muted); cursor: grab; }
+    .columns { display: flex; gap: 9px; padding: 6px 8px 6px 14px; border-bottom: 1px solid var(--line); background: var(--panel2); color: var(--faint); font-size: 11.5px; font-weight: 620; }
+    .columns .what { padding-left: 24px; }
+    .integration { flex: none; width: 210px; }
+    .repos .field { height: 28px; border-radius: var(--radius-small); }
+    .repos .field:not(:hover, :focus-visible, [aria-invalid=true]) { border-color: var(--line); background: var(--panel2); }
+    .tail { display: flex; flex: none; justify-content: flex-end; gap: 2px; width: 76px; }
+    .handle { display: grid; place-items: center; width: 15px; color: var(--faint); cursor: grab; }
     .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .name { margin-right: 6px; font-weight: 550; }
-    .wide { flex-basis: 100%; padding-left: 26px; }
-    .fetch { display: flex; align-items: center; gap: 12px; min-height: 30px; }
-    .check { display: flex; align-items: center; gap: 7px; }
+    .name { margin-right: 4px; font-weight: 600; }
+    .wide { flex-basis: 100%; margin: 0; padding: 0 0 5px 24px; }
+    .fetch { display: flex; flex: none; align-items: center; gap: 12px; min-height: 48px; padding: 6px 14px; }
+    .fetch .error { margin: 0; }
+    .check { display: flex; align-items: center; gap: 8px; }
+    .check:first-child { font-weight: 620; }
     .check .field { width: 76px; }
-    .bar { display: flex; align-items: center; gap: 8px; padding: 9px 20px; border-top: 1px solid var(--bad); background: var(--side); }
-    .bar p { flex: 1; color: var(--bad); overflow-wrap: anywhere; }
-    .actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); }
+    .strip { display: flex; flex: none; align-items: center; gap: 10px; padding: 9px 20px; border-top: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); background: var(--bad-bg); color: var(--bad); }
+    .strip p { flex: 1; overflow-wrap: anywhere; }
   `,
 })
 export class WorkspaceSettings {

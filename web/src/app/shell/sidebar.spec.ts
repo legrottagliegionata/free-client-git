@@ -1,10 +1,16 @@
+import { Component, viewChild } from '@angular/core';
 import { FakeApi, changes, repo, status, workspace } from '../testing/fake-api';
-import { cleanup, render, textOf, type Page } from '../testing/render';
+import { cleanup, countersOf, render, textOf, type Page } from '../testing/render';
+import { RepoSearch } from './repo-search';
 import { Sidebar } from './sidebar';
+
+/** La ricerca sta nella barra in alto, l'elenco di lato: insieme come nella finestra. */
+@Component({ imports: [RepoSearch, Sidebar], template: '<app-repo-search [list]="sidebar()" /><app-sidebar />' })
+class SearchAndList { protected readonly sidebar = viewChild(Sidebar); }
 
 describe('Sidebar', () => {
   let api: FakeApi;
-  const names = (page: Page<Sidebar>) => page.all('li .name').map(textOf);
+  const names = (page: Page<unknown>) => page.all('li .name').map(textOf);
 
   beforeEach(() => {
     api = new FakeApi();
@@ -35,7 +41,7 @@ describe('Sidebar', () => {
   });
 
   it('la ricerca trova per nome, cartella e branch; i filtri sono Da inviare, Modificati, Con stash, In sospeso', async () => {
-    const page = await render(Sidebar, api);
+    const page = await render(SearchAndList, api);
     await page.type('input[type=search]', 'JDB');
     expect(names(page)).toEqual(['jdbc']);
     await page.type('input[type=search]', 'libs');
@@ -54,6 +60,41 @@ describe('Sidebar', () => {
     expect(names(page)).toEqual(['portal']);
     await page.click(filters[3]!);
     expect(names(page).length).toBe(5);
+  });
+
+  it('con una ricerca o un filtro dice quanti repository si vedono, e "Mostra tutti" toglie entrambi', async () => {
+    const page = await render(SearchAndList, api);
+    const summary = () => textOf(page.all('[role=status]')[0]);
+    expect(summary()).toBe('');
+    await page.type('input[type=search]', 'portal');
+    await page.click(page.byText('[role=group] button', 'Da inviare'));
+    expect(summary()).toBe('1 di 5 mostrati');
+    await page.type('input[type=search]', 'inesistente');
+    expect(textOf(page.el)).toContain('Nessun repository corrisponde');
+    await page.click(page.byText('button', 'Mostra tutti'));
+    expect([page.store.query(), page.store.filter(), names(page).length]).toEqual(['', null, 5]);
+    expect(document.activeElement).toBe(page.all('li button.open')[0]);
+  });
+
+  it('i preferiti hanno la loro sezione, e il fuoco resta sulla stella appena premuta', async () => {
+    const page = await render(Sidebar, api);
+    expect(page.all('h2').map(textOf)).toEqual(['Repository 4']);
+    const star = page.byText('button', 'Aggiungi core ai preferiti');
+    star.focus();
+    await page.click(star);
+    expect(page.all('h2').map(textOf)).toEqual(['Preferiti', 'Repository 4']);
+    expect([...page.all('ul')[0]!.querySelectorAll<HTMLElement>('.name')].map(textOf)).toEqual(['core', 'feature/S3-704']);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Togli core dai preferiti');
+  });
+
+  it('i contatori dicono che cosa contano; se sono troppi resta il numero degli altri, e il nome accessibile li dice tutti', async () => {
+    api.statusBy.get('w1')![2] = status('jdbc', { ahead: 1, behind: 2, files: changes(3), stash: 4, pending: 'merge' });
+    const page = await render(Sidebar, api);
+    const row = page.all('li')[2]!;
+    expect(countersOf(row)).toEqual(['op merge', 'push 1']);
+    expect(textOf(row)).toContain('+3');
+    expect(row.querySelector('.open')!.getAttribute('aria-label'))
+      .toBe('jdbc, develop, merge non concluso, 1 commit da inviare, 2 commit da ricevere, all’ultimo fetch, 3 file modificati, 4 stash');
   });
 
   it('un preferito sale in cima e ci resta dopo un nuovo avvio', async () => {
@@ -89,11 +130,11 @@ describe('Sidebar', () => {
     release();
     await page.settle();
     expect(page.all('li')).toEqual(before);
-    expect(textOf(page.el)).toContain('±2');
+    expect(countersOf(before[2])).toEqual(['dirty 2', 'stash 1']);
   });
 
   it('da tastiera: freccia giù dalla ricerca, frecce tra le righe, Invio apre il primo risultato', async () => {
-    const page = await render(Sidebar, api);
+    const page = await render(SearchAndList, api);
     const search = page.all('input[type=search]')[0]!;
     search.focus();
     await page.key(search, { key: 'ArrowDown' });

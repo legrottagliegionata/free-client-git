@@ -1,5 +1,5 @@
 import { FakeApi, changes, repo, status, workspace } from '../testing/fake-api';
-import { cleanup, render, textOf } from '../testing/render';
+import { cleanup, countersOf, render, textOf } from '../testing/render';
 import { fitTabs, WorkspaceTabs } from './workspace-tabs';
 
 describe('WorkspaceTabs', () => {
@@ -19,12 +19,12 @@ describe('WorkspaceTabs', () => {
     vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(100);
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
     const page = await render(WorkspaceTabs, api);
-    expect(page.all('[role=tab]').map(textOf)).toEqual(['Uno', 'Due', 'Cinque']);
+    expect(page.all('[role=tab] .name').map(textOf)).toEqual(['Uno', 'Due', 'Cinque']);
     await page.click(page.byText('button', 'Altri workspace'));
-    expect(page.all('[role=menuitem]').map(textOf)).toEqual(['Tre', 'Quattro']);
+    expect(page.all('[role=menuitem]').map((item) => item.getAttribute('aria-label'))).toEqual(['Tre', 'Quattro']);
     await page.click(page.byText('[role=menuitem]', 'Quattro'));
     expect(page.store.active()?.id).toBe('Quattro');
-    expect(page.all('[role=tab]').map(textOf)).toEqual(['Uno', 'Due', 'Quattro']);
+    expect(page.all('[role=tab] .name').map(textOf)).toEqual(['Uno', 'Due', 'Quattro']);
   });
 
   it('ogni macrotab mostra quanti repository hanno commit da inviare e modifiche', async () => {
@@ -33,10 +33,10 @@ describe('WorkspaceTabs', () => {
     api.add(workspace('w2'), [repo('x')]);
     const page = await render(WorkspaceTabs, api);
     const [first, second] = page.all('[role=tab]');
-    expect(textOf(first)).toBe('w1 ↑2 ±1');
+    expect([textOf(first!.querySelector('.name')), countersOf(first)]).toEqual(['w1', ['push 2', 'dirty 1']]);
     expect(first!.getAttribute('aria-selected')).toBe('true');
     expect(first!.getAttribute('aria-label')).toBe('w1, 2 repository con commit da inviare, 1 repository con modifiche');
-    expect(textOf(second)).toBe('w2');
+    expect([textOf(second!.querySelector('.name')), countersOf(second)]).toEqual(['w2', []]);
   });
 
   it('le frecce spostano il fuoco tra le macrotab, una sola è raggiungibile con Tab', async () => {

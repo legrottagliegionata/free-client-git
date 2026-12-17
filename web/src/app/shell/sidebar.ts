@@ -1,98 +1,120 @@
-import { Component, computed, ElementRef, inject, signal, viewChild } from '@angular/core';
+import { afterNextRender, Component, computed, ElementRef, inject, Injector, signal, viewChild } from '@angular/core';
 import type { RepoId, RepoInfo } from '../../../../shared/api';
-import { FILTERS, matchesFilter, placesOf, plural, type RepoFilter } from '../core/repos';
+import { FILTERS, matchesFilter, placesOf, type RepoFilter } from '../core/repos';
 import { Store } from '../core/store';
+import { Empty } from '../ui/empty';
+import { Hint } from '../ui/hint';
+import { Icon, type IconName } from '../ui/icon';
 import { RepoRow } from './repo-row';
 import { moveFocus, VERTICAL } from './tab-keys';
 
+const ICONS: Record<RepoFilter, IconName> = { push: 'up', dirty: 'edit', stash: 'stash', pending: 'warn' };
+const HINTS: Record<RepoFilter, string> = {
+  push: 'Solo i repository con commit da inviare', dirty: 'Solo i repository con modifiche', stash: 'Solo i repository con stash',
+  pending: 'Solo i repository con un merge, un rebase o altro in sospeso',
+};
+
+interface Row { repo: RepoInfo; of: string | undefined }
+
 @Component({
   selector: 'app-sidebar',
-  imports: [RepoRow],
+  imports: [Empty, Hint, Icon, RepoRow],
   template: `
     <nav id="repositories" aria-label="Repository">
-      <input type="search" class="field" placeholder="Cerca…" aria-label="Cerca un repository per nome, cartella o branch" autocomplete="off" spellcheck="false"
-        #search [value]="store.query()" (input)="store.setQuery(search.value)" (keydown)="searchKey($event)">
       <div class="filters" role="group" aria-label="Filtri">
         @for (filter of filters; track filter.key) {
-          <button type="button" [attr.aria-pressed]="store.filter() === filter.key" (click)="toggle(filter.key)"><span>{{ filter.label }}</span> <b>{{ totals()?.[filter.key] ?? 0 }}</b></button>
+          <button type="button" [attr.aria-pressed]="store.filter() === filter.key" [appHint]="hints[filter.key]" (click)="toggle(filter.key)">
+            <app-icon class="small" [name]="icons[filter.key]" /><span class="unseen">{{ filter.label }}</span> <b>{{ store.loaded() ? totals()?.[filter.key] : '–' }}</b>
+          </button>
         }
       </div>
-      <ul #list (keydown)="listKey($event)" (focusin)="focused($event)">
-        @for (row of rows(); track row.repo.id) {
-          <li appRepoRow [attr.data-repo]="row.repo.id" [class.linked]="row.repo.main !== null"
-            [repo]="row.repo" [status]="store.status().get(row.repo.id)" [place]="places().get(row.repo.id)" [of]="row.of"
-            [current]="store.activeTab() === row.repo.id" [reachable]="reachable() === row.repo.id"
-            (open)="store.openRepo(row.repo.id)" (star)="store.toggleFavorite(row.repo)"></li>
-        } @empty {
-          <li class="empty">
-            @if (!store.loaded()) { Lettura dei repository… }
-            @else if (store.repos().length) {
-              <p>Nessun repository corrisponde.</p> <button type="button" class="button" (click)="reset()">Mostra tutti</button>
+      <div class="result" [class.unseen]="!narrowed()">
+        <p role="status">{{ summary() }}</p>
+        @if (narrowed()) { <button type="button" class="button quiet" (click)="reset()">Mostra tutti</button> }
+      </div>
+      <div class="list" #list (keydown)="listKey($event)" (focusin)="focused($event)">
+        @for (section of sections(); track section.name) {
+          <h2 [id]="'section-' + section.name">{{ section.title }} @if (section.total) { <span class="total">{{ section.total }}</span> }</h2>
+          <ul [attr.aria-labelledby]="'section-' + section.name">
+            @for (row of section.rows; track row.repo.id) {
+              <li appRepoRow [attr.data-repo]="row.repo.id" [class.linked]="row.repo.main !== null"
+                [repo]="row.repo" [status]="store.status().get(row.repo.id)" [place]="places().get(row.repo.id)" [of]="row.of"
+                [current]="store.activeTab() === row.repo.id" [reachable]="reachable() === row.repo.id"
+                (open)="store.openRepo(row.repo.id)" (star)="star(row.repo)"></li>
             }
-            @else { Nessun repository nelle cartelle di questo workspace. Controllale nelle impostazioni. }
-          </li>
+          </ul>
+        } @empty {
+          @if (!store.loaded()) {
+            <div class="waiting" aria-hidden="true">@for (width of waiting; track $index) { <div><span class="bone"></span><span class="bone" [style.width.%]="width"></span></div> }</div>
+          } @else if (store.repos().length) {
+            <app-empty class="compact" icon="search" heading="Nessun repository corrisponde"><p>Cambia la ricerca o togli il filtro.</p></app-empty>
+          } @else {
+            <app-empty class="compact" icon="folder" heading="Nessun repository"><p>Le cartelle di questo workspace non ne contengono. Controllale nelle impostazioni.</p></app-empty>
+          }
         }
-      </ul>
-      <p class="summary" role="status">{{ summary() }}</p>
+      </div>
     </nav>
   `,
   styles: `
-    :host { flex: none; width: 310px; border-right: 1px solid var(--line); background: var(--side); }
+    :host { flex: none; width: 272px; border-right: 1px solid var(--line); background: var(--panel2); }
     nav { display: flex; flex-direction: column; height: 100%; }
-    .field { margin: 10px 14px 0; }
-    .filters { display: grid; grid-template-columns: repeat(4, auto); gap: 4px; padding: 8px 14px; }
-    .filters button { display: flex; flex-direction: column-reverse; align-items: center; min-width: 0; padding: 2px 0 3px; border: 1px solid var(--edge); border-radius: 6px; background: var(--bg); font-size: 11px; line-height: 1.25; white-space: nowrap; }
-    .filters b { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .filters button:hover { background: var(--select); }
-    .filters button[aria-pressed=true] { border-color: var(--accent); background: var(--accent); color: var(--bg); }
-    ul { flex: 1; overflow-y: auto; padding-bottom: 10px; }
-    .empty { padding: 14px; color: var(--muted); }
-    .empty .button { margin-top: 8px; }
-    .summary { padding: 8px 14px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
-    @media (max-width: 1250px) {
-      :host { width: 260px; }
-      .filters { gap: 3px; padding: 8px 8px; }
-      .filters button { font-size: 10.5px; }
-    }
+    .filters { display: flex; flex: none; gap: 5px; padding: 10px 10px 6px; }
+    .filters button { display: flex; flex: 1; align-items: center; justify-content: center; gap: 5px; height: 28px; padding: 0; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .filters b { font-weight: 600; }
+    .filters button:hover { border-color: var(--accent-line); background: var(--hover); color: var(--text); }
+    .filters button[aria-pressed=true] { border-color: var(--accent-line); background: var(--accent-bg); color: var(--accent); }
+    .result:not(.unseen) { display: flex; flex: none; align-items: center; justify-content: space-between; padding: 0 6px 2px 14px; color: var(--muted); font-size: 12px; }
+    .list { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 10px; }
+    h2 { display: flex; align-items: center; padding: 10px 14px 4px; color: var(--faint); font-size: 11px; font-weight: 650; }
+    .total { margin-left: auto; font-weight: 500; font-variant-numeric: tabular-nums; }
+    .waiting { display: grid; gap: 15px; padding: 14px 14px 0 42px; }
+    .waiting div { display: grid; gap: 7px; }
+    .waiting .bone:last-child { height: 7px; }
   `,
 })
 export class Sidebar {
   protected readonly store = inject(Store);
+  private readonly injector = inject(Injector);
   protected readonly filters = FILTERS;
-  private readonly search = viewChild.required<ElementRef<HTMLInputElement>>('search');
+  protected readonly icons = ICONS;
+  protected readonly hints = HINTS;
+  protected readonly waiting = [35, 70, 45, 35, 80, 55, 35, 65, 40, 75];
   private readonly list = viewChild.required<ElementRef<HTMLElement>>('list');
   private readonly lastFocused = signal<RepoId | null>(null);
 
   protected readonly places = computed(() => placesOf(this.store.repos()));
   protected readonly totals = computed(() => this.store.totals().get(this.store.active()?.id ?? ''));
+  protected readonly narrowed = computed(() => this.store.loaded() && (this.store.query().trim() !== '' || this.store.filter() !== null));
 
-  /** Preferiti in cima, poi l'ordine del workspace; i worktree seguono il loro repository. */
-  protected readonly rows = computed(() => {
+  /** Preferiti in cima, poi gli altri nell'ordine del workspace; i worktree seguono il loro repository. */
+  protected readonly sections = computed(() => {
     const repos = this.store.repos();
     const units = repos.filter((r) => r.main === null);
     const linked = Map.groupBy(repos.filter((r) => r.main !== null), (r) => r.main!);
-    return [...units.filter((r) => r.favorite), ...units.filter((r) => !r.favorite)].flatMap((unit) => {
+    const rows = (some: RepoInfo[]): Row[] => some.flatMap((unit) => {
       const visible = this.matches(unit);
       const below = (linked.get(unit.id) ?? []).filter((r) => this.matches(r));
       return [...(visible ? [{ repo: unit, of: undefined }] : []), ...below.map((repo) => ({ repo, of: visible ? undefined : unit.name }))];
     });
+    return [
+      { name: 'favorites', title: 'Preferiti', total: 0, rows: rows(units.filter((r) => r.favorite)) },
+      { name: 'all', title: 'Repository', total: this.narrowed() ? 0 : units.length, rows: rows(units.filter((r) => !r.favorite)) },
+    ].filter((section) => section.rows.length);
   });
+  private readonly rows = computed(() => this.sections().flatMap((section) => section.rows));
   /** L'elenco è una sola fermata del tasto Tab: la riga usata per ultima, quella aperta o la prima. */
   protected readonly reachable = computed(() => {
     const ids = this.rows().map((r) => r.repo.id);
     return [this.lastFocused(), this.store.activeTab()].find((id) => id !== null && ids.includes(id)) ?? ids[0] ?? null;
   });
-  protected readonly summary = computed(() => {
-    const repos = this.store.repos();
-    if (!repos.length) return '';
-    if (this.store.query().trim() || this.store.filter()) return `${this.rows().length} di ${repos.length} mostrati`;
-    const worktrees = repos.filter((r) => r.main !== null).length;
-    return [`${repos.length - worktrees} repository`, ...(worktrees ? [plural(worktrees, 'worktree', 'worktree')] : [])].join(', ');
-  });
+  protected readonly summary = computed(() => (
+    !this.store.loaded() ? 'Lettura dei repository…' : this.narrowed() ? `${this.rows().length} di ${this.store.repos().length} mostrati` : ''
+  ));
 
-  focusSearch(): void {
-    this.search().nativeElement.focus();
-    this.search().nativeElement.select();
+  focusFirst(): void { this.buttons()[0]?.focus(); }
+  openFirst(): void {
+    const first = this.rows()[0];
+    if (first) this.store.openRepo(first.repo.id);
   }
 
   private matches(repo: RepoInfo): boolean {
@@ -107,18 +129,20 @@ export class Sidebar {
     this.store.setFilter(this.store.filter() === filter ? null : filter);
   }
 
+  protected star(repo: RepoInfo): void {
+    void this.store.toggleFavorite(repo);
+    // La riga cambia sezione e viene ricreata: il fuoco deve restare sulla sua stella.
+    this.later(() => this.list().nativeElement.querySelector<HTMLElement>(`[data-repo="${CSS.escape(repo.id)}"] .star`)?.focus({ preventScroll: true }));
+  }
+
   protected reset(): void {
     this.store.setFilter(null);
     this.store.setQuery('');
-    this.focusSearch();
+    // Il pulsante appena premuto sparisce.
+    this.later(() => this.focusFirst());
   }
 
-  protected searchKey(event: KeyboardEvent): void {
-    if (event.key === 'ArrowDown') { event.preventDefault(); this.buttons()[0]?.focus(); }
-    if (event.key === 'Escape') this.store.setQuery('');
-    const first = this.rows()[0];
-    if (event.key === 'Enter' && first) this.store.openRepo(first.repo.id);
-  }
+  private later(write: () => void): void { afterNextRender({ write }, { injector: this.injector }); }
 
   protected listKey(event: KeyboardEvent): void {
     if (!(event.target as HTMLElement).matches('button.open')) return;

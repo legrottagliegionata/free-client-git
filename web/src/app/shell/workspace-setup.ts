@@ -4,12 +4,16 @@ import type { Workspace } from '../../../../shared/api';
 import { Api } from '../core/api';
 import { Store } from '../core/store';
 import { isAbsolutePath } from '../core/workspace-edit';
+import { Badge } from '../ui/badge';
+import { Empty } from '../ui/empty';
+import { Icon } from '../ui/icon';
 import { ChooseFolder } from './choose-folder';
+import { WorkspaceMark } from './workspace-mark';
 
 /** Come si apre in un dialogo. */
-export const SETUP_DIALOG = { panelClass: 'dialog', width: '640px', maxWidth: '94vw', ariaLabel: 'Aggiungi workspace' };
+export const SETUP_DIALOG = { panelClass: 'dialog', backdropClass: 'shade', width: '660px', maxWidth: '94vw', ariaLabel: 'Aggiungi workspace' };
 
-interface Proposal { ws: Workspace; name: string; chosen: boolean; known: string | null; itself: boolean }
+interface Proposal { ws: Workspace; look: Workspace; name: string; chosen: boolean; known: string | null; itself: boolean }
 
 const parentOf = (folder: string) => /^(.*[^\\/:])[\\/]+[^\\/]+$/.exec(folder)?.[1] ?? null;
 
@@ -19,49 +23,70 @@ const comparable = (folder: string) => folder.replace(/[\\/]+/g, '/').toLowerCas
 /** Propone un workspace per ogni sottocartella con almeno due repository, e la cartella stessa se li contiene direttamente. È la prima schermata, e il dialogo del pulsante +. */
 @Component({
   selector: 'app-workspace-setup',
-  imports: [ChooseFolder],
+  imports: [Badge, ChooseFolder, Empty, Icon, WorkspaceMark],
   template: `
-    <h1>{{ dialog ? 'Aggiungi workspace' : 'Benvenuto in GitWorkspaces' }}</h1>
-    <p>Indica la cartella che contiene i tuoi progetti: GitWorkspaces propone un workspace per ogni sottocartella con almeno due repository.</p>
-    <form (submit)="$event.preventDefault(); search(folder.value)">
-      <input class="field" name="folder" aria-label="Cartella dei progetti" placeholder="/Users/nome/progetti" autocomplete="off" spellcheck="false" [value]="searched()"
-        [attr.aria-invalid]="error() ? true : null" aria-describedby="setup-message" #folder>
-      <app-choose-folder (chosen)="search($event)" (failed)="error.set($event)" />
-      <button type="submit" class="button" [class.primary]="!proposals()?.length" [disabled]="busy()">Cerca</button>
-    </form>
-    <p id="setup-message" role="status" [class.error]="error()">{{ error() ?? (busy() ? 'Ricerca dei repository…' : empty() ? 'Qui ci sono meno di due repository. Se hai indicato un solo progetto, prova con la cartella che lo contiene.' : '') }}</p>
-    @if (empty() && parent(); as above) { <p><button type="button" class="button above" (click)="search(above)">Cerca in {{ above }}</button></p> }
-    @if (proposals(); as list) {
-      <ul>
-        @for (item of list; track item.ws.id) {
-          <li>
-            <input type="checkbox" [checked]="item.chosen" [disabled]="item.known !== null" [attr.aria-label]="'Crea ' + item.ws.name" (change)="change(item, { chosen: !item.chosen })">
-            <input class="field" name="name" [value]="item.name" [disabled]="!item.chosen" [attr.aria-label]="'Nome del workspace per ' + item.ws.roots[0]" #name (input)="change(item, { name: name.value })">
-            <span class="path">{{ item.ws.roots[0] }} @if (item.known !== null) { <em>già nel workspace {{ item.known }}</em> } @else if (item.itself) { <em>questa cartella, con tutti i suoi repository</em> }</span>
-          </li>
-        }
-      </ul>
-    }
-    <div class="actions">
-      @if (dialog) { <button type="button" class="button" (click)="dialog.close()">Annulla</button> }
+    <header [class.dialog-head]="dialog">
+      <div>
+        <h1>{{ dialog ? 'Aggiungi workspace' : 'Benvenuto in GitWorkspaces' }}</h1>
+        <p>Indica la cartella che contiene i tuoi progetti: GitWorkspaces propone un workspace per ogni sottocartella con almeno due repository.</p>
+      </div>
+    </header>
+    <div class="content">
+      <form (submit)="$event.preventDefault(); search(folder.value)">
+        <input class="field" name="folder" aria-label="Cartella dei progetti" placeholder="/Users/nome/progetti" autocomplete="off" spellcheck="false" [value]="searched()"
+          [attr.aria-invalid]="error() ? true : null" aria-describedby="setup-message" #folder>
+        <app-choose-folder (chosen)="search($event)" (failed)="error.set($event)" />
+        <button type="submit" class="button" [class.primary]="!proposals()?.length" [disabled]="busy()"><app-icon [name]="busy() ? 'wait' : 'search'" />Cerca</button>
+      </form>
+      <p id="setup-message" role="status" [class.error]="error()">{{ error() ?? (busy() ? 'Ricerca dei repository…' : empty() ? 'Qui ci sono meno di due repository. Se hai indicato un solo progetto, prova con la cartella che lo contiene.' : '') }}</p>
+      @if (empty() && parent(); as above) { <p><button type="button" class="button above" (click)="search(above)"><app-icon name="folder" />Cerca in {{ above }}</button></p> }
       @if (proposals()?.length) {
-        <button type="button" class="button primary" [disabled]="!chosen().length || busy()" (click)="create()">Crea {{ chosen().length }} workspace</button>
+        <ul class="card">
+          @for (item of proposals(); track item.ws.id) {
+            <li [class.off]="!item.chosen">
+              <input type="checkbox" [checked]="item.chosen" [disabled]="item.known !== null" [attr.aria-label]="'Crea ' + item.ws.name" (change)="change(item, { chosen: !item.chosen })">
+              <app-workspace-mark class="large" [workspace]="{ id: item.look.id, name: item.name || item.look.name }" />
+              <span class="what">
+                <input class="field" name="name" [value]="item.name" [disabled]="!item.chosen" [attr.aria-label]="'Nome del workspace per ' + item.ws.roots[0]" #name (input)="change(item, { name: name.value })">
+                <span class="path">{{ item.ws.roots[0] }}</span>
+              </span>
+              @if (item.known !== null) { <app-badge icon="check">già nel workspace {{ item.known }}</app-badge> } @else if (item.itself) { <app-badge icon="folder">questa cartella, con tutti i suoi repository</app-badge> }
+            </li>
+          }
+        </ul>
+      } @else if (!dialog && !busy() && !proposals()) {
+        <app-empty class="compact" icon="folder" heading="Che cos’è un workspace"><p>Un gruppo di repository che usi insieme: ne vedi branch, modifiche e commit da inviare in un’unica finestra. Potrai sempre cambiarlo o aggiungerne altri.</p></app-empty>
       }
     </div>
+    @if (dialog || proposals()?.length) {
+      <div class="dialog-foot">
+        @if (dialog) { <button type="button" class="button" (click)="dialog.close()">Annulla</button> }
+        @if (proposals()?.length) {
+          <button type="button" class="button primary" [disabled]="!chosen().length || busy()" (click)="create()"><app-icon name="check" />Crea {{ chosen().length }} workspace</button>
+        }
+      </div>
+    }
   `,
   styles: `
-    .above { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; text-align: left; }
-    :host { display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 640px; max-height: 88vh; padding: 20px 22px; }
-    h1 { font-size: 18px; font-weight: 650; }
-    form { display: flex; gap: 8px; }
+    :host { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; max-height: 88vh; }
+    header:not(.dialog-head) { padding: 24px 24px 0; text-align: center; }
+    header:not(.dialog-head) h1 { margin-bottom: 6px; font-size: 19px; }
+    header:not(.dialog-head) p { max-width: 460px; margin: 0 auto; color: var(--muted); }
+    .content { display: flex; flex-direction: column; gap: 10px; min-height: 0; padding: 18px 20px; }
+    form { display: flex; flex: none; gap: 8px; }
     form .field { flex: 1; min-width: 0; }
-    #setup-message { min-height: 18px; color: var(--muted); }
+    #setup-message { color: var(--muted); }
+    #setup-message:empty { display: none; }
     #setup-message.error { color: var(--bad); }
-    ul { flex: 1; min-height: 0; overflow-y: auto; border-top: 1px solid var(--line); }
-    li { display: flex; align-items: center; gap: 10px; padding: 7px 2px; border-bottom: 1px solid var(--line); }
-    li .field { width: 180px; }
-    .path { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; color: var(--muted); }
-    .actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .above { max-width: 100%; height: auto; min-height: 32px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+    ul { min-height: 0; margin: 1px; overflow-y: auto; }
+    li { display: flex; align-items: center; gap: 12px; min-height: 64px; padding: 9px 14px; }
+    li + li { border-top: 1px solid var(--line2); }
+    li.off app-workspace-mark { opacity: .55; }
+    .what { display: grid; flex: 1; gap: 3px; min-width: 0; }
+    .what .field { width: 100%; max-width: 300px; height: 28px; padding: 0 8px; border-color: var(--line); border-radius: var(--radius-small); background: var(--panel2); font-weight: 600; }
+    .what .field:not(:disabled):is(:hover, :focus-visible) { border-color: var(--edge); background: var(--panel); }
+    .path { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   `,
 })
 export class WorkspaceSetup {
@@ -92,10 +117,11 @@ export class WorkspaceSetup {
     await this.working(async () => {
       const found = await this.api.propose(folder);
       this.proposals.set(found.map((ws) => {
-        const known = this.store.workspaces().find((w) => w.roots.some((root) => ws.roots.includes(root)))?.name ?? null;
+        const existing = this.store.workspaces().find((w) => w.roots.some((root) => ws.roots.includes(root)));
+        const known = existing?.name ?? null;
         const itself = comparable(ws.roots[0]!) === comparable(folder);
         // Insieme alle sue sottocartelle la cartella ripeterebbe gli stessi repository: la sceglie l'utente.
-        return { ws, name: ws.name, chosen: known === null && (!itself || found.length === 1), known, itself };
+        return { ws, look: existing ?? ws, name: ws.name, chosen: known === null && (!itself || found.length === 1), known, itself };
       }));
     });
   }
