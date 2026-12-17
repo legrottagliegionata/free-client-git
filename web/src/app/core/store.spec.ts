@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import type { ChangeKind } from '../../../../shared/api';
 import { changes, FakeApi, repo, status, workspace } from '../testing/fake-api';
 import { Api, ApiError } from './api';
 import { Store } from './store';
@@ -577,7 +578,31 @@ describe('Store', () => {
       api.ticketReads.length = 0;
     });
     const since = () => api.calls.slice(mark).map((c) => c.name);
-    const say = (repo: string, what?: 'index' | 'refs' | 'worktrees') => api.emit({ type: 'changed', repo, what });
+    const say = (repo: string, what?: ChangeKind) => api.emit({ type: 'changed', repo, what });
+
+    it('un commit in uno di molti worktree: una richiesta sola, con i file di uno e i riferimenti di tutti', async () => {
+      const many = Array.from({ length: 14 }, (_, n) => `wt${n}`);
+      api.add(workspace('w4'), [repo('m'), ...many.map((id) => repo(id, { main: 'm' }))]);
+      store = await started(api);
+      store.followTickets();
+      store.selectWorkspace('w4');
+      await settle(5_000);
+      const before = [api.count('status:w4'), api.count('repos:w4')];
+      api.statusReads.length = 0;
+      api.ticketReads.length = 0;
+      say('wt3', 'index');
+      for (const id of ['m', ...many]) say(id, 'shared');
+      await settle(5_000);
+      expect(api.statusReads).toEqual([{ full: ['wt3'], shared: ['m', ...many.filter((id) => id !== 'wt3')] }]);
+      expect(api.ticketReads.map((ids) => ids!.toSorted())).toEqual([['m', ...many].toSorted()]);
+      expect([api.count('status:w4'), api.count('repos:w4')]).toEqual(before);
+    });
+
+    it('un tag: né stato né ticket né elenco', async () => {
+      say('a', 'tags');
+      await settle(5_000);
+      expect(since()).toEqual([]);
+    });
 
     it('l\'indice: solo lo stato di quel repository', async () => {
       say('a', 'index');
@@ -689,7 +714,7 @@ describe('Store', () => {
     const counts = () => ['a', 'b'].flatMap((id) => [store.readingsOf(id), store.historyOf(id)]);
     /** Di quanto sono cresciuti: file di a, storia di a, file di b, storia di b. */
     const grown = () => { const now = counts(); const by = now.map((n, at) => n - before[at]!); before = now; return by; };
-    const say = async (repos: string[], what?: 'index' | 'refs' | 'worktrees') => { for (const repo of repos) api.emit({ type: 'changed', repo, what }); await settle(5_000); };
+    const say = async (repos: string[], what?: ChangeKind) => { for (const repo of repos) api.emit({ type: 'changed', repo, what }); await settle(5_000); };
     beforeEach(async () => {
       api.add(workspace('w3'), 'abcdefgh'.split('').map((id) => repo(id)));
       store = await started(api);
@@ -701,16 +726,24 @@ describe('Store', () => {
     it('l\'indice: i file, non la storia; i riferimenti o un avviso che non dice che cosa: tutto', async () => {
       await say(['a'], 'index');
       expect(grown()).toEqual([1, 0, 0, 0]);
-      for (const what of ['refs', 'worktrees', undefined] as const) {
+      for (const what of ['refs', 'shared', 'worktrees', undefined] as const) {
         await say(['a'], what);
         expect(grown()).toEqual([1, 1, 0, 0]);
       }
     });
 
-    it('i cambiamenti di altri repository non contano, nemmeno quando sono tanti da rileggere tutto il workspace', async () => {
+    it('un tag creato o tolto è solo storia', async () => {
+      await say(['a'], 'tags');
+      expect(grown()).toEqual([0, 1, 0, 0]);
+      for (const what of ['index', 'tags'] as const) api.emit({ type: 'changed', repo: 'a', what });
+      await settle(5_000);
+      expect(grown()).toEqual([1, 1, 0, 0]);
+    });
+
+    it('i cambiamenti di altri repository non contano, nemmeno quando sono tanti', async () => {
       const whole = api.count('status:w3');
       await say(['b', 'c', 'd', 'e', 'f', 'g', 'h'], 'refs');
-      expect(api.count('status:w3')).toBe(whole + 1);
+      expect(api.count('status:w3')).toBe(whole);
       expect(grown()).toEqual([0, 0, 1, 1]);
       await say(['a', 'c', 'd', 'e', 'f', 'g', 'h'], 'index');
       expect(grown()).toEqual([1, 0, 0, 0]);
@@ -725,7 +758,7 @@ describe('Store', () => {
       expect(grown()).toEqual([1, 1, 0, 0]);
     });
 
-    it('"Aggiorna", il ritorno alla finestra e il controllo periodico della tab aperta valgono per tutto: un tag non dà avvisi', async () => {
+    it('"Aggiorna", il ritorno alla finestra e il controllo periodico della tab aperta valgono per tutto: un avviso può perdersi', async () => {
       await store.refresh();
       expect(grown()).toEqual([1, 1, 1, 1]);
       window.dispatchEvent(new Event('focus'));

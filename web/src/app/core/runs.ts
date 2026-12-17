@@ -59,6 +59,8 @@ export class Runs {
   private readonly store = inject(Store);
   readonly mine = signal<readonly GroupRun[]>([]);
   readonly others = signal<readonly FoundJob[]>([]);
+  /** L'ultimo elenco dei lavori letto dal server, di ogni tipo: chi segue le operazioni sui singoli repository parte da qui. */
+  readonly seen = signal<{ asked: number; jobs: readonly { ws: string; info: JobInfo }[] } | null>(null);
   /** Solo della pagina com'era prima: ciò che parte dopo lo segue chi lo ha avviato. */
   private readonly loadedAt = Date.now();
   private readonly following = () => this.others().some((job) => !job.ended) || this.mine().some((run) => run.lost() && !run.ended());
@@ -67,7 +69,11 @@ export class Runs {
     // Alla partenza, al ritorno del server e quando una risposta si interrompe; poi finché c'è qualcosa da seguire, perché nessun evento ne dice la fine.
     const workspaces = computed(() => this.store.workspaces().length);
     const lost = computed(() => this.mine().some((run) => run.lost() && !run.ended()));
-    effect(() => { if (!this.store.offline() && (workspaces() || lost())) untracked(() => void this.look()); });
+    effect(() => {
+      // Si leggono tutti prima di decidere: un segnale che non si legge non fa ripartire l'effetto.
+      const [offline, some, interrupted] = [this.store.offline(), workspaces() > 0, lost()];
+      if (!offline && (some || interrupted)) untracked(() => void this.look());
+    });
     inject(DestroyRef).onDestroy(() => { clearTimeout(this.timer); this.gone = true; });
   }
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -77,12 +83,14 @@ export class Runs {
   private async look(): Promise<void> {
     clearTimeout(this.timer);
     const turn = ++this.turn;
+    const asked = Date.now();
     const workspaces = this.store.workspaces().map((w) => w.id);
     let jobs: { ws: string; info: JobInfo }[];
     try {
       jobs = (await Promise.all(workspaces.map(async (ws) => (await this.api.jobs(ws)).map((info) => ({ ws, info }))))).flat();
     } catch { /* se il server non risponde lo dice già l'avviso di connessione, e al suo ritorno si ricomincia */ return; }
     if (this.gone || turn !== this.turn) return;
+    this.seen.set({ asked, jobs });
     this.recover(jobs);
     const known = new Map(jobs.map((j) => [j.info.id, j.info]));
     for (const run of this.mine()) {

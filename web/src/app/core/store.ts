@@ -1,5 +1,6 @@
 import { computed, DestroyRef, inject, Service, signal } from '@angular/core';
 import type { ChangeKind, RepoId, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace } from '../../../../shared/api';
+import { both, touchesBranches, touchesFiles, touchesHistory } from '../../../../shared/change';
 import { Api, ApiError } from './api';
 import { keepPresence } from './presence';
 import { totalsOf, type RepoFilter, type Totals } from './repos';
@@ -28,9 +29,6 @@ const TICKETS_GAP_MS = 1_500;
 const WHOLE_TICKETS_MS = 60_000;
 // Meno di 5 minuti di mezzo giro di POLL_MS: la lettura finisce poco dopo un controllo, e si aspetterebbe quello dopo ancora.
 const SURE_TICKETS_MS = 5 * 60_000 - POLL_MS / 2;
-/** Oltre questo numero di repository cambiati insieme conviene una lettura unica. */
-const FEW = 5;
-const WIDTH: Record<ChangeKind, number> = { index: 0, refs: 1, worktrees: 2 };
 
 /** Ciò che si sa di un workspace. Ogni risposta finisce qui sotto il proprio workspace: una in ritardo non può toccare quello attivo. */
 interface Data {
@@ -472,7 +470,8 @@ export class Store {
         state.again = false;
         await this.readList(ws, signal);
         const { repos, status } = this.data().get(ws) ?? NO_DATA;
-        await Promise.all((repos ?? []).filter((r) => !status.has(r.id)).map((r) => this.readStatus(ws, r.id, signal)));
+        const unread = (repos ?? []).filter((r) => !status.has(r.id)).map((r) => r.id);
+        if (unread.length) await this.readStatus(ws, unread, signal);
       } while (state.again);
     } catch (error) {
       if (!signal.aborted && ws === this.selected()) this.report(error);
@@ -498,7 +497,10 @@ export class Store {
     this.suspects.delete(key);
     const history = why === 'history' || !old || !same(heads(old), heads(line));
     if (!why && !history && same(old, line)) return;
-    this.readings.update((all) => { const before = all.get(key) ?? { files: 0, history: 0 }; return new Map(all).set(key, { files: before.files + 1, history: before.history + Number(history) }); });
+    this.grow(key, 1, Number(history));
+  }
+  private grow(key: string, files: number, history: number): void {
+    this.readings.update((all) => { const before = all.get(key) ?? { files: 0, history: 0 }; return new Map(all).set(key, { files: before.files + files, history: before.history + history }); });
   }
 
   private readonly stale = new Map<string, Reading>();
@@ -511,9 +513,8 @@ export class Store {
   private readonly appliedList = new Map<string, number>();
   private readonly appliedTurn = new Map<string, number>();
 
-  /** changed: i repository che possono essere cambiati, quando si sa; altrimenti tutti quelli di cui si rilegge lo stato. */
-  private mark(ws: string, what: Reading, changed?: readonly RepoId[]): void {
-    if (what.status) this.suspect(ws, changed ?? (this.data().get(ws)?.repos ?? []).map((r) => r.id));
+  private mark(ws: string, what: Reading): void {
+    if (what.status) this.suspect(ws, (this.data().get(ws)?.repos ?? []).map((r) => r.id));
     const old = this.stale.get(ws);
     this.stale.set(ws, { repos: what.repos || (old?.repos ?? false), status: what.status || (old?.status ?? false) });
   }
@@ -566,12 +567,15 @@ export class Store {
     this.listedAt.set(ws, Date.now());
   }
 
-  /** Vero se un repository ha cominciato a dare errore: di solito la sua cartella non c'è più, e l'elenco va riletto. */
-  private async readStatus(ws: string, repo: RepoId | undefined, signal: AbortSignal): Promise<boolean> {
+  /**
+   * full: solo questi repository; senza, tutti. shared: altri di cui sono cambiati solo i riferimenti.
+   * Vero se un repository ha cominciato a dare errore: di solito la sua cartella non c'è più, e l'elenco va riletto.
+   */
+  private async readStatus(ws: string, full: readonly RepoId[] | undefined, signal: AbortSignal, shared: readonly RepoId[] = []): Promise<boolean> {
     const turn = ++this.turn;
     const before = this.config();
     let failing = false;
-    for await (const line of this.api.status(ws, repo, signal)) {
+    for await (const line of this.api.status(ws, full, signal, shared)) {
       signal.throwIfAborted();
       const key = `${ws} ${line.id}`;
       // Una lettura lunga può consegnare una riga più vecchia di quella già letta da una richiesta partita dopo.
@@ -592,15 +596,12 @@ export class Store {
     return failing;
   }
 
-  private async readSome(ws: string, ids: readonly RepoId[]): Promise<void> {
-    if (ids.length > FEW) {
-      this.mark(ws, { repos: false, status: true }, []);
-      return this.restart();
-    }
+  /** In una richiesta sola: ciò che un repository e i suoi worktree hanno in comune il server lo legge una volta per richiesta. */
+  private async readSome(ws: string, full: readonly RepoId[], shared: readonly RepoId[] = []): Promise<void> {
+    if (!full.length && !shared.length) return;
     const { signal } = this.life;
     try {
-      const failing = await Promise.all(ids.map((id) => this.readStatus(ws, id, signal)));
-      if (failing.includes(true)) await this.readList(ws, signal);
+      if (await this.readStatus(ws, full, signal, shared)) await this.readList(ws, signal);
     } catch (error) {
       if (signal.aborted) return;
       // Repository sparito: l'elenco è cambiato.
@@ -690,20 +691,20 @@ export class Store {
     if (event.type === 'alive') this.build.set(event.build ?? null);
     if (event.type === 'workspaces') this.reload();
     if (event.type !== 'changed') return;
-    // Di più avvisi vale il più ampio; uno che non dice che cosa è cambiato vale per tutto.
-    const { what = 'worktrees' } = event;
-    const before = this.changed.get(event.repo);
-    if (!before || WIDTH[what] > WIDTH[before]) this.changed.set(event.repo, what);
+    // Un avviso che non dice che cosa è cambiato vale per tutto.
+    this.changed.set(event.repo, both(this.changed.get(event.repo), event.what ?? 'worktrees'));
     this.changedTimer ??= setTimeout(() => {
       this.changedTimer = undefined;
       const changed = new Map(this.changed);
       this.changed.clear();
       for (const [ws, { repos }] of this.data()) {
         const here = [...changed.keys()].filter((id) => repos?.some((r) => r.id === id));
-        if (!here.length) continue;
-        for (const id of here) this.suspect(ws, [id], changed.get(id) === 'index' ? 'files' : 'history');
-        void this.readSome(ws, here);
-        const branches = here.filter((id) => changed.get(id) !== 'index');
+        const where = (test: (what: ChangeKind) => boolean) => here.filter((id) => test(changed.get(id)!));
+        const [files, branches] = [where(touchesFiles), where(touchesBranches)];
+        for (const id of [...files, ...branches]) this.suspect(ws, [id], touchesHistory(changed.get(id)!) ? 'history' : 'files');
+        // Dei soli tag lo stato non dice nulla: lo sa solo chi mostra il grafo.
+        for (const id of where((what) => touchesHistory(what) && !touchesBranches(what))) this.grow(`${ws} ${id}`, 0, 1);
+        void this.readSome(ws, files, branches.filter((id) => !files.includes(id)));
         if (branches.length) this.touchTickets(ws, branches);
         if (here.some((id) => changed.get(id) === 'worktrees')) void this.relist(ws);
       }
@@ -736,7 +737,7 @@ export class Store {
     if (Date.now() - (whole ?? this.ticketsAt) >= wait) this.touchTickets(ws, null);
     const tab = this.activeTab();
     const list = this.old(this.listedAt, ws);
-    // Anche i commit: un tag, per esempio, non dà avvisi.
+    // Anche i commit: un avviso può perdersi.
     if (tab !== 'overview') { this.suspect(ws, [tab]); void this.readSome(ws, [tab]); }
     if (tab !== 'overview' && !list) return;
     this.mark(ws, { repos: list, status: tab === 'overview' });

@@ -92,6 +92,8 @@ export class FakeApi implements Shape {
   /** La risposta di run si interrompe dopo l'output, mentre il lavoro continua. */
   cutRun = false;
   replacedBy = new Map<string, Partial<Replaced>>();
+  /** Repository indicati da ogni lettura dello stato che non è di tutti. */
+  statusReads: { full: string[]; shared: string[] }[] = [];
   /** Repository indicati da ogni lettura dei ticket; null: tutti. */
   ticketReads: (string[] | null)[] = [];
   bodies = new Map<string, string>();
@@ -168,12 +170,17 @@ export class FakeApi implements Shape {
   async propose(_folder: string, signal?: AbortSignal) { await this.enter('propose', signal); return structuredClone(this.proposals); }
   async repos(ws: string, signal?: AbortSignal) { await this.enter(`repos:${ws}`, signal); this.known(ws); return structuredClone(this.reposBy.get(ws) ?? []); }
   /** Una riga alla volta e non nell'ordine dell'elenco, come arrivano dal server. */
-  async *status(ws: string, id?: string, signal?: AbortSignal) {
+  async *status(ws: string, full?: readonly string[], signal?: AbortSignal, shared: readonly string[] = []) {
     const all = structuredClone(this.statusBy.get(ws) ?? []).map((line) => this.integrated(ws, line)).reverse();
-    await this.enter(id === undefined ? `status:${ws}` : `status:${ws}:${id}`, signal);
-    this.known(ws, id);
+    const asked = full && [...full, ...shared];
+    if (full) this.statusReads.push({ full: [...full], shared: [...shared] });
+    // Trattenere un repository trattiene solo le richieste che lo comprendono.
+    if (full) await Promise.all([...full.map((id) => this.enter(`status:${ws}:${id}`, signal)), ...shared.map((id) => this.enter(`shared:${ws}:${id}`, signal))]);
+    else await this.enter(`status:${ws}`, signal);
+    this.known(ws);
+    if (asked?.length && !this.reposBy.get(ws)?.some((r) => asked.includes(r.id))) throw new ApiError('Repository sconosciuto', 404);
     for (const line of all) {
-      if (id !== undefined && line.id !== id) continue;
+      if (asked && !asked.includes(line.id)) continue;
       await null;
       yield line;
     }

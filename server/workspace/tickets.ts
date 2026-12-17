@@ -2,6 +2,7 @@ import type { BranchInfo, RepoId, RepoInfo, Ticket, TicketBranch, Workspace } fr
 import { choicesFor, MissingCache, scanRepo, shortName, type RepoScan } from '../git/branches';
 import { GitError } from '../git/run';
 import { repoPaths } from './discover';
+import { Memory } from './memory';
 
 function compile(source: string): RegExp {
   try {
@@ -11,40 +12,20 @@ function compile(source: string): RegExp {
   }
 }
 
-interface Kept { path: string; common: string; choices: string; scan: RepoScan; turn: number }
-
 /**
- * L'ultima lettura dei branch di ogni repository di un workspace, da riusare finché nulla la smentisce: un cambiamento segnalato
- * (touch), un altro percorso, un'altra scelta dell'utente su integrazione o branch conclusi. Le letture non riuscite non si conservano.
+ * I branch già letti di un workspace. Una voce non vale più nemmeno con un altro percorso, o con un'altra scelta dell'utente su
+ * integrazione o branch conclusi. Le letture non riuscite non si conservano.
  */
-export class ScanMemory {
-  private readonly kept = new Map<RepoId, Kept>();
-  private readonly touched = new Map<RepoId, number>();
-  private turn = 0;
-
-  /** Ciò che si sa di questi repository non vale più; chi comincia a leggere adesso vede già il cambiamento. Restituisce il turno da usare per conservare. */
-  touch(ids: readonly RepoId[]): number {
-    this.turn++;
-    for (const id of ids) this.touched.set(id, this.turn);
-    return this.turn;
-  }
+export class ScanMemory extends Memory<{ turn: number; path: string; common: string; choices: string; scan: RepoScan }> {
   /** Cartella comune di git, se il percorso è quello di allora e non è stato segnalato nulla. */
   common(repo: RepoInfo): string | null {
-    const kept = this.kept.get(repo.id);
-    return kept?.path === repo.path && this.current(kept, [repo.id]) ? kept.common : null;
+    const kept = this.peek(repo.id);
+    return kept?.path === repo.path ? kept.common : null;
   }
   /** family: tutti i repository con la stessa cartella comune, perché l'avviso può riguardare un altro worktree. */
   get(repo: RepoInfo, family: readonly RepoId[], common: string, choices: string): RepoScan | null {
-    const kept = this.kept.get(repo.id);
-    return kept && kept.path === repo.path && kept.common === common && kept.choices === choices && this.current(kept, family) ? kept.scan : null;
-  }
-  private current(kept: Kept, ids: readonly RepoId[]): boolean { return ids.every((id) => kept.turn >= (this.touched.get(id) ?? 0)); }
-  /** Una lettura lenta non prende il posto di una cominciata dopo. */
-  keep(id: RepoId, entry: Kept): void { if (entry.turn >= (this.kept.get(id)?.turn ?? 0)) this.kept.set(id, entry); }
-  /** Dimentica chi non è più nell'elenco. */
-  retain(repos: readonly RepoInfo[]): void {
-    const present = new Set(repos.map((r) => r.id));
-    for (const id of this.kept.keys()) if (!present.has(id)) this.kept.delete(id);
+    const kept = this.peek(repo.id, family);
+    return kept?.path === repo.path && kept.common === common && kept.choices === choices ? kept.scan : null;
   }
 }
 
@@ -87,7 +68,7 @@ export async function buildTickets(ws: Workspace, repos: RepoInfo[], memory = ne
       return { repo, scan };
     } catch { incomplete = true; return null; }
   }))).filter((s): s is Scanned => s !== null);
-  memory.retain(repos);
+  memory.retain(new Set(repos.map((r) => r.id)));
 
   const drafts = new Map<string | null, Draft>();
   const add = (repo: RepoInfo, branch: BranchInfo, remoteOnly: boolean) => {

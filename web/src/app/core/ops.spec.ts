@@ -92,6 +92,21 @@ describe('operazioni su un repository', () => {
     expect(run.outcome()).toBeNull();
   });
 
+  it('un elenco chiesto al server prima che cominciasse non dice nulla di lei: resta in corso', async () => {
+    const late = Promise.withResolvers<[]>();
+    vi.spyOn(api, 'jobs').mockImplementationOnce(() => late.promise);
+    await load();
+    api.cutRun = true;
+    const release = api.hold('end:push');
+    const run = ops.start('w1', 'a', { op: 'push', ref: 'refs/heads/x', sha: 'a'.repeat(40) }, 'top')!;
+    await settle();
+    late.resolve([]);
+    await settle();
+    expect([run.lost(), run.busy(), run.ended()]).toEqual([true, true, false]);
+    release();
+    await until(() => expect(run.outcome()).toMatchObject({ ok: true }));
+  });
+
   it('se la connessione cade prima di sapere se è partita, l\'esito è ignoto', async () => {
     api.errors.set('op:push', new ApiError('GitWorkspaces non risponde', 0));
     const run = ops.start('w1', 'a', { op: 'push', ref: 'refs/heads/x', sha: 'a'.repeat(40) }, 'top')!;

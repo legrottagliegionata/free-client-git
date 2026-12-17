@@ -143,7 +143,7 @@ describe('buildTickets', () => {
   it('la seconda chiamata a dati invariati non esegue git cherry', async () => {
     const a = await repoWith('feature/S3-1-a');
     const repos = [await info(a)];
-    const cherry = () => vi.mocked(git).mock.calls.filter(([, args]) => args[0] === 'cherry').length;
+    const cherry = () => vi.mocked(git).mock.calls.filter(([, args]) => args.includes('--cherry-mark')).length;
     vi.mocked(git).mockClear();
     const first = await buildTickets(workspace(), repos);
     expect(cherry()).toBe(1);
@@ -217,7 +217,7 @@ describe('buildTickets', () => {
     expect((await buildTickets(workspace({ ticketPattern: 'S3-1-a' }), repos))[0]).toMatchObject({ closed: true });
     const original = vi.mocked(git).getMockImplementation()!;
     vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) =>
-      args[0] === 'cherry' ? Promise.reject(new Error('guasto')) : original(cwd, args, opts)) as typeof git);
+      args.includes('--cherry-mark') ? Promise.reject(new Error('guasto')) : original(cwd, args, opts)) as typeof git);
     try {
       expect((await buildTickets(workspace(), repos))[0]).toMatchObject({ code: 'S3-1', closed: false });
     } finally {
@@ -462,6 +462,19 @@ describe('buildTickets rilegge solo ciò che serve', () => {
     try { expect((await buildTickets(ws, repos, memory, [repos[0]!.id])).flatMap((t) => t.groups.flatMap((g) => g.branches.map((x) => x.repo)))).not.toContain(repos[0]!.id); } finally { vi.mocked(git).mockImplementation(original); }
     expect(await buildTickets(ws, repos, memory, [])).toEqual(await fresh(ws, repos));
   });
+
+  it('un fetch che sposta develop costa poco anche con molti branch, ognuno con i suoi commit', async () => {
+    const names = Array.from({ length: 15 }, (_, n) => `feature/S3-${n}-x`);
+    const a = await repoWith(...names);
+    const repos = [await info(a)];
+    const memory = new ScanMemory();
+    await buildTickets(workspace(), repos, memory);
+    const sha = a.git('commit-tree', '-p', 'origin/develop', '-m', 'altrui', 'develop^{tree}').trim();
+    a.git('update-ref', 'refs/remotes/origin/develop', sha);
+    const { result, ran } = await during(() => buildTickets(workspace(), repos, memory, [repos[0]!.id]));
+    expect(result.every((t) => t.groups[0]!.branches[0]!.branch.late === 1)).toBe(true);
+    expect(ran[a.path]).toBeLessThanOrEqual(22);
+  }, 30_000);
 
   it('senza indicare nulla si rilegge tutto, anche ciò che nessuno ha segnalato', async () => {
     const { a, repos, memory, ws } = await three();

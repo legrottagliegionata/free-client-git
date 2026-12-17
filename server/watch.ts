@@ -1,28 +1,31 @@
 import { existsSync, readdirSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import type { ChangeKind, RepoId, RepoInfo } from '../shared/api';
+import { both } from '../shared/change';
 import { repoPaths } from './workspace/discover';
 
 const GROUP_MS = 300;
-const IGNORED_DIRS = new Set(['objects', 'logs']);
+const RETRY_MS = 1_000;
+const RETRIES = 5;
+const IGNORED = new Set(['objects', 'logs', 'gc.pid', 'gc.log']);
 
-const REF_FOLDERS = new Set(['heads', 'remotes']);
+/** Che cosa cambia per ogni voce di refs; le altre non interessano a nessuno. */
+const REFS = new Map<string, ChangeKind>([['heads', 'shared'], ['remotes', 'shared'], ['stash', 'shared'], ['tags', 'tags']]);
 
-// Ciò che nella cartella git riguarda solo lo stato di quel repository: l'indice e le operazioni in sospeso. Tutto il resto, anche
-// ciò che non si conosce, si tratta come un cambiamento dei riferimenti: nel dubbio si rilegge di più.
+// Ciò che nella cartella git riguarda solo lo stato di quel repository: l'indice e le operazioni in sospeso.
 const OWN_STATE = /^(?:index|COMMIT_EDITMSG|ORIG_HEAD|AUTO_MERGE|MERGE_(?:HEAD|MSG|MODE|RR)|SQUASH_MSG|(?:CHERRY_PICK|REVERT|REBASE)_HEAD|rebase-(?:merge|apply)|sequencer)$/;
+// Ciò che cambia solo i riferimenti in comune, come un fetch. Tutto il resto, anche ciò che non si conosce, può cambiare lo stato dei
+// file di ognuno (configurazione, file da ignorare): nel dubbio si rilegge di più.
+const SHARED = new Set(['FETCH_HEAD', 'packed-refs', 'packed-refs.new', 'refs', 'shallow']);
 
 type Kind = 'gitdir' | 'refs' | 'worktrees';
-
-const WIDTH: Record<ChangeKind, number> = { index: 0, refs: 1, worktrees: 2 };
-const wider = (a: ChangeKind | undefined, b: ChangeKind): ChangeKind => (a !== undefined && WIDTH[a] > WIDTH[b] ? a : b);
 
 // Un nome di branch può essere "logs/y": le cartelle da ignorare valgono solo nella cartella git, non dentro refs.
 function ignored(kind: Kind, name: string | null): boolean {
   if (name === null) return false;
   if (name.endsWith('.lock')) return true;
   const first = name.split(/[\\/]/)[0]!;
-  return kind === 'gitdir' ? IGNORED_DIRS.has(first) : kind === 'refs' && !REF_FOLDERS.has(first);
+  return kind === 'gitdir' ? IGNORED.has(first) : kind === 'refs' && !REFS.has(first);
 }
 
 function worktreeNames(commonDir: string): string {
@@ -33,6 +36,8 @@ function worktreeNames(commonDir: string): string {
 interface Family {
   commonDir: string;
   ids: RepoId[];
+  /** Di chi è ogni cartella git. */
+  own: Map<string, RepoId[]>;
   worktrees: string;
   /** Avvisi da dare. */
   pending: Map<RepoId, ChangeKind>;
@@ -50,13 +55,14 @@ export interface Watching {
 }
 
 /**
- * Segue la cartella git di ogni repository e di ogni worktree (senza scendere), l'elenco dei worktree, e i riferimenti in refs/heads e refs/remotes.
- * Le modifiche ravvicinate dello stesso repository diventano una notifica sola, con il cambiamento più ampio.
+ * Segue la cartella git di ogni repository e di ogni worktree (senza scendere), l'elenco dei worktree, e i riferimenti: branch, branch remoti, tag e stash.
+ * Le modifiche ravvicinate dello stesso repository diventano una notifica sola, che le comprende tutte.
  * `ready` si risolve quando gli osservatori sono attivi.
  */
 export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: ChangeKind) => void): Watching {
   const watchers: FSWatcher[] = [];
   const families: Family[] = [];
+  const retries = new Set<NodeJS.Timeout>();
   let closed = false;
   let broken = false;
 
@@ -67,7 +73,7 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: Chang
       family.check = false;
       const now = worktreeNames(family.commonDir);
       // Alcuni sistemi segnalano la cartella dei worktree anche quando cambia solo il contenuto di uno di essi.
-      if (now !== family.worktrees) for (const id of family.ids) family.pending.set(id, 'worktrees');
+      if (now !== family.worktrees) family.pending.set(family.ids[0]!, 'worktrees');
       family.worktrees = now;
     }
     const pending = [...family.pending];
@@ -78,50 +84,68 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: Chang
   const note = (family: Family, ids: RepoId[], what: ChangeKind | null) => {
     if (closed) return;
     if (what === null) family.check = true;
-    else for (const id of ids) family.pending.set(id, wider(family.pending.get(id), what));
+    else for (const id of ids) family.pending.set(id, both(family.pending.get(id), what));
     family.timer ??= setTimeout(() => flush(family), GROUP_MS);
   };
 
   /** own: il repository di cui questa è la cartella git; nessuno se è solo quella comune di worktree il cui principale non si segue. */
   const changed = (family: Family, kind: Kind, own: RepoId[], name: string | null) => {
     if (ignored(kind, name)) return;
-    if (kind === 'refs') return note(family, family.ids, 'refs');
+    if (kind === 'refs') return note(family, family.ids, name === null ? 'shared' : REFS.get(name.split(/[\\/]/)[0]!)!);
     if (kind === 'worktrees' || name === 'worktrees') return note(family, [], null);
     if (name === null) { note(family, family.ids, 'refs'); return note(family, [], null); }
-    if (name === 'gitdir') return note(family, family.ids, 'worktrees'); // dice dov'è la cartella di un worktree
+    if (name === 'gitdir') return note(family, [family.ids[0]!], 'worktrees'); // dice dov'è la cartella di un worktree
     if (OWN_STATE.test(name)) return note(family, own, 'index');
-    if (name === 'FETCH_HEAD') return note(family, family.ids, 'index'); // la data dell'ultimo fetch è di tutti
+    if (SHARED.has(name)) return note(family, family.ids, 'shared');
     if (name === 'HEAD' && own.length) return note(family, own, 'refs');
     note(family, family.ids, 'refs');
   };
 
-  const observe = (dir: string, kind: Kind, family: Family, own: RepoId[]) => {
+  const observe = (dir: string, kind: Kind, family: Family) => {
     try {
-      const watcher = watch(dir, { recursive: kind === 'refs', persistent: false }, (_event, name) => changed(family, kind, own, name === null ? null : name.toString()));
+      const watcher = watch(dir, { recursive: kind === 'refs', persistent: false }, (_event, name) => changed(family, kind, family.own.get(dir) ?? [], name === null ? null : name.toString()));
       // Cartella eliminata o troppi file: si segnala, così chi ha creato l'osservatore può riaprirlo; il server non cade.
       watcher.on('error', () => { broken = true; watcher.close(); });
       watchers.push(watcher);
     } catch { broken = true; }
   };
 
-  const ready = (async () => {
-    const found = await Promise.all(repos.map(async (repo) => {
-      try { return { id: repo.id, ...(await repoPaths(repo.path)) }; } catch { return null; }
-    }));
-    if (closed) return;
-    const known = found.filter((f) => f !== null);
-    for (const commonDir of new Set(known.map((f) => f.commonDir))) {
-      const members = known.filter((f) => f.commonDir === commonDir);
-      const family: Family = { commonDir, ids: members.map((f) => f.id), worktrees: worktreeNames(commonDir), pending: new Map(), check: false, timer: undefined };
+  const follow = (id: RepoId, { gitDir, commonDir }: { gitDir: string; commonDir: string }): Family => {
+    let family = families.find((f) => f.commonDir === commonDir);
+    if (!family) {
+      family = { commonDir, ids: [], worktrees: worktreeNames(commonDir), pending: new Map(), check: false, timer: undefined, own: new Map() };
       families.push(family);
-      // Lo stesso percorso può servire più repository: si osserva una volta e si avvisano tutti.
-      for (const dir of new Set([commonDir, ...members.map((f) => f.gitDir)])) observe(dir, 'gitdir', family, members.filter((f) => f.gitDir === dir).map((f) => f.id));
+      observe(commonDir, 'gitdir', family);
       // refs esiste sempre, mentre refs/remotes può nascere dopo l'avvio (git remote add, primo push).
-      observe(join(commonDir, 'refs'), 'refs', family, []);
+      observe(join(commonDir, 'refs'), 'refs', family);
       // C'è solo se ci sono worktree: il primo si vede dalla cartella git, gli altri da qui.
       const worktrees = join(commonDir, 'worktrees');
-      if (existsSync(worktrees)) observe(worktrees, 'worktrees', family, []);
+      if (existsSync(worktrees)) observe(worktrees, 'worktrees', family);
     }
+    family.ids.push(id);
+    // Lo stesso percorso può servire più repository: si osserva una volta e si avvisano tutti.
+    const own = family.own.get(gitDir);
+    family.own.set(gitDir, [...(own ?? []), id]);
+    if (!own && gitDir !== commonDir) observe(gitDir, 'gitdir', family);
+    return family;
+  };
+
+  /** Un worktree che git sta ancora creando non ha tutti i suoi file: si riprova, altrimenti non lo si seguirebbe più. */
+  const later = (repo: RepoInfo, tries: number) => {
+    const timer = setTimeout(async () => {
+      retries.delete(timer);
+      try {
+        const paths = await repoPaths(repo.path);
+        if (!closed) note(follow(repo.id, paths), [repo.id], 'refs');
+      } catch { if (!closed && tries > 1) later(repo, tries - 1); }
+    }, RETRY_MS);
+    retries.add(timer);
+  };
+
+  const ready = (async () => {
+    const found = await Promise.all(repos.map(async (repo) => ({ repo, paths: await repoPaths(repo.path).catch(() => null) })));
+    if (closed) return;
+    for (const { repo, paths } of found) if (paths) follow(repo.id, paths); else later(repo, RETRIES);
   })();
 
   return {
@@ -131,7 +155,7 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: Chang
     close() {
       closed = true;
       for (const w of watchers) w.close();
-      for (const family of families) clearTimeout(family.timer);
+      for (const timer of [...families.map((f) => f.timer), ...retries]) clearTimeout(timer);
     },
   };
 }

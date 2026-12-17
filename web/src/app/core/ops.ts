@@ -1,4 +1,4 @@
-import { computed, DestroyRef, effect, inject, Service, signal, untracked } from '@angular/core';
+import { DestroyRef, effect, inject, Service, signal, untracked } from '@angular/core';
 import type { JobInfo, Operation, Outcome, RepoId } from '../../../../shared/api';
 import { Api, ApiError } from './api';
 import { Drafts } from './drafts';
@@ -35,6 +35,7 @@ export class OpRun {
   readonly problem = signal<string | null>(null);
   /** La risposta si è interrotta, o era di una pagina ricaricata: l'esito si chiede al server. */
   readonly lost = signal(false);
+  lostAt = 0;
   /** L'output si vede; null: come conviene di solito. */
   readonly open = signal<boolean | null>(null);
   readonly kind: string;
@@ -64,8 +65,7 @@ export class Ops {
 
   constructor() {
     inject(DestroyRef).onDestroy(() => { this.gone = true; clearTimeout(this.timer); });
-    const known = computed(() => this.store.workspaces().length > 0 && !this.store.offline());
-    effect(() => { if (known()) untracked(() => void this.look()); });
+    effect(() => { const seen = this.runs.seen(); if (seen) untracked(() => this.accept(seen.jobs, seen.asked)); });
   }
 
   /** Quella che impedisce di cominciarne un'altra nello stesso repository. */
@@ -122,6 +122,7 @@ export class Ops {
     // Senza l'identificativo non la si può ritrovare.
     if (run.job() === null) { await this.finish(run, null); return; }
     run.lost.set(true);
+    run.lostAt = Date.now();
     void this.look();
   }
 
@@ -161,14 +162,28 @@ export class Ops {
     if (this.looking) return;
     this.looking = true;
     clearTimeout(this.timer);
+    const asked = Date.now();
     try {
       const workspaces = this.store.workspaces().map((w) => w.id);
       const jobs = (await Promise.all(workspaces.map(async (ws) => (await this.api.jobs(ws)).map((info) => ({ ws, info }))))).flat();
-      if (this.gone) return;
-      this.recover(jobs.filter(({ info }) => info.targets === undefined), new Set(workspaces));
-      for (const run of this.list()) if (run.lost() && !run.ended()) this.update(run, jobs.find(({ info }) => info.id === run.job())?.info);
+      if (!this.gone) this.accept(jobs, asked);
     } catch { /* se il server non risponde lo dice già l'avviso di connessione */ } finally { this.looking = false; }
+    this.later();
+  }
+  private later(): void {
+    clearTimeout(this.timer);
     if (!this.gone && this.list().some((run) => run.lost() && !run.ended())) this.timer = setTimeout(() => void this.look(), LOOK_MS);
+  }
+
+  private accept(jobs: readonly { ws: string; info: JobInfo }[], asked: number): void {
+    this.recover(jobs.filter(({ info }) => info.targets === undefined), new Set(this.store.workspaces().map((w) => w.id)));
+    for (const run of this.list()) {
+      if (!run.lost() || run.ended()) continue;
+      const info = jobs.find((job) => job.info.id === run.job())?.info;
+      // Un elenco chiesto prima di perderne la risposta può essere più vecchio di lei: che non ci sia non vuol dire nulla.
+      if (info || asked >= run.lostAt) this.update(run, info);
+    }
+    this.later();
   }
 
   /** Quelle che questa pagina non ha: in corso quando si è aperta, o avviate da questa scheda prima di ricaricarla. */

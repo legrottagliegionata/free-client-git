@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { STRIPPED_ENV } from '../server/git/run';
+import type { RepoInfo, RepoStatus } from '../shared/api';
 
 export interface TestRepo {
   path: string;
@@ -29,6 +30,16 @@ function ensureRoot(): string {
   process.env.GIT_CEILING_DIRECTORIES = dirname(root);
   process.env.GITWORKSPACES_HOME = join(root, 'home');
   return root;
+}
+
+/** Lo stato di un repository solo, letto da capo. */
+export async function readStatus(repo: RepoInfo): Promise<RepoStatus> {
+  // Al momento della chiamata: qualche test ricarica i moduli del server.
+  const { readStatuses, StatusMemory } = await import('../server/workspace/status');
+  const ws = { id: 'w1', name: 'prova', roots: [], excluded: [], extra: [], order: [], favorites: [], ticketPattern: 'x', integration: {}, done: {}, autoFetchMinutes: null };
+  const lines: RepoStatus[] = [];
+  await readStatuses(ws, { full: [repo], shared: [] }, new StatusMemory(), (line) => lines.push(line));
+  return lines[0]!;
 }
 
 /** Ripristina l'ambiente e cancella i repository temporanei: da chiamare in afterAll. */

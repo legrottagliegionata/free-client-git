@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { lstat, open, readFile, readlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Commit, CommitDetail, CommitFile, DiffView, FileChange, Pending, Replaced, RepoInfo, RepoStatus, Seen, Signature } from '../../shared/api';
+import type { Commit, CommitDetail, CommitFile, DiffView, FileChange, Pending, Replaced, Seen, Signature } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
-import { lastFetch } from './last-fetch';
 import { git, GitError } from './run';
 
 const MAX_DIFF_CHARS = 2_000_000;
@@ -25,10 +24,11 @@ export async function pendingOperation(gitDir: string): Promise<Pending> {
   return null;
 }
 
-interface Parsed { head: string | null; branch: string | null; upstream: string | null; ahead: number; behind: number; stash: number; files: FileChange[]; staged?: string }
+/** Che cosa dice git status di una cartella: ciò che dipende dal suo indice, dal suo HEAD e dai suoi file. staged: impronta di ciò che è in stage. */
+export interface Files { head: string | null; branch: string | null; upstream: string | null; files: FileChange[]; staged?: string }
 
-function parseStatus(out: string): Parsed {
-  const s: Parsed = { head: null, branch: null, upstream: null, ahead: 0, behind: 0, stash: 0, files: [] };
+function parseStatus(out: string): Files {
+  const s: Files = { head: null, branch: null, upstream: null, files: [] };
   const tokens = out.split('\0');
   const staged: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -37,10 +37,6 @@ function parseStatus(out: string): Parsed {
     if (t.startsWith('# branch.oid ')) s.head = fields(2) === '(initial)' ? null : fields(2);
     else if (t.startsWith('# branch.head ')) s.branch = fields(2) === '(detached)' ? null : fields(2);
     else if (t.startsWith('# branch.upstream ')) s.upstream = fields(2);
-    else if (t.startsWith('# branch.ab ')) {
-      const [ahead, behind] = t.split(' ').slice(2).map((n) => Math.abs(Number(n)));
-      s.ahead = ahead ?? 0; s.behind = behind ?? 0;
-    } else if (t.startsWith('# stash ')) s.stash = Number(fields(2));
     else if (t.startsWith('1 ')) s.files.push({ path: fields(8), index: t[2]!, worktree: t[3]! });
     else if (t.startsWith('2 ')) s.files.push({ path: fields(9), old: tokens[++i]!, index: t[2]!, worktree: t[3]! });
     else if (t.startsWith('u ')) s.files.push({ path: fields(10), index: t[2]!, worktree: t[3]! });
@@ -52,43 +48,36 @@ function parseStatus(out: string): Parsed {
   return s;
 }
 
-const STATUS = ['-c', 'status.renames=true', '-c', `diff.orderFile=${NULL_DEVICE}`, 'status', '--porcelain=v2', '--branch', '-z'];
-
 /** Ciò che un commit registrerebbe adesso, nella stessa forma dello stato. */
 export async function readSeen(path: string): Promise<Seen> {
-  const [out, { gitDir }] = await Promise.all([git(path, [...STATUS, '--untracked-files=no']), repoPaths(path)]);
-  const { head, branch, staged = null } = parseStatus(out);
+  const [{ head, branch, staged = null }, { gitDir }] = await Promise.all([readFiles(path), repoPaths(path)]);
   return { head, branch, staged, pending: await pendingOperation(gitDir) };
 }
 
 const MAX_MESSAGE = 8_000;
 /** Il messaggio preparato da git per il commit che conclude un merge. */
-async function mergeMessage(gitDir: string): Promise<string | undefined> {
+export async function mergeMessage(gitDir: string): Promise<string | undefined> {
   const text = await readFile(join(gitDir, 'MERGE_MSG'), 'utf8').catch(() => '');
   return text.split('\n').filter((line) => !line.startsWith('#')).join('\n').trim().slice(0, MAX_MESSAGE) || undefined;
 }
 
-export async function readStatus(repo: RepoInfo): Promise<RepoStatus> {
-  const [out, remotes, paths] = await Promise.all([
-    git(repo.path, [...STATUS, '--show-stash', '--untracked-files=all']),
-    git(repo.path, ['remote']),
-    repoPaths(repo.path),
-  ]);
-  const [pending, fetchedAt] = await Promise.all([pendingOperation(paths.gitDir), lastFetch(paths)]);
-  const message = pending === 'merge' ? await mergeMessage(paths.gitDir) : undefined;
-  return {
-    id: repo.id, ...parseStatus(out), otherAhead: 0, pending, ...(message === undefined ? {} : { message }),
-    lastFetch: fetchedAt,
-    hasRemote: remotes.trim() !== '',
-    integration: null,
-  };
+/** HEAD e file cambiati di una cartella. */
+export async function readFiles(path: string): Promise<Files> {
+  return parseStatus(await git(path, ['-c', 'status.renames=true', '-c', `diff.orderFile=${NULL_DEVICE}`, 'status', '--porcelain=v2', '--branch', '--untracked-files=all', '-z']));
 }
+
+export async function hasRemotes(path: string): Promise<boolean> { return (await git(path, ['remote'])).trim() !== ''; }
+
+export const STASH = 'refs/stash';
+/** Quante modifiche ci sono nello stash, che un repository ha in comune con i suoi worktree. */
+export async function countStash(path: string): Promise<number> { return Number(await git(path, ['rev-list', '--walk-reflogs', '--count', STASH, '--'])); }
 
 const REMOTE_HEAD = /^refs\/remotes\/[^/]+\/HEAD$/;
 
-export async function readRefs(path: string): Promise<{ ref: string; sha: string; upstream: string | null; gone: boolean; ahead: number; behind: number; date: number }[]> {
+/** more: altri riferimenti, oltre a branch e tag. */
+export async function readRefs(path: string, more: readonly string[] = []): Promise<{ ref: string; sha: string; upstream: string | null; gone: boolean; ahead: number; behind: number; date: number }[]> {
   const format = ['%(refname)', '%(objectname)', '%(*objectname)', '%(upstream)', '%(upstream:track,nobracket)', '%(creatordate:unix)'].join('%00');
-  const out = await git(path, ['for-each-ref', '--sort=-creatordate', `--format=${format}`, 'refs/heads', 'refs/remotes', 'refs/tags']);
+  const out = await git(path, ['for-each-ref', '--sort=-creatordate', `--format=${format}`, 'refs/heads', 'refs/remotes', 'refs/tags', ...more]);
   const refs = [];
   for (const line of out.split('\n')) {
     if (!line) continue;

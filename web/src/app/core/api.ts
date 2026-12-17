@@ -79,7 +79,10 @@ export class Api {
   propose(folder: string, signal?: AbortSignal): Promise<Workspace[]> { return this.json('POST', '/api/workspaces/propose', { body: { folder }, signal }); }
 
   repos(ws: string, signal?: AbortSignal): Promise<RepoInfo[]> { return this.json('GET', '/api/repos', { query: { ws }, signal }); }
-  status(ws: string, repo?: RepoId, signal?: AbortSignal): AsyncIterable<RepoStatus> { return this.lines('GET', '/api/status', { query: { ws, repo }, signal }); }
+  /** full: solo questi repository; senza, tutti. shared: altri di cui sono cambiati solo i riferimenti, comuni a un repository e ai suoi worktree. */
+  status(ws: string, full?: readonly RepoId[], signal?: AbortSignal, shared: readonly RepoId[] = []): AsyncIterable<RepoStatus> {
+    return this.lines('GET', '/api/status', { query: { ws, repo: full && full.join(','), shared: shared.length ? shared.join(',') : undefined }, signal });
+  }
   /** changed: i soli repository cambiati dall'ultima lettura; senza, il server rilegge tutto. */
   tickets(ws: string, signal?: AbortSignal, changed: readonly RepoId[] | null = null): Promise<Ticket[]> {
     return this.json('GET', '/api/tickets', { query: changed ? { ws, changed: changed.join(',') } : { ws }, signal });
