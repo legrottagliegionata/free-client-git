@@ -36,84 +36,37 @@
 
 | Percorso | Responsabilità |
 |---|---|
-| `shared/api.ts` | tipi scambiati tra server e interfaccia |
+| `shared/api.ts`, `shared/change.ts` | tipi scambiati tra server e interfaccia; che cosa può toccare ogni cambiamento |
 | `server/git/run.ts` | avvio di git, limite di processi, interruzione, errori |
 | `server/git/read.ts` | stato, riferimenti, log, commit, diff |
 | `server/git/branches.ts` | branch di integrazione, commit mancanti, stato dei branch |
 | `server/git/write.ts`, `queue.ts` | operazioni su un repository, una alla volta |
 | `server/git/{commit,branch-ops,sync}.ts` | stage e commit; creazione e cambio di branch; fetch, pull e push |
+| `server/git/replaced.ts` | commit che un push forzato sostituirebbe |
+| `server/git/marks.ts` | segno del contenuto di un file, per accorgersi se è cambiato dopo che l'utente lo ha visto |
+| `server/git/scratch.ts` | cartella temporanea per le letture che creano oggetti |
 | `server/git/last-fetch.ts` | data dell'ultimo fetch riuscito |
 | `server/workspace/{config,discover,tickets,group}.ts` | configurazione, scoperta, ticket, azioni di gruppo |
+| `server/workspace/{status,memory}.ts` | stato di tutti i repository; ciò che non serve rileggere |
+| `server/workspace/drafts.ts` | bozze dei messaggi di commit |
 | `server/workspace/autofetch.ts` | fetch periodico |
 | `server/http/{server,auth,routes}.ts` | HTTP, protezione, instradamento |
 | `server/{watch,cli,launch,icon}.ts` | osservatore, comando, avvio del server, icona |
 | `server/desktop.ts` | finestra del browser, avvisi e scelta di una cartella |
 | `server/instance.ts` | un solo server: file di stato, richieste tra un avvio e l'altro |
 | `server/lifetime.ts` | finestre aperte e spegnimento automatico |
-| `web/src/app/` | Angular: `core/` (API e stato), `shell/`, `overview/`, `repo/` |
-| `test/` | `fixtures.ts` e test del server, che passano dalle API dove possibile |
+| `web/src/app/` | Angular: `core/` (API e stato), `shell/`, `overview/`, `repo/`, `ui/` (componenti comuni), `testing/` |
+| `test/` | `fixtures.ts` e test del server, che passano dalle API dove possibile; `report.ts` salva l'esito di ogni giro in `test-reports/`, fuori da git |
+| `scripts/` | `build.mjs`, `icon.mjs`; `demo.mjs` (repository finti), `shots.mjs` (schermate), `measure.mjs` (tempi) |
 
-## Tipi condivisi (`shared/api.ts`, creato nel Task 1)
+## Tipi condivisi
 
-```ts
-export type RepoId = string; // primi 16 caratteri esadecimali di sha256(percorso assoluto)
+Stanno in `shared/api.ts`, con il significato di ogni campo scritto accanto: vale quel file, qui non si ripetono perché una copia resterebbe indietro. Ciò che serve sapere per leggere i task:
 
-export interface Workspace {
-  id: string; name: string; roots: string[]; excluded: string[]; extra: string[];
-  order: string[]; favorites: string[];          // percorsi
-  ticketPattern: string;                         // predefinito '[A-Z][A-Z0-9]+-\\d+'
-  integration: Record<string, string>;           // percorso -> ref remoto completo
-  done: Record<string, Record<string, string>>;  // percorso -> ref -> hash segnato "concluso"
-  autoFetchMinutes: number | null;               // predefinito null
-}
-export interface RepoInfo {
-  id: RepoId; name: string; folder: string; path: string;
-  main: RepoId | null;                           // valorizzato per i worktree collegati
-  favorite: boolean;
-}
-export interface FileChange { path: string; old?: string; index: string; worktree: string } // codici di porcelain v2, '.' = invariato
-export type Pending = 'rebase' | 'merge' | 'cherry-pick' | 'revert' | null;
-export interface RepoStatus {
-  id: RepoId; error?: string; head: string | null; branch: string | null; // branch null = HEAD staccato
-  upstream: string | null; ahead: number; behind: number; otherAhead: number;
-  files: FileChange[]; stash: number; pending: Pending; lastFetch: number | null; hasRemote: boolean;
-  integration: string | null;
-}
-export type BranchState = 'new' | 'unpublished' | 'diverged' | 'ahead' | 'behind' | 'done' | 'check' | 'pushed';
-export interface BranchInfo {
-  ref: string; sha: string; upstream: string | null; gone: boolean; ahead: number; behind: number;
-  missing: number | null; late: number | null;   // non in integrazione / commit di integrazione che mancano al branch
-  state: BranchState; hint: string | null;       // hash trovato in integrazione, per lo stato 'check'
-  worktree: string | null;                       // percorso in cui è aperto
-}
-export interface TicketBranch { repo: RepoId; remoteOnly: boolean; branch: BranchInfo }
-export interface Ticket { code: string | null; closed: boolean; groups: { name: string; branches: TicketBranch[] }[] }
-export interface Commit { sha: string; parents: string[]; author: string; date: number; refs: string[]; subject: string }
-export interface DiffView { digest: string; binary: boolean; truncated: boolean; hunkable: boolean; // hunkable: i blocchi si possono mettere in stage uno a uno
-  header: string; hunks: { header: string; lines: string[] }[] }
-export interface Replaced { remoteSha: string; commits: Commit[]; integrated: boolean }
-
-export type Operation =
-  | { op: 'stage' | 'unstage'; paths: string[] }
-  | { op: 'hunk'; path: string; staged: boolean; hunk: number; digest: string }
-  | { op: 'commit'; message: string; amend: boolean }
-  | { op: 'fetch' } | { op: 'pull' }
-  | { op: 'push'; ref: string; sha: string }
-  | { op: 'forcePush'; ref: string; sha: string; remoteSha: string }
-  | { op: 'createBranch'; name: string; from: string }
-  | { op: 'switch'; ref: string }
-  | { op: 'mergetool' };
-export type ErrorCode = 'locked' | 'stale' | 'rejected' | 'diverged' | 'protected' | 'dirty' | 'auth' | 'noRemote' | 'cancelled' | 'invalid' | 'failed';
-export type JobLine =
-  | { type: 'start'; job: string } | { type: 'output'; text: string }
-  | { type: 'end'; ok: boolean; code?: ErrorCode; message: string };
-
-export type GroupAction = 'fetch' | 'pull' | 'push';
-export interface GroupTarget { repo: RepoId; ref: string | null; sha: string | null }
-export interface GroupRow { target: GroupTarget; commits: number; selected: boolean; skip: string | null; warning: string | null }
-export interface GroupResult { target: GroupTarget; ok: boolean; code?: ErrorCode; message: string }
-export type ServerEvent = { type: 'changed'; repo: RepoId } | { type: 'workspaces' } | { type: 'alive' };
-```
+- `RepoId` sono i primi 16 caratteri esadecimali dello sha256 del percorso vero della cartella: due percorsi che portano allo stesso repository danno lo stesso id. Il browser usa solo questo, mai un percorso, tranne dove si configurano le cartelle.
+- `RepoStatus` e `BranchInfo` danno `upstream`, `ahead` e `behind` con la stessa regola: conta il branch remoto in cui il branch si invia. Un branch nato da `origin/develop` lo segue, ma non vi invia nulla: `upstream` è `null` e i numeri sono zero.
+- `Operation` è l'elenco chiuso delle scritture; `JobLine` e `GroupLine` sono le righe con cui se ne segue l'esito.
+- `ServerEvent` dice quale repository è cambiato e, con `ChangeKind`, che cosa va riletto (`shared/change.ts`).
 
 ---
 
@@ -172,7 +125,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `applica excluded ed extra`
   - `propose crea un workspace per ogni sottocartella con almeno 2 repository`: con `s2` (2 repo), `s3` (3), `solo` (1) → `['s2', 's3']`
   - `una configurazione illeggibile non viene sovrascritta`: `loadWorkspaces` fallisce indicando il percorso, il file resta identico
-- [ ] **Step 2:** eseguire → FAIL. **Step 3:** implementare; `folder` è il percorso relativo alla radice con `/`; i worktree si leggono con `git worktree list --porcelain -z` (git 2.36) e, se l'opzione manca, senza `-z`. **Step 4:** eseguire → PASS.
+- [ ] **Step 2:** eseguire → FAIL. **Step 3:** implementare; `folder` è il percorso relativo alla radice con `/`; i worktree si leggono con `git worktree list --porcelain -z`, di tutti i repository insieme. **Step 4:** eseguire → PASS.
 - [ ] **Step 5:** `git commit -m "feat: workspace e scoperta dei repository"`
 
 ### Task 3: Letture
@@ -195,7 +148,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `branch e tag con lo stesso nome "1.1.0" restano distinti`
   - `un merge mostra i file rispetto al primo genitore`
   - `diff di un file nuovo non tracciato`: tutte le righe iniziano con `+`
-  - `un diff oltre 300.000 caratteri è troncato`: `truncated` è `true`
+  - `un diff oltre 2.000.000 di caratteri o 50.000 righe è troncato`: `truncated` è `true`, si vede la prima parte e i blocchi non si possono mettere in stage
   - **`nessuna lettura modifica l'index`:** si aggiorna l'mtime di un file tracciato, si chiamano tutte e cinque le funzioni, poi `expect(statSync(index).mtimeMs).toBe(prima)`
 - [ ] **Step 2:** FAIL. **Step 3:** implementare riprendendo i formati NUL di `prototipo/src/git.mjs`; `digest` è lo sha256 del diff intero. **Step 4:** PASS.
 - [ ] **Step 5:** `git commit -m "feat: letture di stato, log e diff"`
@@ -247,20 +200,22 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
 
 **Interfaces — Produces:**
 - `startServer(o: { port: number; webDir: string }): Promise<{ port: number; newCode(): string; windows(): number; jobs(): number; close(): Promise<void> }>`
-- `watchRepos(repos: RepoInfo[], onChange: (id: RepoId) => void): { close(): void }`
+- `watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: ChangeKind, family: readonly RepoId[]) => void): Watching`
 - Aiuto per i test successivi: `api(server)` con `get(percorso)`, `post(percorso, corpo)`, `lines(percorso, corpo?)`.
 
 | Metodo e percorso | Risposta |
 |---|---|
 | `POST /api/session` `{ code }` | `{ token }`; senza token; il codice vale una volta, per 60 s |
 | `GET /api/ping` | `{ app: 'gitworkspaces' }` |
-| `GET`, `PUT /api/workspaces` · `POST /api/workspaces/propose` `{ folder }` | `Workspace[]` |
+| `GET`, `PUT /api/workspaces` · `POST /api/workspaces/propose` `{ folder }` | `Workspace[]`; di un workspace tolto si elimina anche lo stato dell'interfaccia |
+| `POST /api/repository` `{ path }` | `FoundRepo`: il repository in una cartella, o perché non lo è |
+| `GET /api/folder` · `POST /api/folder` | se si può scegliere una cartella con la finestra di sistema · quella scelta |
 | `GET /api/repos?ws` | `RepoInfo[]` |
 | `GET /api/status?ws[&repo]` | righe NDJSON `RepoStatus`, appena pronte |
 | `GET /api/tickets?ws` · `/api/branches?ws&repo` | `Ticket[]` · `BranchInfo[]` |
-| `GET /api/log`, `/api/commit`, `/api/diff`, `/api/replaced` `?ws&repo…` | tipi condivisi |
-| `POST /api/run` `{ ws, repo, operation }` · `POST /api/cancel` `{ job }` | righe NDJSON `JobLine` (Task 6) |
-| `POST /api/group/preview`, `/api/group/run` `{ ws, action, targets }` | `GroupRow[]` · righe NDJSON `GroupResult` (Task 8) |
+| `GET /api/log`, `/api/commit`, `/api/diff`, `/api/file`, `/api/replaced` `?ws&repo…` | tipi condivisi |
+| `POST /api/run` `{ ws, repo, operation }` · `GET /api/jobs` · `POST /api/cancel` `{ job }` | righe NDJSON `JobLine` (Task 6) · operazioni in corso |
+| `POST /api/group/preview`, `/api/group/run` `{ ws, action, targets }` | `GroupRow[]` · righe NDJSON `GroupLine` (Task 8) |
 | `GET`, `PUT /api/ui` | stato dell'interfaccia, JSON fino a 256 KB |
 | `GET /api/events` | righe NDJSON `ServerEvent`, `alive` ogni 20 s |
 
@@ -270,7 +225,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `lo stato arriva a righe`: con un repository lento, la prima riga arriva prima della fine
   - `un commit fatto dal terminale produce un evento changed entro 2 s`
   - `ui sopravvive al riavvio del server`
-- [ ] **Step 3:** FAIL. **Step 4:** implementare. Token persistente di 32 byte in `configDir()/token`, inviato nell'intestazione `x-gitworkspaces-token`. Nell'indirizzo di apertura c'è solo il codice monouso (`#c=…`), perché gli argomenti di un processo sono visibili ad altri utenti del computer. CSP e intestazioni come in `prototipo/src/server.mjs`. L'osservatore segue cartella git, `refs/heads` e `refs/remotes`, con raggruppamento di 300 ms, senza osservare gli alberi di lavoro. **Step 5:** PASS.
+- [ ] **Step 3:** FAIL. **Step 4:** implementare. Token persistente di 32 byte in `configDir()/token`, inviato nell'intestazione `x-gitworkspaces-token`. Nell'indirizzo di apertura c'è solo il codice monouso (`#c=…`), perché gli argomenti di un processo sono visibili ad altri utenti del computer. CSP e intestazioni come in `prototipo/src/server.mjs`. L'osservatore segue la cartella git di ogni repository e di ogni worktree, senza scendere nelle sottocartelle, l'elenco dei worktree e tutto `refs` (branch, branch remoti, tag e stash), con raggruppamento di 300 ms. Di ogni cambiamento dice che cosa può toccare (`ChangeKind`), così si rilegge solo quello. Gli alberi di lavoro non si osservano. **Step 5:** PASS.
 - [ ] **Step 6:** `git commit -m "feat: server locale protetto ed eventi"`
 
 ### Task 6: Stage, commit e amend
@@ -372,7 +327,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `alla prima apertura propone i workspace trovati e salva solo quelli confermati`
   - `Cmd+W e Option+W chiudono la tab attiva e annullano l'azione del browser; sulla Panoramica la annullano soltanto`
   - `un nome di branch "<img src=x onerror=…>" compare come testo`
-- [ ] **Step 3:** FAIL. **Step 4:** implementare con componenti standalone, signal e CDK (trascinamento, finestre di dialogo). Colori e tema da `prototipo/public/style.css`. Le impostazioni di un workspace permettono di cambiare nome, radici, esclusi, ordine, espressione del ticket, branch di integrazione e fetch periodico. Scorciatoie, in base al tasto fisico (`event.code`): Cmd/Ctrl+W oppure Option/Alt+W chiude la tab, e sulla Panoramica non fa nulla, così non si chiude la finestra per errore; Cmd/Ctrl+1…9 oppure Option/Alt+1…9 cambia workspace; Option/Alt+frecce sinistra e destra cambia tab; Cmd/Ctrl+T porta alla ricerca dei repository. Stato riletto al ritorno in primo piano e ogni 30 s per la tab visibile. **Step 5:** PASS e `pnpm build` senza errori.
+- [ ] **Step 3:** FAIL. **Step 4:** implementare con componenti standalone, signal e CDK (trascinamento, finestre di dialogo). Colori e tema da `prototipo/public/style.css`. Le impostazioni di un workspace permettono di cambiare nome, radici, esclusi, ordine, espressione del ticket, branch di integrazione e fetch periodico, di aggiungere un repository che sta altrove e di eliminare il workspace. Scorciatoie, in base al tasto fisico (`event.code`): Cmd/Ctrl+W oppure Option/Alt+W chiude la tab, e sulla Panoramica non fa nulla, così non si chiude la finestra per errore; Cmd/Ctrl+1…9 oppure Option/Alt+1…9 cambia workspace; Option/Alt+frecce sinistra e destra cambia tab; Cmd/Ctrl+T porta alla ricerca dei repository. Stato riletto al ritorno in primo piano e ogni 30 s per la tab visibile; i ticket, al ritorno, solo se l'ultima lettura completa ha più di 60 s. **Step 5:** PASS e `pnpm build` senza errori.
 - [ ] **Step 6:** `git commit -m "feat: interfaccia a workspace e tab"`
 
 ### Task 10: Interfaccia: panoramica e azioni di gruppo
@@ -457,10 +412,10 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
 
 ### Task 14: Verifica finale
 
-**Files:** Create `scripts/misura.mjs`, `docs/verifica-fase-1.md`
+**Files:** Create `scripts/measure.mjs`, `docs/verifica-fase-1.md`
 
 - [ ] **Step 1:** `pnpm typecheck && pnpm test && pnpm build` → tutto verde.
-- [ ] **Step 2: prestazioni sui repository veri, solo letture.** `scripts/misura.mjs` apre Synergy3 e riporta la mediana di 5 giri. Atteso: prime righe entro 0,5 s, stato completo entro 2 s. Gli `index` di tutti i repository restano invariati.
+- [ ] **Step 2: prestazioni sui repository veri, solo letture.** `scripts/measure.mjs` apre Synergy3 e riporta la mediana di 5 giri. Atteso: prime righe entro 0,5 s, stato completo entro 2 s. Gli `index` di tutti i repository restano invariati.
 - [ ] **Step 3: scritture su copie.** `git clone --mirror` di tre repository in una cartella temporanea come remoti, più i rispettivi cloni; da lì: modifica, stage di un blocco, commit, amend, push forzato, push di gruppo con un remoto che rifiuta. Controllare con git da terminale.
 - [ ] **Step 4: aspetto.** Tema chiaro e scuro, finestra larga 1440 e 1000, uso da sola tastiera, 35 repository in elenco.
 - [ ] **Step 5:** annotare esiti e limiti in `docs/verifica-fase-1.md`; i test su Windows e Linux restano dichiarati come non eseguiti finché non c'è una macchina su cui farli.

@@ -44,13 +44,23 @@ Se la finestra dice che la sessione non è più valida, riapri GitWorkspaces. Se
 
 ## Dove sono i dati
 
-I workspace, le tab aperte, il token e il registro degli avvii dall'icona (`server.log`) stanno in una sola cartella, mai dentro i repository:
+I workspace, le tab aperte, le bozze dei messaggi di commit, il token e il registro degli avvii dall'icona (`server.log`) stanno in una sola cartella, mai dentro i repository:
 
 | Sistema | Cartella |
 |---|---|
 | macOS | `~/Library/Application Support/GitWorkspaces` |
 | Windows | `%APPDATA%\GitWorkspaces` |
 | Linux | `~/.config/gitworkspaces` |
+
+Le bozze si salvano come testo, mentre scrivi: ritrovi il messaggio anche dopo aver chiuso la finestra. Si tolgono quando fai il commit.
+
+## Da sapere
+
+**Fetch periodico.** È spento finché non lo attivi nelle impostazioni di un workspace. GitWorkspaces non chiede mai credenziali durante questi fetch, ma i programmi che le custodiscono sì: 1Password, il portachiavi o un altro agente SSH possono aprire una loro finestra anche mentre stai facendo altro. Se succede, autorizza GitWorkspaces in quel programma oppure spegni il fetch periodico.
+
+**Interrompi.** Vale come Ctrl+C nel terminale: lo ricevono sia git sia gli hook. Alcuni hook, come lint-staged, mettono da parte le modifiche non in stage e le rimettono alla fine, quindi GitWorkspaces aspetta che finiscano, fino a 10 secondi. Con "Ferma subito" non aspetta: se poi manca qualche modifica, cercala con `git stash list`.
+
+**Eliminare un workspace.** Si fa dalle sue impostazioni. I repository non vengono toccati.
 
 ## Rimozione
 
