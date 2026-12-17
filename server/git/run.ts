@@ -200,7 +200,8 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         windowsHide: true,
       });
       const pid = child.pid;
-      const hooks = mode === 'write';
+      // Un'operazione che nessuno ha chiesto, come il fetch automatico, non ha modifiche dell'utente da rimettere: non fa aspettare chi viene dopo.
+      const hooks = mode === 'write' && !opts.unattended;
       if (pid !== undefined) alive.set(pid, hooks);
       const out = new StringDecoder('utf8');
       const err = new StringDecoder('utf8');
@@ -259,11 +260,11 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         }
         if (opts.signal) stopping.set(opts.signal, (stopping.get(opts.signal) ?? new Set()).add(kill));
         signalTree(pid, 'SIGINT');
-        const asked = Date.now();
+        const asked = performance.now();
         let insisted = false;
         waiting = setInterval(() => {
           if (!treeAlive(pid)) { if (exited) settle(); return; }
-          const ms = Date.now() - asked;
+          const ms = performance.now() - asked;
           if (ms > stopTimes.ask && !insisted) { insisted = true; signalTree(pid, 'SIGTERM'); }
           if (ms > stopTimes.ask + stopTimes.insist) kill();
         }, STOP_CHECK_MS);
