@@ -310,6 +310,14 @@ describe('tab di un repository', () => {
     expect(textOf(page.all('app-graph .tail')[0])).toContain('clone parziale');
   });
 
+  it('intestazione: di un branch nuovo, senza commit propri, non si dice che è tutto integrato; come nella panoramica', async () => {
+    api.branchList = [branch('feature/x', { state: 'new', upstream: null, missing: 0 })];
+    api.statusBy.set('w1', [status('a', { head: sha(5), branch: 'feature/x', upstream: null })]);
+    await open();
+    expect(api.count('branches')).toBe(1);
+    expect(textOf(page.all('app-repo-tab .bar')[0])).not.toContain('tutto in');
+  });
+
   it('intestazione: branch, remoto seguito e commit non ancora nel branch di integrazione, con il suo vero nome', async () => {
     const info = { ref: 'refs/heads/feature/x', sha: sha(5), upstream: null, gone: false, ahead: 0, behind: 0, missing: 4, late: 0, state: 'ahead', hint: null, worktree: null } as const;
     api.branchList = [info];

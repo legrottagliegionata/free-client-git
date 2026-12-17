@@ -1,6 +1,6 @@
 import { Component, computed, ElementRef, inject, input, output, signal, viewChild } from '@angular/core';
 import type { BranchInfo, RepoId, RepoInfo } from '../../../../shared/api';
-import { integrationName, shortRef, stateOfRepo, stateText } from '../core/branch-state';
+import { missingText, shortRef, stateOfRepo, stateText } from '../core/branch-state';
 import { ago, Clock } from '../core/clock';
 import { branchText, fitBranch, titlesOf } from '../core/repos';
 import { Store } from '../core/store';
@@ -126,7 +126,7 @@ export class RepoTable {
     // Sul branch di integrazione non c'è nulla da integrare; senza, non si sa.
     const counted = status !== undefined && into !== null && status.branch !== null && status.branch !== shortRef(into);
     const state = status ? stateOfRepo(status, info) : null;
-    const missing = !info || info.missing === null || info.state === 'new' ? '' : info.missing === 0 ? `tutto in ${integrationName(into)}` : `${info.missing} non in ${integrationName(into)}`;
+    const missing = info ? missingText(info, into) : '';
     const fetched = !status?.hasRemote ? '' : status.lastFetch === null ? 'mai' : ago(status.lastFetch, this.clock.now());
     const branch = branchText(status);
     const fit = (room: number) => (status?.error === undefined && status?.branch ? fitBranch(status.branch, room) : branch);

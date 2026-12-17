@@ -22,6 +22,12 @@ export function shortRef(ref: string): string {
 /** Nome da mostrare del branch di integrazione; senza, una parola che non ne inventa uno. */
 export const integrationName = (ref: string | null | undefined): string => (ref ? shortRef(ref) : 'integrazione');
 
+/** Quanti commit del branch non sono in quello di integrazione; vuoto se non si sa, o se il branch non ne ha ancora di propri. */
+export function missingText({ missing, state }: BranchInfo, integration: string | null | undefined): string {
+  if (missing === null || state === 'new') return '';
+  return missing === 0 ? `tutto in ${integrationName(integration)}` : `${missing} non in ${integrationName(integration)}`;
+}
+
 const ahead = (count: number): StateLabel => ({ kind: 'ahead', tone: 'up', icon: 'up', text: `${count} da inviare`, meaning: 'Ha commit che il suo branch remoto non ha' });
 const behind = (count: number): StateLabel => ({ kind: 'behind', tone: 'down', icon: 'down', text: `${count} da ricevere`, meaning: 'Il remoto ha commit che il branch non ha' });
 const diverged = (up: number, down: number): StateLabel => ({ kind: 'diverged', tone: 'mod', icon: 'sync', text: 'divergente', up, down, meaning: 'Qui e sul remoto ci sono commit diversi' });

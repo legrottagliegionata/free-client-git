@@ -1,6 +1,6 @@
 import { Component, computed, DestroyRef, effect, ElementRef, inject, input, signal, untracked, viewChild } from '@angular/core';
 import type { RepoId } from '../../../../shared/api';
-import { shortRef } from '../core/branch-state';
+import { missingText, shortRef } from '../core/branch-state';
 import { marksOf, titleOf } from '../core/repos';
 import { Store } from '../core/store';
 import { Marks } from '../shell/marks';
@@ -96,9 +96,7 @@ export class RepoTab {
   protected readonly missing = computed(() => {
     const { branch, integration } = this.status() ?? {};
     const info = this.view().branches.value()?.find((b) => b.ref === `refs/heads/${branch}`);
-    if (!info || !integration || info.missing === null) return null;
-    const target = shortRef(integration);
-    return target === branch ? null : info.missing ? `${info.missing} non in ${target}` : `tutto in ${target}`;
+    return !info || !integration || shortRef(integration) === branch ? '' : missingText(info, integration);
   });
   // Gli altri contatori sono già nella barra laterale: qui quelli del branch, e l'operazione rimasta in sospeso.
   protected readonly marks = computed(() => { const info = this.info(); return info ? marksOf(info, this.status() ?? undefined).filter((m) => m.kind === 'op' || m.kind === 'push' || m.kind === 'pull') : []; });
