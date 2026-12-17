@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { BranchInfo, BranchState, RepoStatus, Workspace } from '../../shared/api';
+import { PROTECTED_NAMES } from '../../shared/protected';
 import { configDir, writeFileAtomic } from '../workspace/config';
 import { real, repoPaths, worktreeList } from '../workspace/discover';
 import { readRefs } from './read';
@@ -13,7 +14,6 @@ const CACHE_VERSION = 2;
 const TOUCH_AFTER_MS = 24 * 60 * 60 * 1000;
 // Un processo per merge costa troppo, uno solo per tutti non sfrutta gli altri posti.
 const MERGES_PER_PROCESS = 16;
-const PROTECTED_NAMES = new Set(['develop', 'master', 'main']);
 
 export const HEADS = 'refs/heads/';
 export const REMOTES = 'refs/remotes/';

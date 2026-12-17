@@ -94,7 +94,7 @@ export async function compareBranches(path: string, ref: string, local: string, 
 }
 
 /** Commit che un push forzato del branch toglierebbe dal remoto, e quelli che vi porterebbe, secondo l'ultimo fetch. */
-export async function readReplaced(path: string, ref: string): Promise<Omit<Replaced, 'destination'>> {
+export async function readReplaced(path: string, ref: string): Promise<Omit<Replaced, 'destination' | 'warning'>> {
   const refs = await readRefs(path);
   const local = ref.startsWith('refs/heads/') ? refs.find((r) => r.ref === ref) : undefined;
   if (!local) throw new GitError('invalid', 'Il branch indicato non esiste');
@@ -106,5 +106,20 @@ export async function readReplaced(path: string, ref: string): Promise<Omit<Repl
     ...found, remoteSha: remote.sha, sha: local.sha,
     commits: commits.map((c) => (lost.has(c.sha) ? { ...c, lost: lost.get(c.sha)! } : c)),
     added: added.map((c) => (unsent.has(c.sha) ? { ...c, unsent: true as const } : c)),
+  };
+}
+
+/**
+ * Lo stesso per un branch che non ne segue uno: partono i commit che il remoto non ha in nessun branch. tip: il branch remoto che ha già
+ * quel nome, se c'è; i suoi commit che qui mancano si contano, ma non si sostituiscono.
+ */
+export async function readFirstPush(path: string, sha: string, remote: string, tip: string | null): Promise<Omit<Replaced, 'destination' | 'warning'>> {
+  const count = async (...args: string[]) => Number(await git(path, ['rev-list', '--count', ...args]));
+  const [{ commits }, added, replaced] = await Promise.all([
+    readLog(path, { ref: sha, skip: 0, limit: MAX_REPLACED, notOn: remote }), count(sha, '--not', `--remotes=${remote}`), tip === null ? 0 : count(`${sha}..${tip}`),
+  ]);
+  return {
+    remoteSha: tip, sha, commits: [], integrated: false, previous: false, you: null,
+    added: commits.map((c) => ({ ...c, unsent: true as const })), total: { added, replaced, lost: 0, unsent: added },
   };
 }

@@ -4,7 +4,7 @@ import { HEADS, isProtected, MissingCache, REMOTES, scanRepo, shortName, type Re
 import { invalid } from '../git/commit';
 import { UNREADABLE } from '../git/queue';
 import { git, GitError } from '../git/run';
-import { pullSource, pushDestination } from '../git/sync';
+import { pullSource, pushDestination, pushWarning } from '../git/sync';
 import { repoPaths } from './discover';
 
 const NO_REMOTE = 'Il repository non ha un remoto';
@@ -114,21 +114,14 @@ async function pushRow(repo: RepoInfo, scan: RepoScan, ref: string): Promise<Ass
   if (!unknown && !['ahead', 'diverged', 'unpublished', 'check'].includes(branch.state)) return null;
   const target: GroupTarget = { repo: repo.id, ref, sha: branch.sha };
   try {
-    const { remote, branch: there, follow } = await pushDestination(repo.path, row, scan.integration);
-    const name = `${remote}/${there}`;
+    const to = await pushDestination(repo.path, row, scan.integration);
+    const { remote, follow } = to;
+    const name = `${remote}/${to.branch}`;
     if (branch.state === 'diverged') return skipped(target, 'diverged', divergence(name, branch), name, branch.ahead);
-    const exists = scan.refs.some((r) => r.ref === `${REMOTES}${name}`);
-    const shielded = isProtected(`${HEADS}${there}`, scan.integration);
-    const warnings: string[] = [];
-    if (shielded) warnings.push(`Push diretto su ${there}`);
-    if (!follow && branch.gone) warnings.push(`${name} è stato eliminato dal remoto: il push lo ricrea`);
-    if (follow && !exists) warnings.push(`Mai inviato: il push crea ${name}`);
-    if (follow && exists && !shielded) warnings.push(`Non segue un branch remoto: il push va su ${name}, che esiste già`);
-    if (there !== shortName(ref)) warnings.push(`Il push va su ${name}, che ha un nome diverso`);
     // ↑ vale solo rispetto a un branch seguito che esiste: altrimenti si contano i commit che il remoto non ha affatto.
     const commits = !follow && !branch.gone ? branch.ahead
       : Number(await git(repo.path, ['rev-list', '--count', branch.sha, '--not', `--remotes=${remote}`]));
-    const warning = warnings.join('. ') || null;
+    const warning = pushWarning(row, to, scan.refs, scan.integration);
     return assess(target, { commits, selected: warning === null, skip: null, warning, destination: name });
   } catch (error) { return skippedFor(target, error); }
 }

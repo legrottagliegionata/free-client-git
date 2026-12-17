@@ -205,7 +205,7 @@ export class FakeApi implements Shape {
   async replaced(_ws: string, _repo: string, ref: string): Promise<Replaced> {
     await this.enter('replaced');
     const name = ref.replace('refs/heads/', '');
-    return structuredClone({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, previous: true, sha: 'a'.repeat(40), added: [], destination: `origin/${name}`, you: 'anna@example.com', ...this.replacedBy.get(ref), total: { added: 0, replaced: 0, lost: 0, unsent: 1, ...this.replacedBy.get(ref)?.total } });
+    return structuredClone({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, previous: true, sha: 'a'.repeat(40), added: [], destination: `origin/${name}`, warning: null, you: 'anna@example.com', ...this.replacedBy.get(ref), total: { added: 0, replaced: 0, lost: 0, unsent: 1, ...this.replacedBy.get(ref)?.total } });
   }
   /** Risposte di run e groupRun ancora aperte: ognuna occupa una connessione. */
   open = 0;

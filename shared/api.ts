@@ -57,7 +57,7 @@ export interface DiffView { digest: string; binary: boolean; truncated: boolean;
 export interface Lost { name: string; email: string; why: 'author' | 'committer' | 'unseen' }
 /** Che cosa cambierebbe sul remoto con un push del branch, secondo l'ultimo fetch. commits: quelli che un push forzato toglierebbe. */
 export interface Replaced {
-  remoteSha: string;
+  remoteSha: string | null;                      // null: sul remoto quel branch non c'è
   integrated: boolean;                           // tutti quei commit sono già stati nel branch locale
   previous: boolean;                             // sono la versione precedente di commit che il branch ha ancora
   commits: (Commit & { lost?: Lost })[];
@@ -67,6 +67,7 @@ export interface Replaced {
   total: { added: number; replaced: number; lost: number; unsent: number };
   you: string | null;                            // l'indirizzo dell'utente in questo repository
   destination: string;                           // dove andrebbe il push: "origin/x"
+  warning: string | null;                        // ciò che va letto prima, lo stesso dell'anteprima di gruppo
 }
 /** Com'era un file quando l'utente lo ha scelto: l'impronta delle differenze che vedeva, o il segno che ne dava l'elenco. old: si muove con lui. */
 export interface SeenFile { path: string; old?: string; digest?: string; mark?: string }
@@ -77,8 +78,9 @@ export type Operation =
   | { op: 'stage' | 'unstage'; paths: string[]; seen?: SeenFile[] }
   | { op: 'hunk'; path: string; staged: boolean; hunk: number; digest: string }
   | { op: 'commit'; message: string; amend: boolean; seen?: Seen }
-  | { op: 'fetch' } | { op: 'pull' }
-  | { op: 'push'; ref: string; sha: string; destination?: string }  // destination: quella che l'utente ha visto
+  | { op: 'fetch' }
+  | { op: 'pull'; ref?: string; destination?: string }             // ref e destination: il branch e il branch remoto che l'utente ha visto
+  | { op: 'push'; ref: string; sha: string; destination?: string; warning?: string | null }  // destination e warning: ciò che l'utente ha visto
   | { op: 'forcePush'; ref: string; sha: string; remoteSha: string; destination?: string }
   | { op: 'createBranch'; name: string; from: string }
   | { op: 'switch'; ref: string }

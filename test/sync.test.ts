@@ -1532,14 +1532,87 @@ describe('commit sostituiti da un push forzato', () => {
     expect(found.integrated).toBe(false);
   });
 
-  it('senza un branch remoto seguito, o con un riferimento non valido, risponde 400', async () => {
+  describe('dove andrebbe un push, e che cosa dirne prima', () => {
+    const REF = 'refs/heads/lavoro';
+    const read = async (repo: TestRepo, ref = REF) => (await client.get(`/api/replaced?ws=w1&repo=${await repoId(repo.path)}&ref=${ref}`)).body as Replaced;
+    async function work() {
+      const repo = await withDevelop();
+      repo.git('switch', '-q', '-c', 'lavoro');
+      repo.commit('uno');
+      return repo;
+    }
+
+    /** Un collega usa già quel nome sul remoto, con un lavoro suo. */
+    function inUse(repo: TestRepo): string {
+      repo.git('push', '-q', 'origin', `develop:${REF}`);
+      const theirs = colleague(repo, 'lavoro');
+      repo.git('fetch', '-q');
+      return theirs;
+    }
+
+    it('mai inviato: il push crea il branch, e partono i commit che il remoto non ha affatto', async () => {
+      const repo = await work();
+      expect(await read(repo)).toMatchObject({
+        remoteSha: null, destination: 'origin/lavoro', warning: 'Mai inviato: il push crea origin/lavoro',
+        added: [{ subject: 'uno' }], commits: [], total: { added: 1, replaced: 0, lost: 0, unsent: 1 },
+      });
+    });
+
+    it('non segue nulla ma sul remoto quel nome c\'è già: lo si dice, con quanti commit qui mancano', async () => {
+      const repo = await work();
+      const theirs = inUse(repo);
+      expect(await read(repo)).toMatchObject({
+        remoteSha: theirs, destination: 'origin/lavoro', warning: 'Non segue un branch remoto: il push va su origin/lavoro, che esiste già',
+        added: [{ subject: 'uno' }], total: { added: 1, replaced: 1 },
+      });
+    });
+
+    it('un altro nome, un branch protetto, uno eliminato, uno nato da origin/develop; e quando non c\'è nulla da dire', async () => {
+      const said = async (change: (repo: TestRepo) => void) => { const repo = await work(); change(repo); const { destination, warning } = await read(repo); return [destination, warning]; };
+      const sent = (repo: TestRepo) => repo.git('push', '-q', '-u', 'origin', 'lavoro');
+      expect(await said((r) => { sent(r); r.commit('due'); })).toEqual(['origin/lavoro', null]);
+      expect(await said((r) => { r.git('push', '-q', '-u', 'origin', 'lavoro:altro'); r.commit('due'); })).toEqual(['origin/altro', 'Il push va su origin/altro, che ha un nome diverso']);
+      expect(await said((r) => { sent(r); r.git('push', '-q', 'origin', '--delete', 'lavoro'); })).toEqual(['origin/lavoro', 'origin/lavoro è stato eliminato dal remoto: il push lo ricrea']);
+      expect(await said((r) => r.git('branch', '-q', '-u', 'origin/develop'))).toEqual(['origin/lavoro', 'Mai inviato: il push crea origin/lavoro']);
+      const repo = await withDevelop();
+      repo.commit('diretto');
+      expect(await read(repo, 'refs/heads/develop')).toMatchObject({ destination: 'origin/develop', warning: 'Push diretto su develop', total: { added: 1, replaced: 0 } });
+    });
+
+    it('se intanto qualcuno ha creato quel branch il push non parte: chi ha letto "il push crea" non voleva questo', async () => {
+      const repo = await work();
+      const { destination, warning } = await read(repo);
+      const theirs = inUse(repo);
+      const op = { op: 'push', ref: REF, sha: sha(repo), destination };
+      expect(await result(repo, { ...op, warning })).toMatchObject({ ok: false, code: 'stale', message: expect.stringMatching(/esiste già.*[Nn]ulla è stato inviato/) });
+      expect(repo.git('ls-remote', 'origin', REF).split('\t')[0]).toBe(theirs);
+      expect(await result(repo, { ...op, warning: null })).toMatchObject({ ok: false, code: 'stale' });
+      expect((await client.post('/api/run', { ws: 'w1', repo: await repoId(repo.path), operation: { ...op, warning: 3 } })).status).toBe(400);
+    });
+  });
+
+  describe('il pull riceve da dove si è visto', () => {
+    it('con il branch e il branch remoto mostrati funziona; se uno dei due è cambiato non fa nulla', async () => {
+      const repo = await withDevelop();
+      const there = colleague(repo, 'develop');
+      repo.git('branch', 'altro');
+      const before = sha(repo);
+      const seen = { op: 'pull', ref: 'refs/heads/develop', destination: 'origin/develop' };
+      for (const [over, text] of [[{ ref: 'refs/heads/altro' }, /branch attivo/], [{ destination: 'origin/altro' }, /origin\/develop/]] as const) {
+        expect(await result(repo, { ...seen, ...over })).toMatchObject({ ok: false, code: 'stale', message: expect.stringMatching(text) });
+        expect(sha(repo)).toBe(before);
+      }
+      expect(await result(repo, seen)).toMatchObject({ ok: true });
+      expect(sha(repo)).toBe(there);
+    });
+  });
+
+  it('con un riferimento non valido risponde 400', async () => {
     const { repo } = await shared();
     const id = await repoId(repo.path);
     for (const ref of ['refs/heads/develop:x', '--all', 'refs/remotes/origin/develop', 'refs/heads/assente', '']) {
       expect((await client.get(`/api/replaced?ws=w1&repo=${id}&ref=${encodeURIComponent(ref)}`)).status, ref).toBe(400);
     }
-    repo.git('branch', 'sciolto');
-    expect((await client.get(`/api/replaced?ws=w1&repo=${id}&ref=refs/heads/sciolto`)).status).toBe(400);
   });
 });
 

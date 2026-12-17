@@ -113,10 +113,10 @@ describe('Api con il server vero', () => {
     const mine = workspace('w5', { roots: [], extra: [other.path] });
     await api.saveWorkspaces([ws, mine]);
     const id = (await api.repos('w5'))[0]!.id;
-    const button = async () => pushState((await collect(api.status('w5', [id])))[0]!, (await api.branches('w5', id)).find((b) => b.ref === 'refs/heads/feature/S3-5'), null);
+    const button = async () => pushState((await collect(api.status('w5', [id])))[0]!, (await api.branches('w5', id)).find((b) => b.ref === 'refs/heads/feature/S3-5'), await api.replaced('w5', id, 'refs/heads/feature/S3-5').catch(() => null));
     const push = await button();
     expect(push).toMatchObject({ kind: 'publish', why: null, destination: 'azienda/feature/S3-5' });
-    const end = (await collect<JobLine>(api.run('w5', id, { op: 'push', ref: 'refs/heads/feature/S3-5', sha, destination: push.destination! }))).at(-1);
+    const end = (await collect<JobLine>(api.run('w5', id, { op: 'push', ref: 'refs/heads/feature/S3-5', sha, destination: push.destination!, warning: push.warning! }))).at(-1);
     expect(end).toMatchObject({ ok: true });
     expect(other.git('--git-dir', other.remote!, 'rev-parse', 'refs/heads/feature/S3-5').trim()).toBe(sha);
     // Con più remoti e nessuno che si chiama origin il server non sceglie: il pulsante lo dice prima.

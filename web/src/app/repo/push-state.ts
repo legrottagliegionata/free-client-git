@@ -1,11 +1,10 @@
 import type { BranchInfo, Replaced, RepoStatus } from '../../../../shared/api';
+import { PROTECTED_NAMES } from '../../../../shared/protected';
 import { shortRef } from '../core/branch-state';
 import { plural } from '../core/repos';
 import { refName } from './labels';
 
-/** Gli stessi nomi che il server protegge sempre, oltre al branch di integrazione. */
-const PROTECTED = new Set(['develop', 'master', 'main']);
-export const isShielded = (name: string, integration: string | null): boolean => PROTECTED.has(name) || (integration !== null && shortRef(integration) === name);
+export const isShielded = (name: string, integration: string | null): boolean => PROTECTED_NAMES.has(name) || (integration !== null && shortRef(integration) === name);
 
 export interface PushState {
   /** force, diverged e rewritten: si veda standing. Con gli ultimi due premendo si spiega, e non parte nulla. */
@@ -19,7 +18,13 @@ export interface PushState {
   shielded: boolean;
   /** Il branch remoto era stato eliminato: il push lo ricrea. */
   recreates: boolean;
+  /** Prima si chiede conferma, con l'avviso del server e i commit. */
+  asks: boolean;
+  /** L'avviso del server, che lo ricontrolla prima di inviare; null: non c'è nulla da dire. undefined: non si è ancora letto. */
+  warning: string | null | undefined;
 }
+
+const CHECKING = 'Controllo che cosa c’è sul remoto';
 
 /** Ciò che impedisce insieme push e pull. */
 function blocked({ branch, head, hasRemote, pending }: RepoStatus): string | null {
@@ -30,10 +35,11 @@ function blocked({ branch, head, hasRemote, pending }: RepoStatus): string | nul
   return head === null ? 'Il branch non ha ancora commit' : null;
 }
 
-/** replaced: che cosa c'è sul remoto, quando è già stato letto. Vale solo se parla del commit attuale. */
-export function pushState(status: RepoStatus, info: BranchInfo | undefined, replaced: Replaced | null): PushState {
+/** plan: che cosa c'è sul remoto, quando è già stato letto. Vale solo se parla del commit attuale. unreadable: non si riesce a leggere. */
+export function pushState(status: RepoStatus, info: BranchInfo | undefined, plan: Replaced | null, unreadable = false): PushState {
   const { branch, ahead, behind, integration } = status;
-  const state: PushState = { kind: 'push', label: 'Push', count: ahead, why: blocked(status), destination: null, shielded: false, recreates: false };
+  const state: PushState = { kind: 'push', label: 'Push', count: ahead, why: blocked(status), destination: null, shielded: false, recreates: false, asks: false, warning: undefined };
+  const replaced = plan?.sha === status.head ? plan : null;
   if (state.why !== null || branch === null) return { ...state, count: branch === null ? 0 : ahead };
   // Che cosa segue davvero il branch lo dicono i branch, che arrivano un momento dopo lo stato.
   if (!info) return { ...state, why: 'Lettura del branch in corso' };
@@ -41,16 +47,21 @@ export function pushState(status: RepoStatus, info: BranchInfo | undefined, repl
     // Il remoto lo sceglie il server, con la regola del push vero.
     const destination = info.upstream !== null ? refName(info.upstream) : status.remote === undefined ? null : `${status.remote}/${branch}`;
     if (destination === null) return { ...state, kind: 'publish', label: 'Pubblica', count: 0, why: 'Ci sono più remoti e nessuno si chiama origin: scegli dal terminale quale seguire, con git branch --set-upstream-to' };
-    return { ...state, kind: 'publish', label: 'Pubblica', count: 0, destination, shielded: isShielded(info.upstream === null ? branch : shortRef(info.upstream), integration), recreates: info.gone };
+    const known = { ...state, kind: 'publish' as const, label: 'Pubblica', count: 0, destination, shielded: isShielded(info.upstream === null ? branch : shortRef(info.upstream), integration), recreates: info.gone };
+    // Se sul remoto un branch con quel nome c'è già, "Pubblica" prometterebbe di crearlo.
+    if (!replaced) return { ...known, asks: true, why: unreadable ? null : CHECKING };
+    const exists = replaced.remoteSha !== null;
+    return { ...known, ...(exists ? { kind: 'push' as const, label: 'Push' } : {}), count: replaced.total.added, asks: exists || known.recreates || known.shielded, warning: replaced.warning };
   }
   const destination = refName(info.upstream);
   const target = shortRef(info.upstream);
   const shielded = isShielded(target, integration) || isShielded(branch, integration);
-  const known = { ...state, destination, shielded };
+  const asks = shielded || target !== branch;
+  const known = { ...state, destination, shielded, asks, warning: asks ? replaced?.warning : null };
   if (!ahead) return { ...known, why: behind ? `Non c’è nulla da inviare: ${destination} ha ${plural(behind, 'commit in più', 'commit in più')}` : `Non c’è nulla da inviare: ${destination} ha già tutti i commit` };
   if (!behind) return known;
   if (shielded) return { ...known, kind: 'force', label: 'Push forzato…', count: 0, why: `Su ${isShielded(target, integration) ? target : branch} il push forzato non è permesso: riporta qui i commit del remoto, oppure sposta i tuoi su un altro branch` };
-  if (replaced === null || replaced.sha !== status.head) return { ...known, why: 'Controllo che cosa c’è sul remoto' };
+  if (!replaced) return { ...known, why: CHECKING };
   const kind = standing(replaced);
   return { ...known, kind, ...(kind === 'force' ? { label: 'Push forzato…' } : {}), count: kind === 'diverged' ? ahead : 0 };
 }
@@ -94,7 +105,8 @@ export function whyNotSent(plan: Replaced): { text: string; command?: string } {
   return { text: `${destination} ${there}. ${here}. Il push non è partito: prima porta qui i commit del remoto, oppure sostituiscili apposta.` };
 }
 
-export function pullState(status: RepoStatus, info: BranchInfo | undefined): { count: number; why: string | null } {
+/** renamed: i commit arrivano da un branch remoto con un altro nome. */
+export function pullState(status: RepoStatus, info: BranchInfo | undefined): { count: number; why: string | null; renamed: boolean } {
   const why = blocked(status) ?? (status.upstream === null ? 'Il branch non segue un branch remoto: non c’è nulla da ricevere' : info?.gone ? 'Il branch remoto è stato eliminato' : null);
-  return { count: status.behind, why };
+  return { count: status.behind, why, renamed: status.upstream !== null && status.upstream.slice(status.upstream.indexOf('/') + 1) !== status.branch };
 }

@@ -31,7 +31,7 @@ let bars = 0;
       <span class="grow"></span>
       <button type="button" class="button wide" aria-label="Nuovo branch" [attr.aria-disabled]="creating() ? true : null" [attr.aria-describedby]="id + '-new'" [appHint]="creating() || 'Crea un branch e passaci'" (click)="create()"><app-icon class="word" name="branch" /><app-icon class="sign" name="plus" /><span class="word">Nuovo branch</span></button>
       <button type="button" class="button" [appBusy]="running() === 'fetch'" [attr.aria-disabled]="fetching() ? true : null" [attr.aria-describedby]="id + '-fetch'" [appHint]="fetching() || 'Legge dal remoto, senza cambiare i tuoi branch'" (click)="fetch()"><app-icon name="sync" />Fetch</button>
-      <button type="button" class="button" [appBusy]="running() === 'pull'" [attr.aria-disabled]="pulling() ? true : null" [attr.aria-describedby]="id + '-pull'" [appHint]="pulling() || 'Riceve i commit da ' + it.upstream + '\\nSolo se il branch può avanzare senza merge'" (click)="pull()"><app-icon name="down" />Pull@if (pulls()!.count; as n) { <span class="number">{{ n }}</span> }</button>
+      <button type="button" class="button" [appBusy]="running() === 'pull'" [attr.aria-disabled]="pulling() ? true : null" [attr.aria-describedby]="id + '-pull'" [appHint]="pulling() || 'Riceve i commit da ' + it.upstream + (pulls()!.renamed ? ', che ha un nome diverso' : '') + '\\nSolo se il branch può avanzare senza merge'" (click)="pull()"><app-icon name="down" />Pull@if (pulls()!.count; as n) { <span class="number">{{ n }}</span> }</button>
       <button type="button" class="button primary" [appBusy]="sending()" [attr.aria-disabled]="pushing() ? true : null" [attr.aria-describedby]="id + '-push'" [appHint]="pushing() || pushHint()" (click)="push()"><app-icon name="up" />{{ pushes()!.label }}@if (pushes()!.count; as n) { <span class="number">{{ n }}</span> }</button>
       <span class="unseen" [id]="id + '-new'">{{ creating() }}</span><span class="unseen" [id]="id + '-fetch'">{{ fetching() }}</span><span class="unseen" [id]="id + '-pull'">{{ pulling() }}</span><span class="unseen" [id]="id + '-push'">{{ pushing() || pushHint() }}</span>
     } @else { <span class="error">{{ it.error }}</span> } } @else { <span class="bone"></span> }
@@ -74,7 +74,7 @@ export class RepoActions {
     const info = this.branch();
     return !info || !integration || shortRef(integration) === branch ? '' : missingText(info, integration);
   });
-  protected readonly pushes = computed(() => { const status = this.status(); return status && pushState(status, this.branch(), this.view().outgoing.value()); });
+  protected readonly pushes = computed(() => { const status = this.status(); return status && pushState(status, this.branch(), this.view().outgoing.value(), this.view().outgoing.error() !== null); });
   protected readonly pulls = computed(() => { const status = this.status(); return status && pullState(status, this.branch()); });
 
   protected readonly switching = computed(() => this.locked() || this.pending());
@@ -86,17 +86,21 @@ export class RepoActions {
     const push = this.pushes();
     const where = push?.destination;
     switch (push?.kind) {
-      case 'publish': return push.recreates ? `Crea di nuovo ${where}, che è stato eliminato dal remoto` : `Crea ${where} sul remoto e lo segue`;
+      case 'publish': return push.warning === undefined ? `Invia a ${where}\nNon si riesce a leggere se sul remoto c’è già: prima si chiede` : push.recreates ? `Crea di nuovo ${where}, che è stato eliminato dal remoto` : `Crea ${where} sul remoto e lo segue`;
       case 'force': return this.view().outgoing.value()?.previous ? `${where} ha la versione precedente degli stessi commit\nPrima di sostituirla vedi che cosa cambia` : `${where} ha commit che hai già riscritto o tolto qui\nPrima di sostituirli vedi che cosa cambia`;
       case 'diverged': return `${where} ha commit che il tuo branch non ha`;
       case 'rewritten': return `${where} ha già tutto ciò che c’è qui, con altri commit`;
-      default: return `Invia a ${where}`;
+      default: return `Invia a ${where}${push?.asks && push.warning ? `\n${push.warning}` : ''}`;
     }
   });
 
   private start(operation: Operation): void { this.ops.start(this.view().ws, this.view().repo, operation, 'top'); }
   protected fetch(): void { if (!this.fetching()) this.start({ op: 'fetch' }); }
-  protected pull(): void { if (!this.pulling()) this.start({ op: 'pull' }); }
+  protected pull(): void {
+    const { branch, upstream } = this.status() ?? {};
+    // Ciò che si vede adesso: se intanto il branch attivo o quello che segue cambiano, il server si ferma.
+    if (!this.pulling() && branch && upstream) this.start({ op: 'pull', ref: `refs/heads/${branch}`, destination: upstream });
+  }
   protected create(): void { if (!this.creating() && !this.dialog.openDialogs.length) this.dialog.open(NewBranch, { ...NEW_BRANCH_DIALOG, data: this.view() }); }
   force(): void {
     const branch = this.status()?.branch;
@@ -109,10 +113,11 @@ export class RepoActions {
     if (push.kind === 'force') { this.force(); return; }
     if (push.kind === 'diverged' || push.kind === 'rewritten') { this.explain.emit(); return; }
     // Ciò che si conferma è ciò che si vede adesso: se intanto il branch si muove, il server si ferma.
-    const operation: Operation = { op: 'push', ref: `refs/heads/${status.branch}`, sha: status.head, ...(push.destination ? { destination: push.destination } : {}) };
-    if (push.shielded && !await this.confirmDirect(push, status)) return;
-    if (push.recreates && !push.shielded && !await ask(this.dialog, { heading: `Creare di nuovo ${push.destination}?`, text: 'Il branch remoto è stato eliminato, di solito perché il suo lavoro è già stato integrato. Il push lo crea di nuovo con i commit che hai qui.', action: 'Crea e invia' })) return;
-    this.start(operation);
+    const { branch, head } = status;
+    const plan = push.asks ? await this.planOf(status) : null;
+    if (push.asks && !await this.confirm(push, status, plan)) return;
+    const warning = push.asks ? plan?.warning : push.warning;
+    this.start({ op: 'push', ref: `refs/heads/${branch}`, sha: head, ...(push.destination ? { destination: push.destination } : {}), ...(warning === undefined ? {} : { warning }) });
   }
 
   /** Dopo un errore: lo stesso comando, con ciò che c'è adesso. */
@@ -128,18 +133,28 @@ export class RepoActions {
     }
   }
 
-  private async confirmDirect({ destination, count, kind }: PushState, status: RepoStatus): Promise<boolean> {
-    const [remote, ...rest] = destination!.split('/');
-    const target = rest.join('/');
-    const plan = kind === 'publish' ? null : await this.planOf(status);
+  /** Un push che non va da sé: dove arriva e perché conta, con le parole del server, e i commit. */
+  private async confirm(push: PushState, status: RepoStatus, plan: Replaced | null): Promise<boolean> {
     if (this.dialog.openDialogs.length) return false;
+    const destination = push.destination!;
+    const [remote, ...rest] = destination.split('/');
+    const target = rest.join('/');
+    const count = plan?.total.added ?? push.count;
     const commits = plan?.added ?? [];
     const what = count ? plural(count, 'commit', 'commit') : 'il branch';
     const role = status.integration && shortRef(status.integration) === target ? `${integrationName(status.integration)} è il branch di integrazione` : `${target} è un branch protetto`;
-    const missing = plan ? '' : kind === 'publish' ? ` Su ${remote} non c’è ancora: partono tutti i commit che ha qui.` : ' L’elenco dei commit non si riesce a leggere: controllali nel grafo prima di inviare.';
+    const behind = push.kind === 'push' && plan && this.branch()?.upstream === null ? plan.total.replaced : 0;
+    const parts = [
+      ...(plan?.warning ? [plan.warning] : []),
+      ...(push.shielded ? [`${role}: il push arriva su ${remote} senza altri passaggi, e da lì a tutti`] : []),
+      ...(push.recreates ? ['Di solito un branch remoto si elimina quando il suo lavoro è già stato integrato'] : []),
+      ...(status.branch === target ? [] : [`Il branch che invii è ${status.branch}`]),
+      ...(behind ? [`${destination} ha ${behind} commit che qui ${behind === 1 ? 'manca' : 'mancano'}: finché non ${behind === 1 ? 'lo porti' : 'li porti'} nel tuo branch, il remoto rifiuta il push`] : []),
+      ...(plan ? [] : ['L’elenco dei commit non si riesce a leggere, e nemmeno se sul remoto il branch c’è già: controlla nel grafo prima di inviare']),
+    ];
     return ask(this.dialog, {
-      heading: `Inviare ${what} direttamente su ${target}?`,
-      text: `${role}: il push arriva su ${remote} senza altri passaggi, e da lì a tutti.${status.branch === target ? '' : ` Il branch che invii è ${status.branch}.`}${missing}`,
+      heading: push.recreates ? `Creare di nuovo ${destination}?` : push.shielded ? `Inviare ${what} direttamente su ${target}?` : `Inviare ${what} su ${destination}?`,
+      text: `${parts.join('. ')}.`,
       items: [...commits.map((c) => c.subject), ...(commits.length && count > commits.length ? [`e altri ${count - commits.length}`] : [])],
       action: `Invia ${what} su ${destination}`,
     });

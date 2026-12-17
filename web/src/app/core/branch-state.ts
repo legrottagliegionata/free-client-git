@@ -1,4 +1,5 @@
 import type { BranchInfo, BranchState, RepoStatus } from '../../../../shared/api';
+import { PROTECTED_NAMES } from '../../../../shared/protected';
 import type { Tone } from '../ui/badge';
 import type { IconName } from '../ui/icon';
 
@@ -66,7 +67,6 @@ export function stateText({ text, up, down }: StateLabel): string {
 }
 
 // Le stesse regole dell'anteprima sul server: servono solo a contare prima di chiederla, poi decide lei.
-const PROTECTED = new Set(['develop', 'master', 'main']);
 
 /** Che cosa farebbe l'anteprima del push: selezionato, mostrato con un avviso, saltato, oppure niente da inviare. */
 export type PushKind = 'ready' | 'confirm' | 'blocked' | null;
@@ -75,7 +75,7 @@ export function pushOf(branch: BranchInfo, integration: string | null): PushKind
   const name = shortRef(branch.ref);
   switch (branch.state) {
     case 'ahead': {
-      const shielded = PROTECTED.has(name) || (integration !== null && name === shortRef(integration));
+      const shielded = PROTECTED_NAMES.has(name) || (integration !== null && name === shortRef(integration));
       return !shielded && branch.upstream !== null && shortRef(branch.upstream) === name ? 'ready' : 'confirm';
     }
     case 'unpublished': case 'check': return 'confirm';

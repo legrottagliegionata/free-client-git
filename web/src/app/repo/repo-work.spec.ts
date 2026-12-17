@@ -738,23 +738,23 @@ describe('lavorare nella tab di un repository', () => {
       expect(textOf(top('Push'))).toBe('Push 2');
       await page.click(top('Push'));
       await idle();
-      expect(asked()).toEqual([{ op: 'push', ref: REF, sha: sha(5), destination: 'origin/feature/x' }]);
+      expect(asked()).toEqual([{ op: 'push', ref: REF, sha: sha(5), destination: 'origin/feature/x', warning: null }]);
       expect(said('.left')).toContain('Fatto');
     });
 
     it('un push diretto su un branch protetto si conferma, leggendo branch, remoto e commit', async () => {
       ready({ branch: 'develop', upstream: 'origin/develop', ahead: 2 }, { missing: 0 });
-      api.replacedBy.set('refs/heads/develop', { sha: sha(5), added: [commit(5), commit(4)], total: { added: 2, replaced: 0 }, destination: 'origin/develop' });
+      api.replacedBy.set('refs/heads/develop', { sha: sha(5), added: [commit(5), commit(4)], total: { added: 2, replaced: 0 }, destination: 'origin/develop', warning: 'Push diretto su develop' });
       await open();
       await page.click(top('Push'));
       expect(asked()).toEqual([]);
-      for (const part of ['develop', 'origin', 'commit 5', 'commit 4']) expect(textOf(dialog())).toContain(part);
+      for (const part of ['Push diretto su develop', 'develop', 'origin', 'commit 5', 'commit 4']) expect(textOf(dialog())).toContain(part);
       await page.click(page.byText('[role=dialog] button', 'Annulla'));
       expect(asked()).toEqual([]);
       await page.click(top('Push'));
       await page.click(page.byText('[role=dialog] button', 'Invia 2 commit su origin/develop'));
       await idle();
-      expect(asked()).toEqual([{ op: 'push', ref: 'refs/heads/develop', sha: sha(5), destination: 'origin/develop' }]);
+      expect(asked()).toEqual([{ op: 'push', ref: 'refs/heads/develop', sha: sha(5), destination: 'origin/develop', warning: 'Push diretto su develop' }]);
     });
 
     it('la conferma di un push diretto ha sempre i suoi commit, o dice che l\'elenco manca', async () => {
@@ -779,6 +779,50 @@ describe('lavorare nella tab di un repository', () => {
       await until(() => expect(page.all('[role=dialog]').length).toBe(1));
       expect(textOf(dialog())).toMatch(/elenco dei commit non si riesce a leggere/);
       expect(textOf(dialog())).not.toContain('commit 5');
+    });
+
+    it('"Pubblica" crea un branch solo se sul remoto non c\'è; se c\'è già lo dice, con i commit, e invia solo dopo un sì', async () => {
+      ready({ upstream: null }, { upstream: null, state: 'unpublished' });
+      const warning = 'Mai inviato: il push crea origin/feature/x';
+      api.replacedBy.set(REF, { sha: sha(5), remoteSha: null, added: [commit(5)], total: { added: 1, replaced: 0 }, warning });
+      await open();
+      await until(() => expect(textOf(top('Pubblica'))).toBe('Pubblica 1'));
+      await page.click(top('Pubblica'));
+      await idle();
+      expect(asked()).toEqual([{ op: 'push', ref: REF, sha: sha(5), destination: 'origin/feature/x', warning }]);
+      const taken = 'Non segue un branch remoto: il push va su origin/feature/x, che esiste già';
+      api.replacedBy.set(REF, { sha: sha(6), remoteSha: sha(9), added: [commit(6)], total: { added: 1, replaced: 2 }, warning: taken });
+      set({ head: sha(6) });
+      api.branchList = [branch('feature/x', { sha: sha(6), upstream: null, state: 'unpublished' })];
+      await page.store.refresh(['a']);
+      await until(() => expect(textOf(top('Push'))).toBe('Push 1'));
+      await page.click(top('Push'));
+      for (const part of [taken, 'commit 6', '2 commit che qui mancano']) expect(textOf(dialog())).toContain(part);
+      expect(asked().length).toBe(1);
+      await page.click(page.byText('[role=dialog] button', 'Invia 1 commit su origin/feature/x'));
+      await idle();
+      expect(asked()[1]).toEqual({ op: 'push', ref: REF, sha: sha(6), destination: 'origin/feature/x', warning: taken });
+    });
+
+    it('verso un branch remoto con un altro nome si chiede prima, con i commit', async () => {
+      ready({ ahead: 1, upstream: 'origin/feature/vecchio' }, { ahead: 1, upstream: 'refs/remotes/origin/feature/vecchio' });
+      const warning = 'Il push va su origin/feature/vecchio, che ha un nome diverso';
+      api.replacedBy.set(REF, { sha: sha(5), added: [commit(5)], total: { added: 1, replaced: 0 }, destination: 'origin/feature/vecchio', warning });
+      await open();
+      await page.click(top('Push'));
+      await until(() => expect(page.all('[role=dialog]').length).toBe(1));
+      expect([asked(), textOf(dialog())]).toEqual([[], expect.stringMatching(/ha un nome diverso.*commit 5/)]);
+      await page.click(page.byText('[role=dialog] button', 'Invia 1 commit su origin/feature/vecchio'));
+      await idle();
+      expect(asked()).toEqual([{ op: 'push', ref: REF, sha: sha(5), destination: 'origin/feature/vecchio', warning }]);
+    });
+
+    it('Pull manda il branch e il branch remoto che si vedono', async () => {
+      ready({ behind: 2 });
+      await open();
+      await page.click(top('Pull'));
+      await idle();
+      expect(asked()).toEqual([{ op: 'pull', ref: REF, destination: 'origin/feature/x' }]);
     });
 
     it('Riprova di un push manda ciò che il branch è adesso', async () => {

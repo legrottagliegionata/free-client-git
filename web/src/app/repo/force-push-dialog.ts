@@ -181,6 +181,7 @@ export class ForcePushDialog {
     const plan = this.plan();
     if (!plan || standing(plan) === 'rewritten' || this.job() || !this.guard.ready() || (plan.total.lost > 0 && !this.sure())) return;
     const { sha, remoteSha, destination } = plan;
+    if (remoteSha === null) return;
     this.job.set(this.ops.start(this.view.ws, this.view.repo, { op: 'forcePush', ref: this.ref, sha, remoteSha, destination }, 'top'));
     this.focusTitle();
   }

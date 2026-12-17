@@ -8,7 +8,7 @@ import { HEADS, integrationRef, isProtected, REMOTES, sentUpstream, shortName, t
 import { headOf, invalid, lines, lockFailure, shortHash, words } from './commit';
 import { lastFetch, noteFetch } from './last-fetch';
 import { readRefs } from './read';
-import { compareBranches, readReplaced } from './replaced';
+import { compareBranches, readFirstPush, readReplaced } from './replaced';
 import { git, GitError, SilentError } from './run';
 import type { Context } from './write';
 
@@ -144,9 +144,13 @@ export async function pullSource(path: string): Promise<PullSource> {
   return { row, upstream: row.upstream, ...tracked, name: `${tracked.remote}/${tracked.branch}` };
 }
 
-export async function pullOperation(ctx: Context): Promise<string> {
+export async function pullOperation(ctx: Context, op: Extract<Operation, { op: 'pull' }>): Promise<string> {
   const { path } = ctx.repo;
   const { row: { ref: branch }, upstream, remote, name } = await pullSource(path);
+  const stale = (what: string) => new GitError('stale', `${what}: non è stato ricevuto nulla. Ricontrolla e riprova`);
+  if (op.ref !== undefined && op.ref !== branch) throw stale(`Nel frattempo il branch attivo è cambiato, e adesso è ${shortName(branch)}`);
+  const shown = upstream.slice(REMOTES.length);
+  if (op.destination !== undefined && op.destination !== shown) throw stale(`Nel frattempo è cambiato il branch remoto seguito, che adesso è ${shown}`);
   await fetchRemote(ctx, remote);
   // Lo scaricamento può durare: nel frattempo un altro programma può aver cambiato branch.
   if (await currentRef(path) !== branch) throw new GitError('stale', 'Il branch corrente è cambiato durante lo scaricamento: riprova');
@@ -183,13 +187,31 @@ export async function pushDestination(path: string, row: RefRow, integration: st
   return pushTarget(path, row, await trackingOf(path, row), integration);
 }
 
+/** Ciò che va letto prima di un push, con le stesse parole nella tab, nell'anteprima del gruppo e nel controllo prima di inviare. */
+export function pushWarning(row: RefRow, { remote, branch, follow }: PushTarget, refs: RefRow[], integration: string | null): string | null {
+  const name = `${remote}/${branch}`;
+  const exists = refs.some((r) => r.ref === `${REMOTES}${name}`);
+  const shielded = isProtected(`${HEADS}${branch}`, integration);
+  const warnings: string[] = [];
+  if (shielded) warnings.push(`Push diretto su ${branch}`);
+  if (!follow && sentUpstream(row, integration).gone) warnings.push(`${name} è stato eliminato dal remoto: il push lo ricrea`);
+  if (follow && !exists) warnings.push(`Mai inviato: il push crea ${name}`);
+  if (follow && exists && !shielded) warnings.push(`Non segue un branch remoto: il push va su ${name}, che esiste già`);
+  if (branch !== shortName(row.ref)) warnings.push(`Il push va su ${name}, che ha un nome diverso`);
+  return warnings.join('. ') || null;
+}
+
 /** Che cosa cambierebbe un push del branch, e dove. */
 export async function readOutgoing(path: string, ref: string, ws: Workspace): Promise<Replaced> {
-  const found = await readReplaced(path, ref);
-  const row = (await readRefs(path)).find((r) => r.ref === ref);
+  const refs = await readRefs(path);
+  const row = ref.startsWith(HEADS) ? refs.find((r) => r.ref === ref) : undefined;
   if (!row) return invalid('Il branch indicato non esiste');
-  const { remote, branch } = await pushDestination(path, row, await integrationRef(path, ws));
-  return { ...found, destination: `${remote}/${branch}` };
+  const integration = await integrationRef(path, ws);
+  const target = await pushDestination(path, row, integration);
+  const destination = `${target.remote}/${target.branch}`;
+  const found = !target.follow && !row.gone ? await readReplaced(path, ref)
+    : await readFirstPush(path, row.sha, target.remote, refs.find((r) => r.ref === `${REMOTES}${destination}`)?.sha ?? null);
+  return { ...found, destination, warning: pushWarning(row, target, refs, integration) };
 }
 
 interface PushLine { flag: string; summary: string }
@@ -318,6 +340,10 @@ export async function pushOperation(ctx: Context, op: Extract<Operation, { op: '
   const target = await pushTarget(path, row, tracked, integration);
   const name = `${target.remote}/${target.branch}`;
   if (op.destination !== undefined && op.destination !== name) throw new GitError('stale', `Nel frattempo è cambiata la destinazione, che adesso è ${name}: nulla è stato inviato. Ricontrolla e riprova`);
+  if (op.op === 'push' && op.warning !== undefined) {
+    const now = pushWarning(row, target, refs, integration);
+    if (now !== op.warning) throw new GitError('stale', `La situazione è cambiata nel frattempo${now === null ? '' : `. ${now}`}. Nulla è stato inviato: ricontrolla e riprova`);
+  }
   // on-demand e only invierebbero anche i submodule: di quella configurazione si tiene solo il controllo.
   const submodules = ['check', 'on-demand', 'only'].includes((await configValues(path, 'push.recurseSubmodules')).at(-1) ?? '') ? 'check' : 'no';
   const urls = lines(await git(path, ['remote', 'get-url', '--push', '--all', target.remote]));

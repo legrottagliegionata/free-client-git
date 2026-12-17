@@ -109,7 +109,10 @@ export class RepoTab {
   /** Di che cosa serve sapere i commit: solo se c'è da scegliere o da confermare. */
   private readonly toSend = computed(() => {
     const [status, info] = [this.status(), this.branch()];
-    return status?.branch && info?.upstream && !info.gone && status.ahead ? `refs/heads/${status.branch} ${status.head} ${status.ahead} ${status.behind}` : null;
+    if (!status?.branch || !status.head || !info) return null;
+    // Chi non segue un branch remoto, o lo ha perso, deve sapere se sul remoto quel nome c'è già.
+    const first = info.gone || (info.upstream === null && status.remote !== undefined);
+    return first || (info.upstream && status.ahead) ? `refs/heads/${status.branch} ${status.head} ${first} ${status.ahead} ${status.behind}` : null;
   });
   protected readonly hunkAction = computed(() => {
     const file = this.view().file();

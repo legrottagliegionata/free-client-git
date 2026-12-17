@@ -5,7 +5,7 @@ import { pullState, pushState, whyNotSent } from './push-state';
 const HEAD = 'a'.repeat(40);
 const line = (over: Partial<RepoStatus> = {}) => status('a', { head: HEAD, branch: 'feature/x', upstream: 'origin/feature/x', ...over });
 const info = (over: Partial<BranchInfo> = {}) => branch('feature/x', { sha: HEAD, ...over });
-const replaced = (over: Partial<Omit<Replaced, 'total'>> & { total?: Partial<Replaced['total']> } = {}): Replaced => ({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, previous: true, sha: HEAD, added: [], destination: 'origin/feature/x', you: 'anna@example.com', ...over, total: { added: 1, replaced: 1, lost: 0, unsent: 1, ...over.total } });
+const replaced = (over: Partial<Omit<Replaced, 'total'>> & { total?: Partial<Replaced['total']> } = {}): Replaced => ({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, previous: true, sha: HEAD, added: [], destination: 'origin/feature/x', warning: null, you: 'anna@example.com', ...over, total: { added: 1, replaced: 1, lost: 0, unsent: 1, ...over.total } });
 const LOST = { total: { lost: 1 } };
 const brief = (...args: Parameters<typeof pushState>) => { const s = pushState(...args); return [s.kind, s.label, s.count, s.why === null]; };
 
@@ -14,14 +14,32 @@ describe('il pulsante Push segue lo stato del branch', () => {
     expect(pushState(line({ ahead: 2 }), info({ ahead: 2 }), null)).toMatchObject({ kind: 'push', label: 'Push', count: 2, why: null, destination: 'origin/feature/x', shielded: false });
   });
 
-  it('mai inviato: "Pubblica", verso un branch con lo stesso nome', () => {
-    expect(pushState(line({ upstream: null }), info({ upstream: null, state: 'unpublished' }), null)).toMatchObject({ kind: 'publish', label: 'Pubblica', count: 0, why: null, destination: 'origin/feature/x' });
+  it('mai inviato: "Pubblica", verso un branch con lo stesso nome, quando si sa che sul remoto non c\'è', () => {
+    const first = replaced({ remoteSha: null, warning: 'Mai inviato: il push crea origin/feature/x', total: { added: 3, replaced: 0 } });
+    const never = info({ upstream: null, state: 'unpublished' });
+    expect(pushState(line({ upstream: null }), never, first)).toMatchObject({ kind: 'publish', label: 'Pubblica', count: 3, why: null, destination: 'origin/feature/x', asks: false, warning: 'Mai inviato: il push crea origin/feature/x' });
     // Segue develop, ma git non invierebbe lì.
-    expect(pushState(line({ upstream: 'origin/develop', ahead: 3 }), info({ upstream: null, state: 'unpublished' }), null)).toMatchObject({ kind: 'publish', count: 0, destination: 'origin/feature/x' });
+    expect(pushState(line({ upstream: 'origin/develop', ahead: 1 }), never, first)).toMatchObject({ kind: 'publish', count: 3, destination: 'origin/feature/x' });
+    // Finché non si sa, o se ciò che si sa è di un altro commit, non si promette nulla.
+    for (const unknown of [null, replaced({ ...first, sha: 'b'.repeat(40) })]) expect(pushState(line({ upstream: null }), never, unknown)).toMatchObject({ kind: 'publish', why: 'Controllo che cosa c’è sul remoto' });
+    // Se non si riesce a saperlo si può premere lo stesso, e prima si chiede.
+    expect(pushState(line({ upstream: null }), never, null, true)).toMatchObject({ kind: 'publish', why: null, asks: true });
+  });
+
+  it('non segue nulla, ma sul remoto quel nome c\'è già: "Push", e prima si chiede', () => {
+    const warning = 'Non segue un branch remoto: il push va su origin/feature/x, che esiste già';
+    expect(pushState(line({ upstream: null }), info({ upstream: null, state: 'unpublished' }), replaced({ warning, total: { added: 2, replaced: 4 } })))
+      .toMatchObject({ kind: 'push', label: 'Push', count: 2, why: null, asks: true, warning });
+  });
+
+  it('un branch remoto con un altro nome: prima si chiede, anche se non si è ancora letto che cosa cambia', () => {
+    const renamed = [line({ ahead: 1, upstream: 'origin/feature/vecchio' }), info({ ahead: 1, upstream: 'refs/remotes/origin/feature/vecchio' })] as const;
+    expect(pushState(...renamed, null)).toMatchObject({ kind: 'push', count: 1, why: null, asks: true, destination: 'origin/feature/vecchio', warning: undefined });
+    expect(pushState(line({ ahead: 1 }), info({ ahead: 1 }), null)).toMatchObject({ asks: false, warning: null });
   });
 
   it('eliminato dal remoto: si può pubblicare di nuovo, e si sa che lo ricrea', () => {
-    expect(pushState(line(), info({ gone: true, state: 'check' }), null)).toMatchObject({ kind: 'publish', label: 'Pubblica', recreates: true });
+    expect(pushState(line(), info({ gone: true, state: 'check' }), replaced({ remoteSha: null }))).toMatchObject({ kind: 'publish', label: 'Pubblica', recreates: true, asks: true });
   });
 
   it('niente da inviare, o solo da ricevere: spento, con il perché', () => {
@@ -95,8 +113,8 @@ describe('il pulsante Push segue lo stato del branch', () => {
 
 describe('il pulsante Pull', () => {
   it('serve un branch remoto seguito che esista, e nessuna operazione in sospeso', () => {
-    expect(pullState(line({ behind: 3 }), info())).toEqual({ count: 3, why: null });
-    expect(pullState(line(), info())).toEqual({ count: 0, why: null });
+    expect(pullState(line({ behind: 3 }), info())).toEqual({ count: 3, why: null, renamed: false });
+    expect(pullState(line(), info())).toMatchObject({ count: 0, why: null });
     for (const [status, branch] of [[line({ upstream: null }), info()], [line(), info({ gone: true })], [line({ pending: 'merge' }), info()], [line({ branch: null }), undefined], [line({ hasRemote: false }), info()]] as const) {
       expect(pullState(status, branch).why).toBeTruthy();
     }

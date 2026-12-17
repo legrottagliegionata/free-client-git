@@ -168,10 +168,10 @@ export async function readTrunk(path: string, integration: string | null, ref: s
   return newer.slice(newer.lastIndexOf('\n') + 1).split(' ')[1] ?? null;
 }
 
-export async function readLog(path: string, q: { ref: string | null; skip: number; limit: number }): Promise<{ commits: Commit[]; more: boolean }> {
+export async function readLog(path: string, q: { ref: string | null; skip: number; limit: number; /** Senza i commit che questo remoto ha già, in qualunque branch. */ notOn?: string }): Promise<{ commits: Commit[]; more: boolean }> {
   const scope = q.ref === null
     ? [...((await hasCommits(path)) ? ['HEAD'] : []), '--branches', '--remotes', '--tags']
-    : ['--end-of-options', q.ref];
+    : [...(q.notOn === undefined ? [] : ['--not', `--remotes=${q.notOn}`, '--not']), '--end-of-options', q.ref];
   const out = await git(path, [
     'log', '-z', '--date-order', ...DECORATIONS, '--no-color', '--encoding=UTF-8',
     `--skip=${Math.max(0, Math.trunc(q.skip))}`, `-n${Math.trunc(q.limit) + 1}`,

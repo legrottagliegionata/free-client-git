@@ -74,6 +74,8 @@ function seenFiles(value: unknown, paths: readonly string[]): SeenFile[] {
 
 /** La destinazione di un push che l'utente ha visto, se indicata. */
 const shown = (value: Record<string, unknown>) => (value.destination === undefined ? {} : { destination: text(value, 'destination') });
+/** L'avviso che l'utente ha letto prima di un push; null se non ce n'erano. */
+const warned = (value: Record<string, unknown>) => (value.warning === undefined ? {} : { warning: value.warning === null ? null : text(value, 'warning') });
 
 /** Controlla con rigore la forma di un'operazione ricevuta dal browser. */
 export function parseOperation(value: unknown): Operation {
@@ -106,14 +108,16 @@ export function parseOperation(value: unknown): Operation {
       if (typeof value.message !== 'string' || value.message.trim() === '' || value.message.includes('\0')) return invalid('Scrivi il messaggio del commit');
       return { op: 'commit', message: value.message, amend: value.amend, ...(value.seen === undefined ? {} : { seen: seenOf(value.seen) }) };
     }
-    case 'fetch':
     case 'pull':
+      exact(value, ['op', 'ref', 'destination']);
+      return { op: 'pull', ...(value.ref === undefined ? {} : { ref: text(value, 'ref') }), ...shown(value) };
+    case 'fetch':
     case 'mergetool':
       exact(value, ['op']);
       return { op: value.op };
     case 'push':
-      exact(value, ['op', 'ref', 'sha', 'destination']);
-      return { op: 'push', ref: text(value, 'ref'), sha: text(value, 'sha'), ...shown(value) };
+      exact(value, ['op', 'ref', 'sha', 'destination', 'warning']);
+      return { op: 'push', ref: text(value, 'ref'), sha: text(value, 'sha'), ...shown(value), ...warned(value) };
     case 'forcePush':
       exact(value, ['op', 'ref', 'sha', 'remoteSha', 'destination']);
       return { op: 'forcePush', ref: text(value, 'ref'), sha: text(value, 'sha'), remoteSha: text(value, 'remoteSha'), ...shown(value) };
@@ -136,7 +140,7 @@ export async function execute(ctx: Context, operation: Operation): Promise<strin
     case 'hunk': return hunkOperation(ctx, operation);
     case 'commit': return keepingWork(ctx.repo, () => commitOperation(ctx, operation));
     case 'fetch': return fetchOperation(ctx);
-    case 'pull': return pullOperation(ctx);
+    case 'pull': return pullOperation(ctx, operation);
     case 'push':
     case 'forcePush': return keepingWork(ctx.repo, () => pushOperation(ctx, operation));
     case 'createBranch': return createBranchOperation(ctx, operation);
