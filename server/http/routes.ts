@@ -1,9 +1,9 @@
 import { readFile, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { ErrorCode, GroupLine, GroupTarget, JobInfo, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
+import type { ErrorCode, GroupLine, GroupTarget, JobInfo, JobLine, LogPage, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
-import { readCommit, readDiff, readLog, readRefs, readReplaced, readStatus } from '../git/read';
+import { readCommit, readDiff, readLog, readLogState, readRefs, readReplaced, readStatus } from '../git/read';
 import { parallel, perform, type Outcome, type Priority } from '../git/queue';
 import { GitError } from '../git/run';
 import { insideRepo, parseOperation, type Context } from '../git/write';
@@ -74,6 +74,8 @@ export interface Deps {
 
 const UI_BODY = 256 * 1024;
 const LOG_LIMIT = 300;
+/** Oltre le pagine, per rileggere in una volta ciò che è già nel grafo. */
+const MAX_LOG_LIMIT = 50_000;
 const STATUS_PARALLEL = 8;
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -365,7 +367,11 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
         const rawSkip = query.get('skip') ?? '0';
         const skip = /^\d{1,9}$/.test(rawSkip) ? Number(rawSkip) : NaN;
         if (Number.isNaN(skip)) throw new HttpError(400, 'Valore di skip non valido', 'invalid');
-        return readLog(repo.path, { ref, skip, limit: LOG_LIMIT });
+        const limit = Number(/^[1-9]\d{0,4}$/.exec(query.get('limit') ?? `${LOG_LIMIT}`)?.[0] ?? NaN);
+        if (!(limit <= MAX_LOG_LIMIT)) throw new HttpError(400, 'Valore di limit non valido', 'invalid');
+        const { refs, ...state } = await readLogState(repo.path);
+        if (query.get('known') === state.version) return { ...state, unchanged: true, commits: [], more: false } satisfies LogPage;
+        return { ...state, ...(skip === 0 ? { refs } : {}), ...await readLog(repo.path, { ref, skip, limit }) } satisfies LogPage;
       },
     },
     {

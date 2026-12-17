@@ -31,6 +31,17 @@ export interface BranchInfo {
 export interface TicketBranch { repo: RepoId; remoteOnly: boolean; branch: BranchInfo }
 export interface Ticket { code: string | null; closed: boolean; groups: { name: string; branches: TicketBranch[] }[] }
 export interface Commit { sha: string; parents: string[]; author: string; date: number; refs: string[]; subject: string }
+/** Una pagina del grafo. version: impronta di branch, tag e HEAD; se non cambia, non cambia nemmeno il grafo. */
+export interface LogPage {
+  commits: Commit[]; more: boolean;
+  version: string; shallow: boolean;             // shallow: clone parziale, la storia più vecchia non c'è
+  refs?: string[];                               // branch locali e remoti tra cui scegliere, dal più recente: solo con la prima pagina
+  unchanged?: true;                              // la versione è quella che chi chiede conosce già: i commit non sono inclusi
+}
+export interface Signature { name: string; email: string; date: number } // date: secondi
+/** Una voce dei file di un commit, rispetto al primo genitore. Righe null: file binario. */
+export interface CommitFile { code: string; path: string; old?: string; added: number | null; removed: number | null }
+export interface CommitDetail { sha: string; parents: string[]; refs: string[]; author: Signature; committer: Signature; body: string; files: CommitFile[] }
 export interface DiffView { digest: string; binary: boolean; truncated: boolean; hunkable: boolean; // hunkable: i blocchi si possono mettere in stage uno a uno
   header: string; hunks: { header: string; lines: string[] }[] }
 export interface Replaced { remoteSha: string; commits: Commit[]; integrated: boolean }

@@ -13,10 +13,14 @@ export interface WorkspaceUi {
   graph: Readonly<Record<RepoId, string>>;      // repository -> riferimento scelto nel grafo; assente = tutti i branch
 }
 
+/** Misure in pixel scelte trascinando i separatori; null = quella di partenza. */
+export interface Layout { side: number | null; diff: number | null }
+
 export interface UiState {
   active: string | null;                        // workspace
   sidebar: boolean;
   colors: ReadonlyMap<string, number>;          // workspace -> colore
+  layout: Layout;
   workspaces: ReadonlyMap<string, WorkspaceUi>;
 }
 
@@ -42,10 +46,13 @@ export function parseUi(raw: unknown): UiState {
   const state = isRecord(raw) ? raw : {};
   const workspaces = isRecord(state['workspaces']) ? Object.entries(state['workspaces']) : [];
   const colors = isRecord(state['colors']) ? Object.entries(state['colors']) : [];
+  const layout = isRecord(state['layout']) ? state['layout'] : {};
+  const size = (value: unknown) => (typeof value === 'number' && value > 0 ? value : null);
   return {
     active: typeof state['active'] === 'string' ? state['active'] : null,
     sidebar: state['sidebar'] !== false,
     colors: new Map(colors.filter((e): e is [string, number] => Number.isInteger(e[1]) && (e[1] as number) >= 0 && (e[1] as number) < COLORS)),
+    layout: { side: size(layout['side']), diff: size(layout['diff']) },
     workspaces: new Map(workspaces.map(([id, value]) => [id, parseWorkspaceUi(value)])),
   };
 }
@@ -53,5 +60,5 @@ export function parseUi(raw: unknown): UiState {
 /** Da mandare al server: solo i workspace cambiati qui, più le voci generali e i colori se sono cambiati. */
 export function uiChange(state: UiState, changed: ReadonlySet<string>, general: boolean, colors: boolean): UiChange {
   const workspaces = Object.fromEntries([...changed].flatMap((id) => { const ui = state.workspaces.get(id); return ui ? [[id, ui]] : []; }));
-  return { ...(general ? { active: state.active, sidebar: state.sidebar } : {}), ...(colors ? { colors: Object.fromEntries(state.colors) } : {}), ...(changed.size ? { workspaces } : {}) };
+  return { ...(general ? { active: state.active, sidebar: state.sidebar, layout: state.layout } : {}), ...(colors ? { colors: Object.fromEntries(state.colors) } : {}), ...(changed.size ? { workspaces } : {}) };
 }

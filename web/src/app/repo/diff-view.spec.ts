@@ -1,0 +1,79 @@
+import { Component, signal } from '@angular/core';
+import type { DiffView as Diff } from '../../../../shared/api';
+import { FakeApi } from '../testing/fake-api';
+import { cleanup, render, textOf, type Page } from '../testing/render';
+import { DiffView } from './diff-view';
+
+const diff = (over: Partial<Diff> = {}): Diff => ({ digest: 'd', binary: false, truncated: false, hunkable: true, header: '', hunks: [{ header: '@@ -1,2 +1,2 @@ class A {', lines: [' uno', '-due', '+tre'] }, { header: '@@ -9 +9 @@', lines: ['-x', '+<b>y</b>'] }], ...over });
+
+@Component({ imports: [DiffView], template: `<app-diff-view [diff]="diff()" path="a.txt" [subject]="subject()" [hunkAction]="action()" (hunk)="chosen.push($event)" />` })
+class Host {
+  readonly diff = signal(diff());
+  readonly subject = signal('a');
+  readonly action = signal<string | null>(null);
+  readonly chosen: number[] = [];
+}
+
+describe('app-diff-view', () => {
+  let page: Page<Host>;
+  let host: Host;
+  beforeEach(async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
+    page = await render(Host, new FakeApi());
+    host = page.fixture.componentInstance;
+  });
+  afterEach(cleanup);
+  const show = async (over: Partial<Diff>) => { host.diff.set(diff(over)); await page.settle(); return textOf(page.el); };
+  const lines = () => page.all('.line').map((l) => [...l.querySelectorAll('i, b')].map(textOf).join('|') + ` ${l.querySelector('code')!.textContent}`);
+
+  it('righe con i due numeri e il segno; ciò che viene da git resta testo', () => {
+    expect(lines()).toEqual(['1|1| uno', '2||− due', '|2|+ tre', '9||− x', '|9|+ <b>y</b>']);
+    expect(page.all('.hunk').map(textOf)).toEqual(['@@ -1,2 +1,2 @@ class A {', '@@ -9 +9 @@']);
+    expect(page.all('app-diff-view b').length).toBe(5);
+  });
+
+  it('con un\'azione ogni blocco ha il suo pulsante, che ne dice il numero; senza, nessun pulsante', async () => {
+    expect(page.all('button').length).toBe(0);
+    host.action.set('Metti in stage il blocco');
+    await page.settle();
+    expect(page.all('button').length).toBe(2);
+    await page.click(page.all('button')[1]!);
+    expect(host.chosen).toEqual([1]);
+  });
+
+  it('se i blocchi non si possono scegliere i pulsanti non ci sono e si legge perché', async () => {
+    host.action.set('Metti in stage il blocco');
+    const text = await show({ hunkable: false });
+    expect([page.all('button').length, text.includes('solo per intero')]).toEqual([0, true]);
+  });
+
+  it.each([
+    ['binario', { binary: true, hunks: [] }, 'File binario'],
+    ['troppo grande, senza nessun blocco', { truncated: true, hunks: [] }, 'Differenze troppo grandi'],
+    ['rinominato', { hunks: [], header: 'diff --git a/a b/b\nrename from a\nrename to b' }, 'Cambia solo il nome Prima si chiamava a.'],
+    ['permessi', { hunks: [], header: 'diff --git a/a b/a\nold mode 100644\nnew mode 100755' }, 'Cambiano solo i permessi Il file è diventato eseguibile.'],
+    ['nuovo e vuoto', { hunks: [], header: 'diff --git a/a b/a\nnew file mode 100644' }, 'File nuovo e vuoto'],
+    ['uguale', { hunks: [] }, 'Nessuna differenza'],
+  ])('un file %s ha un testo chiaro', async (_, over, expected) => { expect(await show(over)).toContain(expected); });
+
+  it('se mancano dei blocchi lo dice sopra quelli che ci sono', async () => {
+    expect(await show({ truncated: true })).toContain('ci sono solo i primi 2 blocchi');
+    expect(page.all('.line').length).toBe(5);
+  });
+
+  it('di 10.000 righe ne disegna poche, e rileggendo lo stesso file la posizione resta', async () => {
+    const long = (last: string) => ({ hunks: [{ header: '@@ -0,0 +1,10000 @@', lines: [...Array.from({ length: 9999 }, (_, n) => `+riga ${n}`), last] }] });
+    await show(long('+fine'));
+    const scroller = page.all('.scroller')[0]!;
+    scroller.scrollTop = 100_000;
+    scroller.dispatchEvent(new Event('scroll'));
+    await page.settle();
+    expect(lines().length).toBeLessThan(80);
+    expect(lines()).toContain('|5001|+ riga 5000');
+    await show({ ...long('+altra fine'), digest: 'e' });
+    expect(scroller.scrollTop).toBe(100_000);
+    host.subject.set('b');
+    await show(long('+fine'));
+    expect([scroller.scrollTop, lines()[0]]).toEqual([0, '|1|+ riga 0']);
+  });
+});

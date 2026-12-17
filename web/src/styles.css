@@ -46,6 +46,26 @@
   --ws-5: linear-gradient(140deg, #c0407f, #9c2a63);
   --ws-6: linear-gradient(140deg, #5c6b84, #47546a);
   --ws-7: linear-gradient(140deg, #c83e48, #a02631);
+  /* Corsie del grafo: i rami vicini si distinguono in tutti e due i temi. */
+  --lane-0: light-dark(#3b78ff, #5b8cff);
+  --lane-1: light-dark(#12a06a, #1fb57a);
+  --lane-2: light-dark(#d9730d, #e88a2a);
+  --lane-3: light-dark(#a855f7, #b97af9);
+  --lane-4: light-dark(#0e93ad, #2bb3cf);
+  --lane-5: light-dark(#d6457f, #ea6a9c);
+  --lane-6: light-dark(#8a7a12, #b3a12e);
+  --lane-7: light-dark(#66758f, #8b99b3);
+  /* Differenze: riga, e parte cambiata dentro la riga. */
+  --add: light-dark(#e3f7ea, #15301f);
+  --add-strong: light-dark(#c6eed4, #1d4a2e);
+  --del: light-dark(#fdebec, #371d21);
+  --del-strong: light-dark(#fad3d6, #56272d);
+  /* Codice: almeno 4,5:1 anche su --add-strong e --del-strong. */
+  --code-keyword: light-dark(#8a3ab9, #d3a4f7);
+  --code-name: light-dark(#0a648c, #7fcdf0);
+  --code-type: light-dark(#1a6650, #8fd6b4);
+  --code-value: light-dark(#984a08, #f1b27a);
+  --code-comment: light-dark(#55607a, #a9b4c6);
   --shadow: 0 1px 2px light-dark(#1a264014, #0006), 0 4px 14px light-dark(#1a26400d, #0004);
   --shadow-button: 0 1px 1px light-dark(#1a26400a, #0003);
   --shadow-segment: var(--shadow-button), 0 1px 2px light-dark(#1a264022, #0004);

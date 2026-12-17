@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, open, readFile, readlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Commit, DiffView, FileChange, Pending, Replaced, RepoInfo, RepoStatus } from '../../shared/api';
+import type { Commit, CommitDetail, CommitFile, DiffView, FileChange, Pending, Replaced, RepoInfo, RepoStatus, Signature } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
 import { lastFetch } from './last-fetch';
 import { git, GitError } from './run';
@@ -62,6 +62,8 @@ export async function readStatus(repo: RepoInfo): Promise<RepoStatus> {
   };
 }
 
+const REMOTE_HEAD = /^refs\/remotes\/[^/]+\/HEAD$/;
+
 export async function readRefs(path: string): Promise<{ ref: string; sha: string; upstream: string | null; gone: boolean; ahead: number; behind: number; date: number }[]> {
   const format = ['%(refname)', '%(objectname)', '%(*objectname)', '%(upstream)', '%(upstream:track,nobracket)', '%(creatordate:unix)'].join('%00');
   const out = await git(path, ['for-each-ref', '--sort=-creatordate', `--format=${format}`, 'refs/heads', 'refs/remotes', 'refs/tags']);
@@ -69,7 +71,7 @@ export async function readRefs(path: string): Promise<{ ref: string; sha: string
   for (const line of out.split('\n')) {
     if (!line) continue;
     const [ref, sha, peeled, upstream, track, date] = line.split('\0') as [string, string, string, string, string, string];
-    if (/^refs\/remotes\/[^/]+\/HEAD$/.test(ref)) continue;
+    if (REMOTE_HEAD.test(ref)) continue;
     refs.push({
       ref,
       sha: peeled || sha, // un tag annotato indica il commit, non l'oggetto tag
@@ -95,14 +97,33 @@ function parseDecorations(text: string): string[] {
     .filter((r) => r === 'HEAD' || r.startsWith('refs/')); // scarta "grafted" dei cloni superficiali
 }
 
+// Con --decorate-refs la configurazione log.excludeDecoration non nasconde nulla.
+const DECORATIONS = ['--decorate=full', '--decorate-refs=HEAD', '--decorate-refs=refs/heads/', '--decorate-refs=refs/remotes/', '--decorate-refs=refs/tags/'];
+
+/**
+ * Il grafo dipende solo da branch, tag, HEAD e profondità del clone: se la loro impronta non cambia, non serve rileggerlo.
+ * Si legge prima del grafo: se nel frattempo cambia qualcosa, la lettura dopo se ne accorge.
+ */
+export async function readLogState(path: string): Promise<{ version: string; shallow: boolean; refs: string[] }> {
+  const [refs, head, { commonDir }] = await Promise.all([
+    git(path, ['for-each-ref', '--sort=-creatordate', '--format=%(HEAD)%(objectname) %(refname)', 'refs/heads', 'refs/remotes', 'refs/tags']),
+    git(path, ['rev-parse', '--verify', '--quiet', 'HEAD']).catch(() => ''),
+    repoPaths(path),
+  ]);
+  const grafts = await readFile(join(commonDir, 'shallow'), 'utf8').catch(() => '');
+  return {
+    version: sha256(refs, '\0', head, '\0', grafts), shallow: grafts.trim() !== '',
+    refs: refs.split('\n').map((line) => line.slice(line.indexOf(' ', 1) + 1)).filter((ref) => /^refs\/(?:heads|remotes)\//.test(ref) && !REMOTE_HEAD.test(ref)),
+  };
+}
+
 export async function readLog(path: string, q: { ref: string | null; skip: number; limit: number }): Promise<{ commits: Commit[]; more: boolean }> {
   const scope = q.ref === null
     ? [...((await hasCommits(path)) ? ['HEAD'] : []), '--branches', '--remotes', '--tags']
     : ['--end-of-options', q.ref];
   const out = await git(path, [
-    'log', '-z', '--date-order', '--decorate=full', '--no-color', '--encoding=UTF-8',
-    // Con --decorate-refs la configurazione log.excludeDecoration non nasconde nulla.
-    '--decorate-refs=HEAD', '--decorate-refs=refs/heads/', '--decorate-refs=refs/remotes/', '--decorate-refs=refs/tags/', `--skip=${Math.max(0, Math.trunc(q.skip))}`, `-n${Math.trunc(q.limit) + 1}`,
+    'log', '-z', '--date-order', ...DECORATIONS, '--no-color', '--encoding=UTF-8',
+    `--skip=${Math.max(0, Math.trunc(q.skip))}`, `-n${Math.trunc(q.limit) + 1}`,
     '--format=tformat:%H%x00%P%x00%an%x00%at%x00%D%x00%s', ...scope, '--',
   ]);
   const t = out.split('\0');
@@ -150,19 +171,40 @@ const DIFF_OPTIONS = [
   '--diff-algorithm=myers', '--submodule=short', '-M',
 ];
 
-export async function readCommit(path: string, sha: string): Promise<{ body: string; files: { code: string; path: string; old?: string }[] }> {
-  const [body, names] = await Promise.all([
-    git(path, [...DIFF_FLAGS, 'show', '-s', '--format=%B', '--encoding=UTF-8', '--end-of-options', sha, '--']),
-    git(path, [...DIFF_FLAGS, 'show', '--diff-merges=first-parent', ...DIFF_OPTIONS, '--format=', '--name-status', '-z', '--end-of-options', sha, '--']),
-  ]);
-  const t = names.split('\0');
-  const files: { code: string; path: string; old?: string }[] = [];
-  for (let i = 0; i + 1 < t.length; i += 2) {
-    const code = t[i]![0]!;
-    if (code === 'R' || code === 'C') { files.push({ code, old: t[i + 1]!, path: t[i + 2]! }); i++; }
-    else files.push({ code, path: t[i + 1]! });
+// Con -z e queste due opzioni git scrive prima una voce ":modo modo sha sha codice" per file, poi "aggiunte TAB tolte TAB percorso" per file.
+function parseFiles(out: string): CommitFile[] {
+  const t = out.split('\0');
+  const files = new Map<string, CommitFile>();
+  for (let i = 0; i + 1 < t.length;) {
+    const entry = t[i++]!;
+    if (entry.startsWith(':')) {
+      const code = entry.slice(entry.lastIndexOf(' ') + 1)[0]!;
+      const old = code === 'R' || code === 'C' ? t[i++]! : undefined;
+      const path = t[i++]!;
+      files.set(path, { code, path, ...(old === undefined ? {} : { old }), added: null, removed: null });
+      continue;
+    }
+    const [added, removed, ...rest] = entry.split('\t');
+    let path = rest.join('\t'); // vuoto per una rinomina: seguono il nome vecchio e quello nuovo
+    if (path === '') { path = t[i + 1]!; i += 2; }
+    const file = files.get(path);
+    if (file && added !== '-') { file.added = Number(added); file.removed = Number(removed); }
   }
-  return { body: body.replace(/\s+$/, ''), files };
+  return [...files.values()];
+}
+
+export async function readCommit(path: string, sha: string): Promise<CommitDetail> {
+  const format = ['%H', '%P', '%D', '%an', '%ae', '%at', '%cn', '%ce', '%ct', '%B'].join('%x00');
+  const [about, names] = await Promise.all([
+    git(path, [...DIFF_FLAGS, 'show', '-s', `--format=${format}`, ...DECORATIONS, '--encoding=UTF-8', '--end-of-options', sha, '--']),
+    git(path, [...DIFF_FLAGS, 'show', '--diff-merges=first-parent', ...DIFF_OPTIONS, '--format=', '--raw', '--numstat', '-z', '--end-of-options', sha, '--']),
+  ]);
+  const [full, parents, refs, an, ae, at, cn, ce, ct, ...body] = about.split('\0') as [string, string, string, string, string, string, string, string, string, string];
+  const signature = (name: string, email: string, date: string): Signature => ({ name, email, date: Number(date) });
+  return {
+    sha: full, parents: parents ? parents.split(' ') : [], refs: parseDecorations(refs), author: signature(an, ae, at), committer: signature(cn, ce, ct),
+    body: body.join('\0').replace(/\s+$/, ''), files: parseFiles(names),
+  };
 }
 
 // Nei nomi con virgolette, barre rovesciate o caratteri di controllo git usa la forma tra virgolette.

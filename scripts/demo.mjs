@@ -1,4 +1,5 @@
-// Prova dell'interfaccia su repository finti: node scripts/demo.mjs <port> [--first-run]
+// Prova dell'interfaccia su repository finti: node scripts/demo.mjs <port> [--first-run] [--graph] [--commits <n>]
+// --graph aggiunge il workspace "Prove" con i casi scomodi del grafo e dei file; --commits anche un repository con tanti commit (20000 in pochi secondi).
 // Crea tutto in una cartella temporanea, con la propria configurazione di git e di GitWorkspaces, e la cancella all'uscita.
 // Prima serve "pnpm build". Invio nel terminale stampa un indirizzo nuovo: il codice vale 60 secondi e una volta sola.
 import { execFileSync } from 'node:child_process';
@@ -7,11 +8,14 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { emptyRepository, filesRepository, longRepository, richRepository, shallowRepository, wideRepository } from './demo-history.mjs';
 
 const port = Number(process.argv[2]);
 const firstRun = process.argv.includes('--first-run');
+const commits = process.argv.includes('--commits') ? Number(process.argv[process.argv.indexOf('--commits') + 1]) : 0;
+const graph = process.argv.includes('--graph') || commits > 0;
 const dist = join(dirname(dirname(fileURLToPath(import.meta.url))), 'dist');
-if (!Number.isInteger(port) || port < 0) { console.error('Uso: node scripts/demo.mjs <port> [--first-run]'); process.exit(1); }
+if (!Number.isInteger(port) || port < 0 || !Number.isInteger(commits)) { console.error('Uso: node scripts/demo.mjs <port> [--first-run] [--graph] [--commits <n>]'); process.exit(1); }
 if (!existsSync(join(dist, 'web', 'index.html'))) { console.error('Manca la build: esegui prima pnpm build.'); process.exit(1); }
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'gitworkspaces-demo-')));
@@ -157,8 +161,22 @@ function create() {
   }
 }
 
+/** Le storie del grafo: quella della bozza sempre, i casi scomodi solo se chiesti. */
+function createHistories() {
+  const places = { projects, remotes: join(base, 'remoti'), git };
+  mkdirSync(places.remotes, { recursive: true });
+  richRepository(places, 'piattaforma/piattaforma-cache');
+  if (!graph) return;
+  wideRepository(places, 'prove/molte-corsie');
+  filesRepository(places, 'prove/file-di-ogni-tipo');
+  emptyRepository(places, 'prove/appena-nato');
+  shallowRepository(places, 'prove/clone-parziale', 'piattaforma/piattaforma-cache');
+  if (commits) longRepository(places, 'prove/storia-lunga', commits);
+}
+
 console.log('Preparo i repository di prova…');
 create();
+createHistories();
 mkdirSync(process.env.GITWORKSPACES_HOME, { recursive: true });
 if (!firstRun) {
   const workspace = (id, name, more) => ({ id, name, roots: [join(projects, id)], ...more });
@@ -166,12 +184,12 @@ if (!firstRun) {
   const platform = workspace('piattaforma', 'Piattaforma', {
     favorites: paths('piattaforma-core', 'piattaforma-ui'),
     order: paths(
-      'piattaforma-core', 'piattaforma-ui', join('clienti', 'portal'), 'piattaforma-jdbc', 'piattaforma-utils', 'piattaforma-iam', 'piattaforma-dao', 'piattaforma-docs',
+      'piattaforma-core', 'piattaforma-cache', 'piattaforma-ui', join('clienti', 'portal'), 'piattaforma-jdbc', 'piattaforma-utils', 'piattaforma-iam', 'piattaforma-dao', 'piattaforma-docs',
       'fw-lingue', 'fw-configurazione', 'fw-notifiche', 'fw-documenti', 'portal',
     ),
   });
   writeFileSync(join(process.env.GITWORKSPACES_HOME, 'workspaces.json'), JSON.stringify({
-    version: 1, workspaces: [platform, workspace('gestionale', 'Gestionale'), workspace('servizi-esterni', 'Servizi esterni')],
+    version: 1, workspaces: [platform, workspace('gestionale', 'Gestionale'), workspace('servizi-esterni', 'Servizi esterni'), ...(graph ? [workspace('prove', 'Prove')] : [])],
   }));
 }
 

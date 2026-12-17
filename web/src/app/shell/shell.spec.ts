@@ -86,7 +86,8 @@ describe('Shell', () => {
     const panel = page.all('#tab-panel')[0]!;
     expect(textOf(panel.querySelector('h1'))).toBe('a a-704');
     expect(textOf(panel.querySelector('header'))).toContain('feature/S3-704 origin/feature/S3-704');
-    expect(panel.querySelector('app-marks')!.getAttribute('aria-label')).toBe('2 commit da inviare, 1 file modificato');
+    expect(panel.querySelector('app-marks')!.getAttribute('aria-label')).toBe('2 commit da inviare');
+    expect(textOf(panel.querySelector('app-segments label'))).toBe('Modifiche 1');
   });
 
   it('finché l\'elenco non arriva lo dice, senza numeri che sembrano veri', async () => {

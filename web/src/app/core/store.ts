@@ -5,6 +5,7 @@ import { keepPresence } from './presence';
 import { totalsOf, type RepoFilter, type Totals } from './repos';
 import { EMPTY_UI, parseUi, uiChange, type Tab, type UiState, type WorkspaceUi } from './ui-state';
 import { assignColors } from './workspace-mark';
+import type { Layout } from './ui-state';
 
 const SAVE_UI_MS = 400;
 const POLL_MS = 30_000;
@@ -64,6 +65,8 @@ export class Store {
 
   readonly workspaces = computed(() => this.config() ?? []);
   readonly colors = computed(() => this.ui().colors);
+  /** Misure scelte per i riquadri della tab di un repository. */
+  readonly layout = computed(() => this.ui().layout);
   readonly active = computed(() => this.workspaces().find((w) => w.id === this.selected()) ?? null);
   /** Falso finché l'elenco dei repository del workspace attivo non è arrivato. */
   readonly loaded = computed(() => this.current().repos !== null);
@@ -168,6 +171,11 @@ export class Store {
   }
   setSidebar(open: boolean): void {
     this.ui.update((ui) => ({ ...ui, sidebar: open }));
+    this.saveGeneral();
+  }
+
+  setLayout(change: Partial<Layout>): void {
+    this.ui.update((ui) => ({ ...ui, layout: { ...ui.layout, ...change } }));
     this.saveGeneral();
   }
 
@@ -286,6 +294,10 @@ export class Store {
   }
   private ticketRound: AbortController | null = null;
 
+  /** Cresce a ogni lettura dello stato di un repository, anche se non è cambiato nulla: chi ne mostra il contenuto lo rilegge. */
+  readingsOf(repo: RepoId): number { return this.readings().get(repo) ?? 0; }
+  private readonly readings = signal<ReadonlyMap<RepoId, number>>(new Map());
+
   private readonly stale = new Map<string, Reading>();
   private readonly listedAt = new Map<string, number>(); // ultima lettura dell'elenco
   private readonly readAt = new Map<string, number>();   // ultima lettura completa dello stato
@@ -354,6 +366,7 @@ export class Store {
       // Una lettura lunga può consegnare una riga più vecchia di quella già letta da una richiesta partita dopo.
       if (turn < (this.appliedTurn.get(key) ?? 0)) continue;
       this.appliedTurn.set(key, turn);
+      this.readings.update((all) => new Map(all).set(line.id, (all.get(line.id) ?? 0) + 1));
       const old = this.data().get(ws)?.status.get(line.id);
       if (line.error !== undefined && old?.error === undefined) failing = true;
       if (line.error === undefined && before === this.config() && this.manualIntegration(ws, line.id) === undefined

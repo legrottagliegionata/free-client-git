@@ -39,6 +39,31 @@ const proposals = async (page, { projects }) => {
   await page.until(() => document.querySelector('app-workspace-setup li'));
 };
 
+/** Nella pagina: il grafo, il file scelto e, se è di un linguaggio noto, i suoi colori ci sono. */
+const painted = (page) => page.until(() => document.querySelector('app-graph .row') && document.querySelector('app-diff-view :is(.keyword, .name, .value, .comment)') && !document.querySelector('app-repo-tab .bar > .bone'));
+/** Tab di un repository; con un workspace, uno dei suoi: serve il server "graph". */
+const repository = async (page, name, workspace) => {
+  await home(page);
+  if (workspace) { await page.click(`#ws-${workspace}`); await ready(page); }
+  while (await page.has('button[aria-label^="Chiudi "]')) await page.click('button[aria-label^="Chiudi "]');
+  await page.click(row(name));
+  await page.until(() => document.querySelector('app-graph .row, app-graph app-empty'));
+};
+const files = async (page, name) => { await page.until((n) => [...document.querySelectorAll('app-file-list .file')].some((f) => f.getAttribute('aria-label').includes(n)), name); await page.evaluate((n) => [...document.querySelectorAll('app-file-list .file')].find((f) => f.getAttribute('aria-label').includes(n)).click(), name); await page.until((n) => document.querySelector('app-file-diff h2')?.textContent.startsWith(n) && document.querySelector('app-diff-view :is(.line, app-empty)'), name.split('/').at(-1)); };
+const cache = async (page) => {
+  await home(page);
+  for (const name of ['piattaforma-cache', 'portal in clienti', 'piattaforma-ui']) await page.click(row(name));
+  await page.click('[role=tab][aria-label^="piattaforma-cache"]');
+  await files(page, 'TransactionCache.java');
+  await painted(page);
+};
+const commitNamed = async (page, text) => {
+  await page.until((t) => [...document.querySelectorAll('app-graph .row')].some((r) => r.textContent.includes(t)), text);
+  await page.evaluate((t) => [...document.querySelectorAll('app-graph .row')].find((r) => r.textContent.includes(t)).click(), text);
+  await page.until((t) => document.querySelector('app-commit-detail h2')?.textContent.includes(t) && document.querySelector('app-diff-view .line'), text);
+};
+const details = async (page) => { await cache(page); await commitNamed(page, 'pannello delle cache'); await files(page, 'cache-panel.component.ts'); await painted(page); };
+
 /** Nella pagina: aggiunge workspace con questi nomi e toglie quelli aggiunti prima. */
 async function extraWorkspaces(names) {
   const headers = { 'x-gitworkspaces-token': localStorage.getItem('gitworkspaces-token'), 'content-type': 'application/json' };
@@ -60,6 +85,32 @@ const SCENES = [
   { name: 'main-dark', dark: true, run: async (page) => { await main(page); await page.click('#tab-overview'); } },
   { name: 'repo-light', run: async (page) => { await main(page); await page.click('[role=tab][aria-label^="piattaforma-core feature"]'); } },
   { name: 'repo-dark', dark: true, run: async (page) => { await main(page); await page.click('[role=tab][aria-label^="piattaforma-core feature"]'); } },
+  { name: 'repository', run: async (page) => { await cache(page); } },
+  { name: 'repository-dark', dark: true, run: async (page) => { await cache(page); } },
+  { name: 'repository-small', size: SMALL, run: async (page) => { await cache(page); } },
+  { name: 'commit-details', run: details },
+  { name: 'commit-details-dark', dark: true, run: details },
+  { name: 'commit-details-small', size: SMALL, run: details },
+  { name: 'diff-conflict', run: async (page) => { await home(page); await page.click(row('portal in clienti')); await page.until(() => document.querySelector('app-graph .row') && document.querySelector('app-diff-view .line')); } },
+  { name: 'commit-merge', run: async (page) => { await cache(page); await commitNamed(page, 'Merge branches'); } },
+  { name: 'diff-languages', dark: true, run: async (page) => { await details(page); await files(page, 'V12__cache.sql'); await painted(page); } },
+  { name: 'branch-menu', run: async (page) => { await cache(page); await page.click('app-scope-menu button'); await page.until(() => document.querySelector('.panel .option')); } },
+  { name: 'diff-long', server: 'graph', run: async (page) => {
+    await repository(page, 'file-di-ogni-tipo', 'prove');
+    await files(page, 'Listino.java');
+    await painted(page);
+    await page.evaluate(() => { document.querySelector('app-diff-view .scroller').scrollTop = 60_000; });
+    await page.until(() => document.querySelector('app-diff-view .line i:nth-child(2)')?.textContent > 1000 && document.querySelector('app-diff-view .value'));
+  } },
+  ...[['diff-whitespace', 'spazi.ts'], ['diff-line-endings', 'windows.txt'], ['diff-binary', 'logo.bin'], ['diff-too-large', 'enorme.csv'], ['diff-long-line', 'bundle.js']].map(([name, file]) => (
+    { name, server: 'graph', dark: name === 'diff-whitespace', run: async (page) => { await repository(page, 'file-di-ogni-tipo', 'prove'); await files(page, file); } })),
+  { name: 'graph-lanes', server: 'graph', run: async (page) => { await repository(page, 'molte-corsie', 'prove'); await page.until(() => document.querySelectorAll('app-graph .row').length > 20); } },
+  { name: 'graph-lanes-dark', dark: true, server: 'graph', run: async (page) => { await repository(page, 'molte-corsie', 'prove'); await page.evaluate(() => { document.querySelector('app-graph .scroller').scrollTop = 1600; }); await page.until(() => document.querySelector('app-graph .scroller').scrollTop === 1600); } },
+  { name: 'repository-empty', server: 'graph', run: async (page) => { await repository(page, 'appena-nato', 'prove'); } },
+  { name: 'repository-shallow', server: 'graph', run: async (page) => { await repository(page, 'clone-parziale', 'prove'); await page.until(() => document.querySelector('app-graph .tail')); } },
+  { name: 'repository-detached', run: async (page) => { await home(page); await page.click(row('script-locali')); await page.until(() => document.querySelector('app-graph .row') && document.querySelector('app-commit-detail h2')); } },
+  { name: 'repository-loading', hold: '*/api/log*', dark: true, run: async (page) => { await home(page); await page.click(row('piattaforma-cache')); await page.until(() => document.querySelector('app-graph .waiting')); } },
+  { name: 'repository-failed', block: '*/api/log*', run: async (page) => { await home(page); await page.click(row('piattaforma-cache')); await page.until(() => document.querySelector('app-graph [role=alert]')); } },
   { name: 'search', run: async (page) => { await main(page); await page.type('input[type=search]', 'pia-704'); }, after: (page) => page.type('input[type=search]', '') },
   { name: 'search-empty', dark: true, run: async (page) => { await main(page); await page.type('input[type=search]', 'inesistente'); }, after: (page) => page.type('input[type=search]', '') },
   { name: 'filter', run: async (page) => { await main(page); await page.click('.filters button:nth-child(2)'); }, after: (page) => page.click('.filters button:nth-child(2)') },

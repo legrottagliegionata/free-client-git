@@ -16,6 +16,7 @@
             "index": "web/src/index.html",
             "tsConfig": "web/tsconfig.json",
             "styles": ["web/src/styles.css"],
+            "allowedCommonJsDependencies": ["prismjs"],
             "outputPath": { "base": "dist/web", "browser": "" }
           },
           "configurations": {

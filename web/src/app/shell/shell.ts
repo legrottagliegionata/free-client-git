@@ -1,8 +1,9 @@
 import { Dialog } from '@angular/cdk/dialog';
-import { Component, effect, inject, untracked, viewChild } from '@angular/core';
+import { Component, computed, effect, inject, untracked, viewChild } from '@angular/core';
 import { Api } from '../core/api';
 import { PageVersion } from '../core/page-version';
 import { Store } from '../core/store';
+import { RepoTab } from '../repo/repo-tab';
 import { Busy } from '../ui/busy';
 import { Empty } from '../ui/empty';
 import { Hint } from '../ui/hint';
@@ -25,7 +26,7 @@ function isWriting(): boolean {
 
 @Component({
   selector: 'app-root',
-  imports: [Busy, Empty, Hint, Icon, RepoSearch, RepoTabs, Sidebar, StatusBar, TabIntro, WorkspaceSetup, WorkspaceTabs],
+  imports: [Busy, Empty, Hint, Icon, RepoSearch, RepoTab, RepoTabs, Sidebar, StatusBar, TabIntro, WorkspaceSetup, WorkspaceTabs],
   template: `
     @if (api.expired()) {
       <main class="message">
@@ -61,7 +62,7 @@ function isWriting(): boolean {
         @if (store.sidebar()) { <app-sidebar /> }
         <main>
           <app-repo-tabs />
-          <section id="tab-panel" role="tabpanel" tabindex="0" [attr.aria-labelledby]="'tab-' + store.activeTab()"><app-tab-intro /></section>
+          <section id="tab-panel" role="tabpanel" tabindex="0" [attr.aria-labelledby]="'tab-' + store.activeTab()">@if (openRepo(); as id) { <app-repo-tab [repo]="id" /> } @else { <app-tab-intro /> }</section>
         </main>
       </div>
     }
@@ -106,6 +107,7 @@ export class Shell {
   private readonly dialog = inject(Dialog);
   protected readonly sidebar = viewChild(Sidebar);
   private readonly search = viewChild(RepoSearch);
+  protected readonly openRepo = computed(() => this.store.repos().find((r) => r.id === this.store.activeTab())?.id);
 
   constructor() {
     void this.store.start();

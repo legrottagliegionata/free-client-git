@@ -1,18 +1,18 @@
 import { Service, signal } from '@angular/core';
 import type {
-  BranchInfo, Commit, DiffView, ErrorCode, GroupAction, GroupLine, GroupRow, GroupTarget, JobInfo, JobLine, Operation, Replaced,
+  BranchInfo, CommitDetail, DiffView, ErrorCode, GroupAction, GroupLine, GroupRow, GroupTarget, JobInfo, JobLine, LogPage, Operation, Replaced,
   RepoId, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace,
 } from '../../../../shared/api';
 
 const TOKEN_KEY = 'gitworkspaces-token';
 const TOKEN_HEADER = 'x-gitworkspaces-token';
 
-export interface LogPage { commits: Commit[]; more: boolean }
-export interface CommitDetail { body: string; files: { code: string; path: string; old?: string }[] }
+/** known: versione del grafo già letta; se è ancora quella i commit non arrivano. */
+export interface LogQuery { ref?: string | null; skip?: number; limit?: number; known?: string }
 export type DiffSource = { sha: string } | { staged: boolean };
 
 /** Ciò che cambia dello stato dell'interfaccia: il server sostituisce solo le voci presenti, e dei workspace solo quelli indicati. */
-export interface UiChange { active?: string | null; sidebar?: boolean; colors?: Record<string, number>; workspaces?: Record<string, unknown> }
+export interface UiChange { active?: string | null; sidebar?: boolean; layout?: { side: number | null; diff: number | null }; colors?: Record<string, number>; workspaces?: Record<string, unknown> }
 
 /** status 0: il server non ha risposto. Il messaggio è pensato per l'utente. */
 export class ApiError extends Error {
@@ -80,8 +80,8 @@ export class Api {
   status(ws: string, repo?: RepoId, signal?: AbortSignal): AsyncIterable<RepoStatus> { return this.lines('GET', '/api/status', { query: { ws, repo }, signal }); }
   tickets(ws: string, signal?: AbortSignal): Promise<Ticket[]> { return this.json('GET', '/api/tickets', { query: { ws }, signal }); }
   branches(ws: string, repo: RepoId, signal?: AbortSignal): Promise<BranchInfo[]> { return this.json('GET', '/api/branches', { query: { ws, repo }, signal }); }
-  log(ws: string, repo: RepoId, o: { ref?: string | null; skip?: number } = {}, signal?: AbortSignal): Promise<LogPage> {
-    return this.json('GET', '/api/log', { query: { ws, repo, ref: o.ref, skip: o.skip }, signal });
+  log(ws: string, repo: RepoId, o: LogQuery = {}, signal?: AbortSignal): Promise<LogPage> {
+    return this.json('GET', '/api/log', { query: { ws, repo, ...o }, signal });
   }
   commit(ws: string, repo: RepoId, sha: string, signal?: AbortSignal): Promise<CommitDetail> { return this.json('GET', '/api/commit', { query: { ws, repo, sha }, signal }); }
   diff(ws: string, repo: RepoId, file: { path: string; old?: string }, source: DiffSource, signal?: AbortSignal): Promise<DiffView> {

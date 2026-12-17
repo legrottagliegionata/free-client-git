@@ -9,6 +9,7 @@ import { Icon } from './icon';
   template: `
     <app-icon name="search" />
     <input type="search" autocomplete="off" spellcheck="false" [placeholder]="placeholder()" [attr.aria-label]="label()" [value]="value()"
+      [attr.role]="list() ? 'combobox' : null" [attr.aria-controls]="list()" [attr.aria-expanded]="list() ? true : null" [attr.aria-activedescendant]="option()"
       #field (input)="value.set(field.value)">
     @if (value()) {
       <button type="button" class="button bare small" aria-label="Svuota la ricerca" appHint="Svuota la ricerca" (click)="clear()"><app-icon class="small" name="x" /></button>
@@ -31,6 +32,9 @@ export class SearchField {
   /** Scorciatoia da mostrare finché il campo è vuoto. */
   readonly shortcut = input<string>();
   readonly value = model('');
+  /** Id dell'elenco che il campo restringe e della sua voce attuale, quando le frecce la spostano senza lasciare il campo. */
+  readonly list = input<string | null>(null);
+  readonly option = input<string | null>(null);
   private readonly field = viewChild.required<ElementRef<HTMLInputElement>>('field');
 
   focus(): void { this.field().nativeElement.focus(); }

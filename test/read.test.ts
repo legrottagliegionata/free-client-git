@@ -175,7 +175,7 @@ describe('letture', () => {
     const sha = repo.git('rev-parse', 'HEAD').trim();
     const commit = await readCommit(repo.path, sha);
     expect(commit.body).toBe('unione');
-    expect(commit.files).toEqual([{ code: 'A', path: 'da-f.txt' }]);
+    expect(commit.files).toEqual([{ code: 'A', path: 'da-f.txt', added: 1, removed: 0 }]);
     const diff = await readDiff(repo.path, { sha }, { path: 'da-f.txt' });
     expect(diff.hunks).toHaveLength(1);
   });
@@ -186,7 +186,7 @@ describe('letture', () => {
     repo.git('mv', 'vecchio.txt', 'nuovo.txt');
     repo.git('commit', '-q', '-m', 'rinomina');
     const commit = await readCommit(repo.path, repo.git('rev-parse', 'HEAD').trim());
-    expect(commit.files).toEqual([{ code: 'R', old: 'vecchio.txt', path: 'nuovo.txt' }]);
+    expect(commit.files).toEqual([{ code: 'R', old: 'vecchio.txt', path: 'nuovo.txt', added: 0, removed: 0 }]);
     const diff = await readDiff(repo.path, { sha: 'HEAD' }, { path: 'nuovo.txt', old: 'vecchio.txt' });
     expect(diff.hunks).toEqual([]);
     expect(diff.binary).toBe(false);
@@ -341,7 +341,7 @@ describe('letture fedeli ai byte e alla struttura di git', () => {
     rmSync(join(repo.path, 'cfg'));
     const sha = repo.commit('cartella', { 'cfg/x': 'z\n' });
     const commit = await readCommit(repo.path, sha);
-    expect(commit.files).toEqual(expect.arrayContaining([{ code: 'D', path: 'cfg' }, { code: 'A', path: 'cfg/x' }]));
+    expect(commit.files).toEqual(expect.arrayContaining([{ code: 'D', path: 'cfg', added: 0, removed: 1 }, { code: 'A', path: 'cfg/x', added: 1, removed: 0 }]));
     const d = await readDiff(repo.path, { sha }, { path: 'cfg' });
     expect(d.hunks).toHaveLength(1);
     expect(d.hunks[0]!.lines).toEqual(['-ciao']);
@@ -371,7 +371,7 @@ describe('letture fedeli ai byte e alla struttura di git', () => {
     const repo = await makeRepo({ empty: true });
     const sha = repo.commit('radice', { 'a.txt': 'a\n' });
     repo.git('config', 'log.showRoot', 'false');
-    expect((await readCommit(repo.path, sha)).files).toEqual([{ code: 'A', path: 'a.txt' }]);
+    expect((await readCommit(repo.path, sha)).files).toEqual([{ code: 'A', path: 'a.txt', added: 1, removed: 0 }]);
     expect((await readDiff(repo.path, { sha }, { path: 'a.txt' })).hunks).toHaveLength(1);
   });
 

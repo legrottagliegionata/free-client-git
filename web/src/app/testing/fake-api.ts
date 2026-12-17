@@ -1,6 +1,6 @@
 import { signal } from '@angular/core';
-import type { RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace } from '../../../../shared/api';
-import { ApiError, type Api, type UiChange } from '../core/api';
+import type { BranchInfo, CommitDetail, DiffView, LogPage, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace } from '../../../../shared/api';
+import { ApiError, type Api, type LogQuery, type UiChange } from '../core/api';
 
 type Shape = { [K in keyof Api]: Api[K] };
 
@@ -69,7 +69,7 @@ export class FakeApi implements Shape {
   drop(): void { for (const l of this.listeners) l.end(); }
 
   // Volutamente non guarda il segnale: una risposta può arrivare anche dopo l'annullamento.
-  private async enter(name: string, signal?: AbortSignal): Promise<void> {
+  protected async enter(name: string, signal?: AbortSignal): Promise<void> {
     this.calls.push({ name, signal });
     if (this.down) throw new ApiError('GitWorkspaces non risponde', 0);
     await this.gates.get(name);
@@ -77,7 +77,7 @@ export class FakeApi implements Shape {
     if (error) throw error;
   }
 
-  private known(ws: string, id?: string): void {
+  protected known(ws: string, id?: string): void {
     if (!this.list.some((w) => w.id === ws)) throw new ApiError('Workspace sconosciuto', 404);
     if (id !== undefined && !this.reposBy.get(ws)?.some((r) => r.id === id)) throw new ApiError('Repository sconosciuto', 404);
   }
@@ -127,15 +127,18 @@ export class FakeApi implements Shape {
     }
   }
   async tickets(ws: string, signal?: AbortSignal) { await this.enter(`tickets:${ws}`, signal); return structuredClone(this.ticketsBy.get(ws) ?? []); }
-  async branches() { return []; }
-  async log(ws: string, repo: string, o: { ref?: string | null } = {}) {
+  async branches(..._asked: Parameters<Api['branches']>): Promise<BranchInfo[]> { return []; }
+  async log(ws: string, repo: string, o: LogQuery = {}, _signal?: AbortSignal): Promise<LogPage> {
     await this.enter('log');
     this.known(ws, repo);
     if (o.ref && !this.knownRefs.includes(o.ref)) throw new ApiError('Riferimento non valido', 400, 'invalid');
-    return { commits: [], more: false };
+    return { commits: [], more: false, version: '', shallow: false };
   }
-  async commit() { return { body: '', files: [] }; }
-  async diff() { return { digest: '', binary: false, truncated: false, hunkable: false, header: '', hunks: [] }; }
+  async commit(_ws: string, _repo: string, sha: string): Promise<CommitDetail> {
+    const nobody = { name: '', email: '', date: 0 };
+    return { sha, parents: [], refs: [], author: nobody, committer: nobody, body: '', files: [] };
+  }
+  async diff(..._asked: Parameters<Api['diff']>): Promise<DiffView> { return { digest: '', binary: false, truncated: false, hunkable: false, header: '', hunks: [] }; }
   async replaced() { return { remoteSha: '', commits: [], integrated: true }; }
   async *run() {}
   async jobs() { return []; }

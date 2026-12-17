@@ -82,7 +82,8 @@ describe('Api con il server vero', () => {
     const log = await api.log('w1', id, { ref: 'refs/heads/feature/S3-1-prova' });
     expect([log.more, log.commits.map((c) => c.subject)]).toEqual([false, ['S3-1 prova', 'iniziale']]);
     expect((await api.log('w1', id, { skip: 1 })).commits.length).toBe(1);
-    expect(await api.commit('w1', id, sha)).toMatchObject({ files: [{ code: 'A', path: 'src/à b.txt' }] });
+    expect(await api.log('w1', id, { limit: 1, known: log.version })).toMatchObject({ unchanged: true, commits: [], version: log.version });
+    expect(await api.commit('w1', id, sha)).toMatchObject({ sha, body: 'S3-1 prova', files: [{ code: 'A', path: 'src/à b.txt', added: 1, removed: 0 }] });
     expect((await api.diff('w1', id, { path: 'src/à b.txt' }, { sha })).hunks[0]!.lines).toEqual(['+uno']);
   });
 
