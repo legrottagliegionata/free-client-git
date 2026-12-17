@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RepoInfo, RepoStatus, Workspace } from '../shared/api';
 import { git } from '../server/git/run';
 import { repoId } from '../server/workspace/discover';
-import { readStatuses, StatusMemory } from '../server/workspace/status';
+import { missedChanges, readStatuses, StatusMemory } from '../server/workspace/status';
 import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
 
 vi.mock('../server/git/run', async (importOriginal) => {
@@ -176,6 +176,81 @@ describe('lo stato di un repository e dei suoi worktree', () => {
     const dates = (await read(workspace(), members, memory, [])).map((l) => l.lastFetch);
     expect(dates[0]).toBeGreaterThan(Date.now() - 60_000);
     expect(new Set(dates).size).toBe(1);
+  });
+
+  it('un altro worktree nella stessa cartella non eredita nulla da quello di prima', async () => {
+    const { repo, members } = await family(1);
+    const memory = new StatusMemory();
+    await read(workspace(), members, memory);
+    const path = members[1]!.info.path;
+    repo.git('worktree', 'move', path, `${path}-spostato`);
+    // Il branch di prima c'è ancora, allo stesso commit: solo la cartella git dice che è un altro worktree.
+    repo.git('worktree', 'add', '-q', '-b', 'feature/S3-99', path, 'develop');
+    const result = await read(workspace(), members, memory, []);
+    expect(result[1]!.branch).toBe('feature/S3-99');
+    expect(result).toEqual(await fresh(workspace(), members));
+    // Anche tolto e rifatto, quando git riusa lo stesso nome per la sua cartella.
+    repo.git('worktree', 'remove', '--force', path);
+    repo.git('worktree', 'add', '-q', path, 'develop', '--detach');
+    expect((await read(workspace(), members, memory, []))[1]!.branch).toBeNull();
+  });
+
+  it('si riconosce senza git chi è cambiato dopo l\'ultima lettura, anche se l\'avviso si è perso', async () => {
+    const { members } = await family(2);
+    const memory = new StatusMemory();
+    await read(workspace(), members, memory);
+    const [main, one, two] = members as [Member, Member, Member];
+    const missed = async () => { const { result, ran } = await during(() => missedChanges(memory)); expect(ran).toEqual([]); return result; };
+    expect(await missed()).toEqual(new Map());
+    writeFileSync(join(one.info.path, 'nuovo.txt'), 'x');
+    one.git('add', '-A');
+    two.git('switch', '-q', '--detach');
+    // Gli altri hanno in comune i riferimenti, che possono essere cambiati con loro.
+    expect(await missed()).toEqual(new Map([[main.info.id, 'shared'], [one.info.id, 'refs'], [two.info.id, 'refs']]));
+    await read(workspace(), members, memory);
+    expect(await missed()).toEqual(new Map());
+    rmSync(one.info.path, { recursive: true });
+    expect(await missed()).toEqual(new Map());
+  });
+
+  describe('un riferimento che sparisce durante la lettura', () => {
+    /** Esegue act appena prima del primo comando che soddisfa when. */
+    async function before<T>(when: (args: string[]) => boolean, act: () => void, work: () => Promise<T>): Promise<T> {
+      const original = vi.mocked(git).getMockImplementation()!;
+      let once = false;
+      vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) => {
+        if (!once && when(args)) { once = true; act(); }
+        return original(cwd, args, opts);
+      }) as typeof git);
+      try { const result = await work(); expect(once).toBe(true); return result; } finally { vi.mocked(git).mockImplementation(original); }
+    }
+
+    it('lo stash: ce ne sono zero', async () => {
+      const { members } = await family(2);
+      writeFileSync(join(members[0]!.info.path, 'a.txt'), 'x');
+      members[0]!.git('add', '-A');
+      members[0]!.git('stash', 'push', '-q');
+      const lines = await before((args) => args.includes('--walk-reflogs'), () => members[0]!.git('stash', 'pop', '-q'), () => fresh(workspace(), members));
+      expect(lines.map((l) => [l.error, l.stash])).toEqual([[undefined, 0], [undefined, 0], [undefined, 0]]);
+    });
+
+    it('il branch di integrazione: si rilegge, e si rilegge una volta per tutti', async () => {
+      const { repo, members } = await family(4);
+      repo.git('branch', '-q', '--unset-upstream', 'develop');
+      const { result, ran } = await during(() => before((args) => args.includes('--left-right'), () => repo.git('update-ref', '-d', 'refs/remotes/origin/develop'), () => fresh(workspace(), members)));
+      expect(result.map((l) => l.error)).toEqual(members.map(() => undefined));
+      expect(result).toEqual(await fresh(workspace(), members));
+      expect(ran.filter((name) => name === 'remote').length).toBe(2);
+    });
+
+    it('se non si legge neanche la seconda volta è un errore', async () => {
+      const { members } = await family(1);
+      const original = vi.mocked(git).getMockImplementation()!;
+      let tries = 0;
+      vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) => (args[0] === 'remote' ? (tries++, Promise.reject(new Error('guasto'))) : original(cwd, args, opts))) as typeof git);
+      try { expect((await fresh(workspace(), members)).map((l) => l.error !== undefined)).toEqual([true, true]); } finally { vi.mocked(git).mockImplementation(original); }
+      expect(tries).toBeLessThanOrEqual(3);
+    });
   });
 
   it('una cartella sparita dà errore e non nasconde le altre, e non si usa ciò che se ne sapeva', async () => {

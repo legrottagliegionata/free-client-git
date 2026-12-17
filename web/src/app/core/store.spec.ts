@@ -285,6 +285,40 @@ describe('Store', () => {
     expect(api.count('status:w1')).toBe(whole + 1);
   });
 
+  it('con la tab di un repository aperta lo stato degli altri si rilegge ogni minuto', async () => {
+    const store = await started(api);
+    store.openRepo('b');
+    // Un file modificato senza git add non dà avvisi.
+    api.statusBy.set('w1', [status('a', { files: [{ path: 'x.txt', index: '.', worktree: 'M' }] }), status('b'), status('c')]);
+    const whole = api.count('status:w1');
+    await pass(62_000);
+    expect(store.status().get('a')!.files.length).toBe(1);
+    expect(api.count('status:w1')).toBe(whole + 1);
+    await pass(5 * 60_000);
+    expect(api.count('status:w1')).toBe(whole + 6);
+    await visibility('hidden');
+    const hidden = api.count('status:w1');
+    await pass(3 * 60_000);
+    expect(api.count('status:w1')).toBe(hidden);
+  });
+
+  it('un worktree tolto prima che se ne legga lo stato non resta come errore', async () => {
+    const store = await started(api);
+    await settle(5_000);
+    for (const first of ['evento', 'elenco']) {
+      api.reposBy.set('w1', [repo('a'), repo('wt', { main: 'a' }), repo('b'), repo('c')]);
+      api.statusBy.set('w1', [status('a'), status('wt', { error: 'La cartella del repository non esiste più' }), status('b'), status('c')]);
+      const release = api.hold(first === 'evento' ? 'status:w1:wt' : 'status:w1');
+      if (first === 'evento') api.emit({ type: 'changed', repo: 'a', what: 'worktrees' }); else void store.refresh();
+      await settle(2_500);
+      expect(store.repos().map((r) => r.id)).toContain('wt');
+      api.reposBy.set('w1', [repo('a'), repo('b'), repo('c')]);
+      release();
+      await settle(2_500);
+      expect([first, store.repos().map((r) => r.id)]).toEqual([first, ['a', 'b', 'c']]);
+    }
+  });
+
   for (const tab of ['overview', 'b']) {
     it(`con la finestra sempre visibile un worktree nuovo compare e uno tolto sparisce (tab ${tab})`, async () => {
       api.reposBy.get('w1')!.push(repo('vecchio-wt', { main: 'a' }));

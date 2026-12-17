@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, u
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { JobInfo, RepoInfo, RepoStatus, Workspace } from '../shared/api';
+import type { JobInfo, RepoInfo, RepoStatus, Ticket, Workspace } from '../shared/api';
 import { systemFolderChooser } from '../server/desktop';
 import { startServer } from '../server/http/server';
 import { configDir, saveWorkspaces } from '../server/workspace/config';
@@ -600,6 +600,18 @@ describe('stato', () => {
     await saveWorkspaces([ws]);
   });
 
+  it('di un repository la cui cartella non c\'è più lo dice ogni richiesta, non solo lo stato', async () => {
+    const gone = await makeRepo();
+    await saveWorkspaces([workspace([gone], { id: 'w3b' })]);
+    const id = ((await client.get('/api/repos?ws=w3b')).body as RepoInfo[])[0]!.id;
+    rmSync(join(gone.path, '..'), { recursive: true, force: true });
+    for (const path of ['log', 'branches', `commit?sha=${'a'.repeat(40)}`, 'diff?path=a.txt&staged=false', 'replaced?ref=refs/heads/main']) {
+      const reply = await client.get(`/api/${path}${path.includes('?') ? '&' : '?'}ws=w3b&repo=${id}`);
+      expect([path, reply.status, reply.body]).toEqual([path, 404, { error: 'La cartella del repository non esiste più' }]);
+    }
+    await saveWorkspaces([ws]);
+  });
+
   it('lo stato arriva a righe: con un repository lento la prima riga precede la fine', async () => {
     const slow = await makeRepo();
     const fast = await makeRepo();
@@ -801,6 +813,61 @@ describe('eventi', () => {
     await until(() => changed(id) > 0, 2000);
     expect(await codes()).toEqual(['S3-1']);
     await client.put('/api/workspaces', [ws]);
+  });
+
+  it('quando cambia ciò che si osserva, di nessuno ci si fida più: un avviso può essersi perso', async () => {
+    const repo = await makeRepo();
+    const path = join(repo.path, '..', 'wt-1');
+    repo.git('worktree', 'add', '-q', '-b', 'uno', path);
+    await saveWorkspaces([workspace([repo], { id: 'w15' })]);
+    const wt = ((await client.get('/api/repos?ws=w15')).body as RepoInfo[]).find((r) => r.main !== null)!.id;
+    const files = async () => ((await client.lines(`/api/status?ws=w15&shared=${wt}`))[0] as RepoStatus).files.length;
+    expect(await files()).toBe(0);
+    // Come un git add di cui non arriva l'avviso.
+    writeFileSync(join(path, 'nuovo.txt'), 'x');
+    expect(await files()).toBe(0);
+    repo.git('worktree', 'add', '-q', '-b', 'due', join(repo.path, '..', 'wt-2'));
+    await client.get('/api/repos?ws=w15');
+    expect(await files()).toBe(1);
+    await saveWorkspaces([ws]);
+  });
+
+  it('e nemmeno dei branch, neanche in un altro repository: i ticket si rileggono', async () => {
+    const repo = await makeRepo({ remote: true, branch: 'develop' });
+    const other = await makeRepo();
+    // Un commit suo: innestare un antenato di develop su develop farebbe un ciclo, e git non finirebbe più.
+    repo.git('switch', '-q', '-c', 'feature/S3-1-a');
+    repo.commit('lavoro');
+    repo.git('switch', '-q', 'develop');
+    repo.commit('avanti');
+    repo.git('push', '-q', 'origin', 'develop');
+    await saveWorkspaces([workspace([repo, other], { id: 'w18' })]);
+    const late = async (query = '&changed=') => ((await client.get(`/api/tickets?ws=w18${query}`)).body as Ticket[]).find((t) => t.code === 'S3-1')!.groups[0]!.branches[0]!.branch.late;
+    await client.get('/api/repos?ws=w18');
+    expect(await late('')).toBe(1);
+    // Nessun avviso dice di un commit sostituito: è come uno che si perde.
+    repo.git('replace', '--graft', 'feature/S3-1-a', 'develop');
+    expect(await late()).toBe(1);
+    other.git('worktree', 'add', '-q', '-b', 'due', join(other.path, '..', 'wt'));
+    await client.get('/api/repos?ws=w18');
+    expect(await late()).toBe(0);
+    await saveWorkspaces([ws]);
+  });
+
+  it('un worktree nuovo si annuncia a ogni workspace che mostra qualcuno della stessa famiglia', async () => {
+    const repo = await makeRepo();
+    const far = realpathSync(mkdtempSync(join(base, 'alberi-')));
+    repo.git('worktree', 'add', '-q', '-b', 'uno', join(far, 'uno'));
+    await saveWorkspaces([workspace([repo], { id: 'w16', excluded: [join(far, 'uno')] }), workspace([], { id: 'w17', roots: [far] })]);
+    const ids = async (id: string) => ((await client.get(`/api/repos?ws=${id}`)).body as RepoInfo[]).map((r) => r.id);
+    const [[main], [tree]] = [await ids('w16'), await ids('w17')];
+    const { events, quiet } = await listen('w17');
+    await quiet();
+    repo.git('worktree', 'add', '-q', '-b', 'due', join(far, 'due'));
+    const told = () => new Set(events.filter((e) => e.what === 'worktrees').map((e) => e.repo));
+    await until(() => told().size > 1, 2000);
+    expect(told()).toEqual(new Set([main, tree]));
+    await saveWorkspaces([ws]);
   });
 
   it('i ticket con "changed" comprendono ciò che il server ha visto cambiare, e senza rileggono tutto', async () => {

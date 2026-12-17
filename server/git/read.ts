@@ -61,6 +61,14 @@ export async function readSeen(path: string): Promise<Seen> {
   return { head, branch, staged, pending: await pendingOperation(gitDir) };
 }
 
+/** Riconosce la cartella git a cui porta una cartella di lavoro, senza eseguire git: cambia se lì c'è un altro worktree o un altro clone. */
+export async function gitIdentity(path: string): Promise<string> {
+  const link = join(path, '.git');
+  const info = await stat(link);
+  // Quello di un worktree è un file, che git scrive una volta sola; la data di una cartella invece cambia di continuo.
+  return info.isDirectory() ? `${info.ino}` : `${info.ino} ${info.mtimeMs} ${await readFile(link, 'utf8')}`;
+}
+
 const MAX_MESSAGE = 8_000;
 /** Il messaggio preparato da git per il commit che conclude un merge. */
 export async function mergeMessage(gitDir: string): Promise<string | undefined> {
@@ -82,8 +90,13 @@ export async function readFiles(path: string, only: readonly string[] = []): Pro
 }
 
 export const STASH = 'refs/stash';
-/** Quante modifiche ci sono nello stash, che un repository ha in comune con i suoi worktree. */
-export async function countStash(path: string): Promise<number> { return Number(await git(path, ['rev-list', '--walk-reflogs', '--count', STASH, '--'])); }
+/** Quante modifiche ci sono nello stash, che un repository ha in comune con i suoi worktree. Zero se è stato appena svuotato. */
+export async function countStash(path: string): Promise<number> {
+  try { return Number(await git(path, ['rev-list', '--walk-reflogs', '--count', STASH, '--'])); } catch (error) {
+    if ((await git(path, ['for-each-ref', STASH])) === '') return 0;
+    throw error;
+  }
+}
 
 const REMOTE_HEAD = /^refs\/remotes\/[^/]+\/HEAD$/;
 

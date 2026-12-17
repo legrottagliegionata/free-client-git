@@ -20,6 +20,8 @@ export class Memory<T extends { turn: number }> {
     const kept = this.kept.get(id);
     return kept && ids.every((other) => kept.turn >= (this.touched.get(other) ?? 0)) ? kept : null;
   }
+  /** L'ultima lettura di ognuno, anche se smentita. */
+  all(): ReadonlyMap<RepoId, T> { return this.kept; }
   /** Una lettura lenta non prende il posto di una cominciata dopo. */
   keep(id: RepoId, entry: T): void { if (entry.turn >= (this.kept.get(id)?.turn ?? 0)) this.kept.set(id, entry); }
   /** Dimentica chi non è più nell'elenco. */
