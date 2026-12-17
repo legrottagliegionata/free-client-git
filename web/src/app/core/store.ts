@@ -723,10 +723,11 @@ export class Store {
   private poll(): void {
     const ws = this.selected();
     if (ws === null || document.hidden || this.offline() || this.refreshing() || this.api.expired()) return;
-    // Le letture parziali si fidano degli avvisi: ogni tanto se ne controlla il risultato.
-    if (this.partialTickets.has(ws) && Date.now() - (this.wholeTicketsAt.get(ws) ?? 0) >= WHOLE_TICKETS_MS) this.touchTickets(ws, null);
-    // Dopo una lettura non riuscita si conta da quella: altrimenti si ripeterebbe a ogni giro.
-    else if (Date.now() - (this.wholeTicketsAt.get(ws) ?? this.ticketsAt) >= SURE_TICKETS_MS) this.touchTickets(ws, null);
+    // Le letture parziali si fidano degli avvisi: ogni tanto se ne controlla il risultato. Dopo una lettura non riuscita si conta
+    // da quella, e si aspetta di più: altrimenti si ripeterebbe a ogni giro.
+    const whole = this.wholeTicketsAt.get(ws);
+    const wait = whole !== undefined && this.partialTickets.has(ws) ? WHOLE_TICKETS_MS : SURE_TICKETS_MS;
+    if (Date.now() - (whole ?? this.ticketsAt) >= wait) this.touchTickets(ws, null);
     const tab = this.activeTab();
     const list = this.old(this.listedAt, ws);
     // Anche i commit: un tag, per esempio, non dà avvisi.

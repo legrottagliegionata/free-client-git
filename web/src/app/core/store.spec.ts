@@ -800,6 +800,16 @@ describe('Store', () => {
       await pass(16 * 60_000);
       expect(api.count('tickets:w1') - before).toBe(3);
     });
+
+    it('se non riesce dopo letture parziali vale lo stesso', async () => {
+      api.emit({ type: 'changed', repo: 'a', what: 'refs' });
+      await settle(5_000);
+      expect(api.ticketReads).toEqual([['a']]);
+      api.errors.set('tickets:w1', new ApiError('guasto', 500));
+      const before = api.count('tickets:w1');
+      await pass(16 * 60_000);
+      expect(api.count('tickets:w1') - before).toBeLessThanOrEqual(4);
+    });
   });
 
   it('una lettura dei ticket non riuscita non si ripete da sola all\'infinito', async () => {
