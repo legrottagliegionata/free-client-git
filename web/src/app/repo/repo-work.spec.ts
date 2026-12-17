@@ -935,7 +935,7 @@ describe('lavorare nella tab di un repository', () => {
         amended({ previous: false });
         await page.click(top('Push forzato…'));
         await page.settle();
-        expect([textOf(dialog()).includes('versione precedente'), textOf(dialog()).includes('già riscritti o tolti qui')]).toEqual([false, true]);
+        expect([textOf(dialog()).includes('versione precedente'), textOf(dialog()).includes('già riscritto o tolto qui')]).toEqual([false, true]);
       });
 
       it('a chi si è visto togliere i propri commit non si dice mai di buttarli: si leggono, e il push forzato resta possibile', async () => {

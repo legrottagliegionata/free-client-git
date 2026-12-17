@@ -135,7 +135,7 @@ export class ForcePushDialog {
     return lost === 1 ? 'Uno di questi commit non c’è' : `${lost} di questi commit non sono`;
   }
   protected about({ previous, integrated, total }: Replaced): string {
-    return total.lost ? '' : previous ? 'la versione precedente degli stessi commit' : integrated ? 'già riscritti o tolti qui' : 'gli stessi cambiamenti, con altri commit';
+    return total.lost ? '' : previous ? 'la versione precedente degli stessi commit' : integrated ? (total.replaced === 1 ? 'già riscritto o tolto qui' : 'già riscritti o tolti qui') : 'gli stessi cambiamenti, con altri commit';
   }
   /** Di chi è un commit, e perché serve una conferma. */
   protected who({ author, lost }: Replaced['commits'][number]): string {
