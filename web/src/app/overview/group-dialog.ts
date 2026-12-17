@@ -1,44 +1,22 @@
 import { Dialog, DIALOG_DATA, DialogRef } from '@angular/cdk/dialog';
 import { NgTemplateOutlet } from '@angular/common';
-import { afterNextRender, Component, computed, DestroyRef, ElementRef, inject, Injector, Service, signal } from '@angular/core';
-import type { GroupAction, GroupResult, GroupRow, GroupTarget, RepoId } from '../../../../shared/api';
-import { Api, ApiError } from '../core/api';
+import { afterNextRender, Component, computed, DestroyRef, effect, ElementRef, inject, Injector, Service, signal, untracked } from '@angular/core';
+import type { GroupAction, GroupRow, GroupTarget } from '../../../../shared/api';
+import { Api } from '../core/api';
 import { shortRef } from '../core/branch-state';
-import { Clock, lasting } from '../core/clock';
-import { plural, titlesOf } from '../core/repos';
+import { plural, titleOf } from '../core/repos';
 import { Runs, targetKey, type FoundJob, type GroupRun } from '../core/runs';
 import { Store } from '../core/store';
 import { Badge } from '../ui/badge';
 import { Busy } from '../ui/busy';
 import { Empty } from '../ui/empty';
 import { Hint } from '../ui/hint';
-import { Icon, type IconName } from '../ui/icon';
-import { remoteWords } from './remote-words';
-
-interface Words {
-  name: string; icon: IconName; ready: string; none: string; direction: string;
-  confirm(branches: string, repositories: string): string;
-}
-const WORDS: Record<GroupAction, Words> = {
-  fetch: { name: 'Fetch', icon: 'sync', ready: '', none: 'Nessun repository da aggiornare', direction: '', confirm: () => '' },
-  pull: { name: 'Pull', icon: 'down', ready: 'Da aggiornare', none: 'Niente da ricevere', direction: 'Da', confirm: (branches, repositories) => `Aggiorna ${branches} in ${repositories}` },
-  push: { name: 'Push', icon: 'up', ready: 'Da inviare', none: 'Niente da inviare', direction: 'Verso', confirm: (branches, repositories) => `Invia ${branches} in ${repositories}` },
-};
-const KINDS: Record<string, string> = {
-  'group-fetch': 'Fetch', 'group-pull': 'Pull', 'group-push': 'Push', fetch: 'Fetch', pull: 'Pull', push: 'Push', forcePush: 'Push forzato',
-  commit: 'Commit', stage: 'Stage', unstage: 'Stage', hunk: 'Stage', createBranch: 'Nuovo branch', switch: 'Cambio di branch', mergetool: 'Strumento di merge',
-};
-/** Nome di un lavoro trovato sul server: "Fetch di 12 repository". */
-export const jobName = ({ info }: FoundJob): string => `${KINDS[info.kind] ?? 'Operazione'} di ${plural(info.repos.length, 'repository', 'repository')}`;
-const actionOf = ({ info }: FoundJob): GroupAction => (/pull/i.test(info.kind) ? 'pull' : /push/i.test(info.kind) ? 'push' : 'fetch');
-/** Nome e avanzamento di un'azione: "Push: 1 di 2", poi l'esito. */
-export function runName(run: GroupRun): string {
-  const { failed, silent } = run.outcomes();
-  const name = WORDS[run.action].name;
-  if (run.refused()) return `${name}: non è partito`;
-  if (!run.ended()) return `${name}: ${run.results().size} di ${run.rows.length}`;
-  return failed || silent ? `${name}: ${failed + silent} da controllare` : `${name} finito`;
-}
+import { Icon } from '../ui/icon';
+import { PhaseGuard } from '../ui/phase-guard';
+import { FoundJobPanel } from './found-job';
+import { outcomeText, runTitle, UNKNOWN, WORDS } from './run-names';
+import { RunResults } from './run-results';
+import { TargetTitle } from './target-title';
 
 const DIALOG = { panelClass: 'dialog', backdropClass: 'shade', width: '860px', maxWidth: '94vw', ariaLabelledBy: 'group-title', autoFocus: 'first-heading' } as const;
 
@@ -50,14 +28,22 @@ export class GroupDialog {
   private readonly dialog = inject(Dialog);
   private readonly store = inject(Store);
 
-  open(action: GroupAction, targets: GroupTarget[], scope = 'tutto il workspace'): void {
+  /** back: dove torna il fuoco se il pulsante premuto non c'è più, per esempio perché il suo branch è stato inviato. */
+  open(action: GroupAction, targets: GroupTarget[], scope = 'tutto il workspace', back?: () => HTMLElement | null): void {
     const ws = this.store.active()?.id;
-    if (ws !== undefined) this.show({ ws, action, targets, scope });
+    if (ws !== undefined) this.show({ ws, action, targets, scope }, back);
   }
   reopen(run: GroupRun): void { this.show({ run }); }
   openJob(job: FoundJob): void { this.show({ job }); }
 
-  private show(data: Request): void { this.dialog.open(GroupPanel, { ...DIALOG, data }); }
+  private show(data: Request, back?: () => HTMLElement | null): void {
+    // Un tasto tenuto premuto sul pulsante lo attiva più volte prima che la finestra prenda il fuoco.
+    if (this.dialog.openDialogs.length) return;
+    this.dialog.open(GroupPanel, { ...DIALOG, data }).closed.subscribe(() => setTimeout(() => {
+      if (document.activeElement && document.activeElement !== document.body) return;
+      (back?.() ?? document.querySelector<HTMLElement>('[data-action=push]:enabled') ?? document.querySelector<HTMLElement>('#tab-panel'))?.focus();
+    }));
+  }
 }
 
 interface Section { key: 'ready' | 'warned' | 'idle' | 'skipped'; title: string; note: string; rows: GroupRow[] }
@@ -68,83 +54,64 @@ interface Section { key: 'ready' | 'warned' | 'idle' | 'skipped'; title: string;
  */
 @Component({
   selector: 'app-group-panel',
-  imports: [Badge, Busy, Empty, Hint, Icon, NgTemplateOutlet],
+  imports: [Badge, Busy, Empty, FoundJobPanel, Hint, Icon, NgTemplateOutlet, RunResults, TargetTitle],
   template: `
+    @if (job(); as found) { <app-found-job [job]="found" (preview)="takeUp($event)" /> } @else {
     <header class="dialog-head">
       <span class="sign"><app-icon [name]="words().icon" /></span>
       <div class="grow"><h1 id="group-title">{{ title() }}</h1><p role="status">{{ summary() }}</p></div>
       <button type="button" class="button bare" aria-label="Chiudi la finestra" appHint="Chiudi" (click)="dialog.close()"><app-icon name="x" /></button>
     </header>
     @if (run(); as current) {
-      <div class="progress" role="progressbar" aria-label="Avanzamento" aria-valuemin="0" [attr.aria-valuemax]="current.rows.length" [attr.aria-valuenow]="current.results().size"><span [style.width.%]="share()" [class.bad]="current.ended() && current.unsuccessful().length"></span></div>
+      <div class="progress" role="progressbar" aria-label="Avanzamento" aria-valuemin="0" [attr.aria-valuemax]="current.rows.length" [attr.aria-valuenow]="current.results().size"><span [style.width.%]="share()" [class.bad]="current.ended() && current.outcomes().failed"></span></div>
     }
-    @if (why(); as text) { <p class="strip" role="alert"><app-icon name="warn" /><span>{{ text }}</span></p> }
+    @if (alert(); as text) { <p class="strip" role="alert"><app-icon name="warn" /><span>{{ text }}</span></p> }
 
     <div class="content">
-      @if (job(); as found) {
-        <app-empty [icon]="jobEnded() ? 'check' : 'wait'" [heading]="jobEnded() ? 'Operazione finita' : 'In corso da ' + since()">
-          <p>È partita da un’altra finestra o prima di ricaricare questa: qui non arrivano gli esiti, ma lo stato dei repository si aggiorna da solo.</p>
-          <p class="names">{{ jobRepos() }}</p>
-        </app-empty>
-      } @else if (run(); as current) {
-        <ul>
-          @for (row of current.rows; track key(row)) {
-            @let result = current.results().get(key(row));
-            <li class="result" [class.flat]="row.target.ref === null" [class.bad]="failed(result)" [attr.data-row]="key(row)">
-              <app-icon class="sort" [name]="!result ? 'wait' : result.ok ? 'check' : result.code === 'cancelled' ? 'x' : 'warn'" [class.ok]="result?.ok" [class.bad]="failed(result)" />
-              <ng-container [ngTemplateOutlet]="who" [ngTemplateOutletContext]="{ $implicit: row, brief: true }" />
-              @let said = result ? remoteWords(result) : '';
-              @if (said) { <p class="said"><app-icon name="cloud" /><span class="unseen">Il remoto risponde: </span><span>{{ said }}</span></p> }
-              <p class="outcome" [class.muted]="said">@if (result) { {{ result.message }} } @else if (current.ended()) { {{ current.lost() ? 'Esito non arrivato' : 'Nessun esito: controlla il repository' }} } @else { <span class="muted">In attesa dell’esito{{ row.destination ? ', ' + words().direction.toLowerCase() + ' ' + row.destination : '' }}</span> }</p>
-              @if (result?.output; as output) { <details [open]="failed(result) && !said && current.outcomes().failed === 1"><summary>Output di git</summary><pre tabindex="0">{{ output }}</pre></details> }
-            </li>
-          }
-        </ul>
+      @if (run(); as current) {
+        <app-run-results [run]="current" />
         @if (current.skipped.length) { <ng-container [ngTemplateOutlet]="part" [ngTemplateOutletContext]="{ $implicit: skippedSection(current.skipped) }" /> }
       } @else if (problem(); as text) {
         <app-empty icon="warn" heading="L’anteprima non si riesce a preparare"><p>{{ text }}</p><button type="button" class="button" (click)="again()"><app-icon name="reload" />Riprova</button></app-empty>
       } @else if (rows() === null) {
         <div class="waiting" aria-hidden="true">@for (width of bones; track $index) { <div><span class="bone"></span><span class="bone" [style.width.%]="width"></span><span class="bone"></span></div> }</div>
       } @else {
-        @if (nothing()) { <app-empty class="compact" [icon]="words().icon" [heading]="words().none"><p>{{ rows()!.length ? 'Nessuna riga si può selezionare: sotto c’è il perché.' : 'Non ci sono branch con commit da inviare.' }}</p></app-empty> }
+        @if (emptyText(); as text) { <app-empty class="compact" [icon]="words().icon" [heading]="words().none"><p>{{ text }}</p></app-empty> }
         @for (section of sections(); track section.key) { <ng-container [ngTemplateOutlet]="part" [ngTemplateOutletContext]="{ $implicit: section }" /> }
       }
     </div>
 
+    <!-- La conferma sta da sola a destra: dove in altre fasi ci sono Annulla, Chiudi o Riprova non c'è mai. -->
     <footer class="dialog-foot">
-      <p class="muted grow">{{ footnote() }}</p>
+      <button type="button" class="button" (click)="dialog.close()">Chiudi</button>
       @if (run(); as current) {
         @if (!current.ended()) {
           <button type="button" class="button" [appBusy]="current.cancelling()" (click)="runs.cancel(current)"><app-icon name="x" />Annulla</button>
-        } @else if (retriable().length) {
-          <button type="button" class="button" (click)="retry(current)"><app-icon name="reload" />Riprova {{ retriable().length === 1 ? 'quello non riuscito' : 'i ' + retriable().length + ' non riusciti' }}</button>
+        } @else if (retryText(); as text) {
+          <button type="button" class="button" (click)="retry(current)"><app-icon name="reload" />{{ text }}</button>
         }
-        <button type="button" class="button" [class.primary]="current.ended()" (click)="dialog.close()">Chiudi</button>
-      } @else if (job(); as found) {
-        @if (!jobEnded()) { <button type="button" class="button" [appBusy]="stopping()" (click)="stopJob(found)"><app-icon name="x" />Annulla</button> }
-        <button type="button" class="button" (click)="dialog.close()">Chiudi</button>
-      } @else {
-        <button type="button" class="button" (click)="dialog.close()">Chiudi</button>
-        @if (rows()?.length && !nothing()) { <button type="button" class="button primary" [disabled]="!selected().length" (click)="confirm()"><app-icon [name]="words().icon" />{{ confirmText() }}</button> }
       }
+      <p class="muted grow">{{ footnote() }}</p>
+      @if (!run() && possible()) { <button type="button" class="button primary" [disabled]="!selected().length" (click)="confirm()"><app-icon [name]="words().icon" />{{ confirmText() }}</button> }
     </footer>
+    }
 
     <ng-template #part let-section>
       <section [class]="section.key">
         @if (section.key === 'idle') {
-          <h2><button type="button" class="fold" [attr.aria-expanded]="idle()" (click)="idle.set(!idle())"><app-icon [name]="idle() ? 'expand' : 'right'" />{{ section.title }} <app-badge>{{ section.rows.length }}</app-badge></button></h2>
+          <h2><button type="button" class="fold" [attr.aria-expanded]="idle()" (click)="idle.set(!idle())"><app-icon [name]="idle() ? 'expand' : 'right'" />{{ section.title }} <app-badge>{{ section.rows.length }}</app-badge>@if (picked(section); as count) { <span class="picked">{{ count }}</span> }</button></h2>
         } @else {
-          <h2>@if (section.key === 'ready') { <input type="checkbox" [checked]="whole(section)" [indeterminate]="partial(section)" [attr.aria-label]="'Seleziona tutti: ' + section.title" (change)="toggleAll(section)"> }
+          <h2>@if (section.key === 'ready') { <input type="checkbox" [checked]="whole(section)" [indeterminate]="partial(section)" [attr.aria-label]="'Seleziona tutti: ' + section.title" (change)="pick(section.rows, !whole(section))"> }
             {{ section.title }} <app-badge>{{ section.rows.length }}</app-badge></h2>
         }
         @if (section.key !== 'idle' || idle()) {
           @if (section.note) { <p class="about">{{ section.note }}</p> }
           <ul>
             @for (row of section.rows; track key(row)) {
-              <li [attr.data-row]="key(row)" [class.pickable]="!row.skip">
-                @if (!row.skip) { <label class="pick"><input type="checkbox" [checked]="chosen().has(key(row))" [attr.aria-label]="labelOf(row)" [attr.aria-describedby]="row.warning ? 'warning-' + key(row) : null" (change)="toggle(row)"></label> }
+              <li [attr.data-row]="key(row)">
+                @if (!row.skip) { <label class="pick"><input type="checkbox" [checked]="chosen().has(key(row))" [attr.aria-label]="labelOf(row)" [attr.aria-describedby]="row.warning ? 'warning-' + key(row) : null" (change)="pick([row], !chosen().has(key(row)))"></label> }
                 @else { <app-icon class="sort" name="hide" /> }
-                <ng-container [ngTemplateOutlet]="who" [ngTemplateOutletContext]="{ $implicit: row, brief: false }" />
+                <app-target-title [ws]="ws" [action]="action()" [row]="row" />
                 <span class="commits">{{ row.commits ? commits(row.commits) : '' }}</span>
                 @if (row.warning) { <p class="warning" [id]="'warning-' + key(row)"><app-icon name="warn" /><span>{{ row.warning }}</span></p> }
                 @if (row.skip) { <p class="reason">{{ row.skip }}</p> }
@@ -153,17 +120,6 @@ interface Section { key: 'ready' | 'warned' | 'idle' | 'skipped'; title: string;
           </ul>
         }
       </section>
-    </ng-template>
-
-    <ng-template #who let-row let-brief="brief">
-      @let name = nameOf(row.target.repo);
-      <span class="what"><span class="name">{{ name.name }}</span> @if (name.place) { <span class="place">{{ name.place }}</span> }</span>
-      @if (row.target.ref !== null) {
-        <span class="route">
-          <span class="mono">{{ short(row.target.ref) }}</span>
-          @if (row.destination && !brief) { <span class="to"><app-icon class="small" [name]="action() === 'pull' ? 'left' : 'right'" /><span class="unseen">{{ words().direction }}</span><span class="mono">{{ row.destination }}</span></span> }
-        </span>
-      }
     </ng-template>
   `,
   styles: `
@@ -176,50 +132,29 @@ interface Section { key: 'ready' | 'warned' | 'idle' | 'skipped'; title: string;
     .progress .bad { background: var(--bad); }
     .strip { display: flex; flex: none; align-items: center; gap: 10px; padding: 10px 20px; border-bottom: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); background: var(--bad-bg); color: var(--bad); }
     .content { flex: 1; min-height: 168px; overflow-y: auto; padding: 14px 20px 18px; background: var(--panel2); }
-    .content > app-empty p { max-width: 460px; }
-    .names { margin-top: 6px; color: var(--text); }
     app-empty .button { margin-top: 10px; }
-    section + section, ul + section, app-empty + section { margin-top: 18px; }
+    section + section, app-run-results + section, app-empty + section { margin-top: 18px; }
     h2 { display: flex; align-items: center; gap: 8px; min-height: 24px; margin-bottom: 6px; padding-left: 13px; }
     .warned h2, .skipped h2 { padding-left: 2px; }
     .idle h2 { padding: 0; }
     .fold { display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 6px 0 0; border: 0; border-radius: var(--radius-small); background: none; font-weight: 640; }
     .fold app-icon { color: var(--faint); }
+    .picked { color: var(--accent); font-weight: 600; }
     .about { margin: -2px 0 8px 2px; color: var(--muted); font-size: 12px; }
     ul { border-radius: 9px; background: var(--panel); box-shadow: 0 0 0 1px var(--line); }
     li { display: grid; grid-template-columns: 15px minmax(130px, 210px) 1fr auto; column-gap: 12px; align-items: center; min-height: 38px; padding: 7px 14px 7px 13px; }
     li + li { border-top: 1px solid var(--line2); }
     .sort { color: var(--faint); }
-    .sort.ok { color: var(--up); }
-    .sort.bad { color: var(--bad); }
     .pick { display: grid; place-items: center; align-self: stretch; margin: -7px -12px -7px -13px; padding: 0 12px 0 13px; cursor: pointer; }
-    .what, .route, .route .mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .name { font-weight: 600; }
-    .place { margin-left: .35em; color: var(--faint); }
-    /* Branch e destinazione, uno sotto l'altro, non si tagliano mai: se sono lunghi vanno a capo. */
-    .route { display: grid; gap: 1px; }
-    .route .mono { overflow: visible; overflow-wrap: anywhere; white-space: normal; }
-    .to { display: flex; align-items: center; gap: 6px; min-width: 0; }
-    .to app-icon { margin-right: -2px; color: var(--faint); }
-    .to .mono { color: var(--accent); }
     .commits { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .warning, .reason, .said, .outcome, details { grid-column: 2 / -1; }
-    .said { display: flex; gap: 7px; padding-top: 4px; color: var(--bad); font-weight: 600; overflow-wrap: anywhere; white-space: pre-line; }
-    .said app-icon { margin-top: 2px; }
+    .warning, .reason { grid-column: 2 / -1; }
     .warning { display: flex; align-items: baseline; gap: 6px; padding-top: 3px; color: var(--mod); }
     .warning app-icon { width: 13px; height: 13px; transform: translateY(2px); }
-    .reason, .outcome { padding-top: 2px; color: var(--muted); overflow-wrap: anywhere; }
-    .skipped .name { font-weight: 500; }
-    .result.bad .outcome:not(.muted) { color: var(--bad); }
-    .flat .outcome { grid-column: 3 / -1; padding: 0; }
-    .flat details { grid-column: 3 / -1; }
-    details { min-width: 0; margin-top: 4px; font-size: 12px; }
-    summary { width: max-content; border-radius: 4px; color: var(--accent); cursor: pointer; }
-    pre { max-height: 190px; margin: 6px 0 4px; overflow: auto; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel2); color: var(--text); font: 12px/18px var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+    .reason { padding-top: 2px; color: var(--muted); overflow-wrap: anywhere; }
     .waiting { display: grid; gap: 1px; border-radius: 9px; background: var(--panel); box-shadow: 0 0 0 1px var(--line); }
     .waiting div { display: grid; grid-template-columns: 170px 1fr 60px; gap: 20px; align-items: center; height: 38px; padding: 0 14px; }
     .dialog-foot { min-height: 57px; }
-    .dialog-foot p { font-size: 12px; }
+    .dialog-foot p { padding-left: 4px; font-size: 12px; }
   `,
 })
 export class GroupPanel {
@@ -227,37 +162,32 @@ export class GroupPanel {
   protected readonly runs = inject(Runs);
   private readonly api = inject(Api);
   private readonly store = inject(Store);
-  private readonly clock = inject(Clock);
   private readonly injector = inject(Injector);
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly request = inject<Request>(DIALOG_DATA);
-  private readonly ws = 'run' in this.request ? this.request.run.ws : 'job' in this.request ? this.request.job.ws : this.request.ws;
-  private readonly scope = 'run' in this.request ? this.request.run.scope : 'scope' in this.request ? this.request.scope : '';
-  protected readonly job = signal('job' in this.request ? this.request.job : null);
-  protected readonly action = signal<GroupAction>('run' in this.request ? this.request.run.action : 'action' in this.request ? this.request.action : actionOf(this.request.job));
+  protected readonly ws = 'run' in this.request ? this.request.run.ws : 'job' in this.request ? this.request.job.ws : this.request.ws;
+  private scope = 'scope' in this.request ? this.request.scope : 'run' in this.request ? this.request.run.scope : '';
+  protected readonly action = signal<GroupAction>('run' in this.request ? this.request.run.action : 'action' in this.request ? this.request.action : 'fetch');
   protected readonly bones = [40, 55, 35, 48, 42];
 
+  protected readonly job = signal('job' in this.request ? this.request.job : null);
   protected readonly run = signal<GroupRun | null>(null);
   protected readonly rows = signal<GroupRow[] | null>(null);
   protected readonly chosen = signal<ReadonlySet<string>>(new Set());
   /** L'anteprima non si legge. */
   protected readonly problem = signal<string | null>(null);
   /** Perché l'anteprima si è riaperta. */
-  protected readonly why = signal<string | null>(null);
+  private readonly why = signal<string | null>(null);
   protected readonly idle = signal(false);
-  protected readonly stopping = signal(false);
   private targets: GroupTarget[] = 'targets' in this.request ? this.request.targets : [];
   private reading: AbortController | null = null;
   private gone = false;
 
+  private readonly guard = new PhaseGuard(() => [this.job(), this.run(), this.run()?.ended(), this.rows() === null, this.problem()]);
+
   protected readonly key = (row: GroupRow) => targetKey(row.target);
-  protected readonly short = shortRef;
-  protected readonly remoteWords = remoteWords;
   protected readonly commits = (count: number) => plural(count, 'commit', 'commit');
-  protected readonly failed = (result: GroupResult | undefined) => result !== undefined && !result.ok && result.code !== 'cancelled';
   protected readonly words = computed(() => WORDS[this.action()]);
-  private readonly titles = computed(() => titlesOf(this.store.reposOf(this.ws)));
-  protected nameOf(id: RepoId): { name: string; place: string } { return this.titles().get(id) ?? { name: 'Repository non più presente', place: '' }; }
 
   protected readonly sections = computed<Section[]>(() => {
     const rows = this.rows() ?? [];
@@ -271,7 +201,14 @@ export class GroupPanel {
     return sections.filter((s) => s.rows.length);
   });
   protected skippedSection(rows: readonly GroupRow[]): Section { return { key: 'skipped', title: 'Saltati', note: '', rows: [...rows] }; }
-  protected readonly nothing = computed(() => this.rows()?.every((r) => r.skip !== null) ?? false);
+  /** Qualche riga si può selezionare. */
+  protected readonly possible = computed(() => this.rows()?.some((r) => r.skip === null) ?? false);
+  protected readonly emptyText = computed(() => {
+    const keys = this.sections().map((s) => s.key);
+    if (keys.includes('ready') || keys.includes('warned')) return '';
+    if (keys.includes('idle')) return 'All’ultimo fetch erano già tutti aggiornati.';
+    return keys.length ? 'Nessuna riga si può selezionare: sotto c’è il perché.' : this.words().empty;
+  });
   protected readonly selected = computed(() => (this.rows() ?? []).filter((r) => r.skip === null && this.chosen().has(this.key(r))));
   protected readonly confirmText = computed(() => {
     const rows = this.selected();
@@ -281,51 +218,73 @@ export class GroupPanel {
     return this.words().confirm(plural(rows.length, 'branch', 'branch'), plural(repos, 'repository', 'repository'));
   });
 
-  protected readonly title = computed(() => { const job = this.job(); return job ? jobName(job) : `${this.words().name} · ${this.scope}`; });
+  protected readonly title = computed(() => { const run = this.run(); return run ? runTitle(run) : `${this.words().name} · ${this.scope}`; });
   protected readonly summary = computed(() => {
     const run = this.run();
-    if (this.job()) return this.jobEnded() ? 'Finita' : 'In corso';
+    if (run?.ended()) return run.unknown() ? `Finita: ${UNKNOWN}` : outcomeText(run);
     if (run) {
-      const { ok, failed, cancelled, silent } = run.outcomes();
-      const parts = [
-        ok ? plural(ok, 'riuscito', 'riusciti') : '', failed ? `${failed} non ${failed === 1 ? 'riuscito' : 'riusciti'}` : '', cancelled ? plural(cancelled, 'annullato', 'annullati') : '', silent ? `${silent} senza esito` : '',
-      ].filter(Boolean).join(', ');
-      if (run.ended()) return parts;
-      return `${run.cancelling() ? 'Annullamento' : 'In corso'}: ${run.results().size} di ${run.rows.length}${failed ? `, ${failed} non ${failed === 1 ? 'riuscito' : 'riusciti'}` : ''}`;
+      const { failed } = run.outcomes();
+      return `${run.cancelling() ? 'Annullamento' : 'In corso'}: ${run.results().size} di ${run.rows.length}${failed ? `, ${plural(failed, 'non riuscito', 'non riusciti')}` : ''}`;
     }
     if (this.problem()) return '';
     return this.rows() === null ? 'Preparo l’anteprima…' : 'Controlla che cosa succederà: non è ancora partito nulla';
   });
+  protected readonly alert = computed(() => { const run = this.run(); return run ? (run.ended() ? null : run.problem()) : this.why(); });
   protected readonly footnote = computed(() => {
     const run = this.run();
-    if (run) {
-      if (run.lost()) return 'La connessione si è interrotta: l’operazione può essere ancora in corso, controlla la barra in basso.';
-      return run.ended() ? '' : 'Puoi chiudere: continua da sola e la ritrovi nella barra in basso.';
-    }
+    if (run?.unknown()) return run.job() === null ? 'La connessione si è interrotta prima di sapere se è partita.' : 'Il server non ne sa più nulla: riapri l’anteprima per vedere che cosa manca.';
+    if (run?.ended()) return '';
+    // Il nome della scheda serve solo se la risposta si è interrotta sotto gli occhi dell'utente.
+    if (run?.lost() && !('run' in this.request)) return 'La connessione si è interrotta: l’operazione continua, e gli esiti arrivano con qualche secondo di ritardo.';
+    if (run) return 'Puoi chiudere: continua da sola e la ritrovi nella barra in basso.';
     const warned = this.selected().filter((r) => r.warning !== null).length;
-    return warned ? `Compresi ${warned} con un avviso`.replace('Compresi 1 ', 'Compreso 1 ') : '';
+    return warned ? `${warned === 1 ? 'Compreso' : 'Compresi'} ${warned} con un avviso` : '';
   });
   protected readonly share = computed(() => { const run = this.run(); return run ? (run.results().size / run.rows.length) * 100 : 0; });
 
-  protected readonly jobEnded = computed(() => { const job = this.job(); return job !== null && !this.runs.others().some((other) => other.info.id === job.info.id); });
-  protected readonly since = computed(() => lasting(this.job()?.info.started ?? 0, this.clock.now()));
-  protected readonly jobRepos = computed(() => this.job()?.info.repos.map((id) => this.nameOf(id).name).join(', ') ?? '');
-  /** Chi non è riuscito, compresi quelli annullati o senza esito. */
-  protected readonly retriable = computed(() => this.run()?.unsuccessful() ?? []);
+  /** Che cosa si può rifare: chi non è riuscito, compresi gli annullati, e chi è rimasto senza esito, che non è un fallimento. */
+  protected readonly retryText = computed(() => {
+    const run = this.run();
+    const all = run?.unsuccessful().length ?? 0;
+    if (!run || !all) return '';
+    const { silent, cancelled } = run.outcomes();
+    const open = run.action === 'fetch' ? 'Ripeti il fetch' : 'Riapri l’anteprima';
+    if (run.unknown()) return open;
+    if (silent === all) return `${open} ${all === 1 ? 'di quello' : `dei ${all}`} senza esito`;
+    if (cancelled === all) return `Riprova ${all === 1 ? 'quello annullato' : `i ${all} annullati`}`;
+    const which = silent ? 'non riusciti o senza esito' : 'non riusciti';
+    return `Riprova ${all === 1 ? 'quello non riuscito' : `i ${all} ${which}`}`;
+  });
 
   constructor() {
     inject(DestroyRef).onDestroy(() => {
       this.gone = true;
       this.reading?.abort();
       this.show(null);
+      const job = this.job();
+      if (job && this.runs.others().some((other) => other.info.id === job.info.id && other.ended)) this.runs.forgetJob(job.info.id);
     });
-    if ('run' in this.request) {
-      const { run } = this.request;
-      if (run.refused()) { this.runs.forget(run); void this.reopen(run); } else this.show(run);
-    } else if (!this.job()) {
-      if (this.action() === 'fetch') this.start(...this.fetchRows());
-      else void this.read();
-    }
+    // Anche quando la fine si scopre chiedendola al server, dopo che la risposta si è interrotta.
+    effect(() => { const run = this.run(); if (run?.ended()) untracked(() => this.finished(run)); });
+    if ('run' in this.request) this.show(this.request.run);
+    else if (!this.job()) this.begin();
+  }
+
+  private begin(): void {
+    if (this.action() === 'fetch') this.start(...this.fetchRows());
+    else void this.read();
+  }
+
+  /** Da un'operazione di cui non si conosce l'esito all'anteprima per gli stessi repository. */
+  protected takeUp({ action, targets }: { action: GroupAction; targets: GroupTarget[] }): void {
+    const job = this.job()!;
+    this.runs.forgetJob(job.info.id);
+    this.scope = plural(targets.length, 'repository', 'repository');
+    this.action.set(action);
+    this.targets = targets;
+    this.job.set(null);
+    this.focusTitle();
+    this.begin();
   }
 
   /** Un'azione finita e guardata non resta nella barra di stato. */
@@ -369,22 +328,15 @@ export class GroupPanel {
     await this.read();
   }
 
-  private async reopen(run: GroupRun): Promise<void> {
-    this.why.set(`Non è partito nulla. ${run.refused()!.message}. Questa è l’anteprima aggiornata.`.replace('..', '.'));
-    if (!this.targets.length && run.rows.length) this.targets = run.rows.map(({ target }) => ({ repo: target.repo, ref: target.ref, sha: null }));
-    if (run.action === 'fetch') { this.problem.set(run.refused()!.message); return; }
-    await this.again();
-  }
-
   protected labelOf(row: GroupRow): string {
-    const { name, place } = this.nameOf(row.target.repo);
+    const { name, place } = titleOf(this.store.reposOf(this.ws), row.target.repo);
     return `${name}${place ? ` in ${place}` : ''}, ${shortRef(row.target.ref ?? '')}, ${this.words().direction.toLowerCase()} ${row.destination ?? ''}, ${this.commits(row.commits)}`;
   }
-  protected toggle(row: GroupRow): void { this.pick([row], !this.chosen().has(this.key(row))); }
-  protected whole(section: Section): boolean { return section.rows.every((r) => this.chosen().has(this.key(r))); }
-  protected partial(section: Section): boolean { return !this.whole(section) && section.rows.some((r) => this.chosen().has(this.key(r))); }
-  protected toggleAll(section: Section): void { this.pick(section.rows, !this.whole(section)); }
-  private pick(rows: readonly GroupRow[], add: boolean): void {
+  private ticked(section: Section): number { return section.rows.filter((r) => this.chosen().has(this.key(r))).length; }
+  protected whole(section: Section): boolean { return this.ticked(section) === section.rows.length; }
+  protected partial(section: Section): boolean { return this.ticked(section) > 0 && !this.whole(section); }
+  protected picked(section: Section): string { const count = this.ticked(section); return count ? plural(count, 'selezionato', 'selezionati') : ''; }
+  protected pick(rows: readonly GroupRow[], add: boolean): void {
     const next = new Set(this.chosen());
     for (const row of rows) if (add) next.add(this.key(row)); else next.delete(this.key(row));
     this.chosen.set(next);
@@ -394,26 +346,29 @@ export class GroupPanel {
 
   protected confirm(): void {
     const rows = this.selected();
-    if (rows.length && !this.run()) this.start(rows, []);
+    // Il controllo sul tempo c'è già sui clic; qui vale per qualunque strada porti alla conferma.
+    if (rows.length && !this.run() && this.guard.ready()) this.start(rows, []);
   }
 
   private start(rows: readonly GroupRow[], skipped: readonly GroupRow[]): void {
     this.why.set(null);
     if (!rows.length) { this.rows.set([...skipped]); return; }
-    const run = this.runs.start(this.ws, this.action(), rows, this.scope, skipped);
-    this.show(run);
+    this.show(this.runs.start(this.ws, this.action(), rows, this.scope, skipped));
     this.focusTitle();
-    void run.finished.then(() => {
-      if (this.gone || this.run() !== run) return;
-      if (run.refused()) {
-        this.show(null);
-        void this.reopen(run);
-        return;
-      }
-      // Il pulsante Annulla è appena sparito; e il primo errore può essere fuori vista.
-      this.focusTitle();
-      afterNextRender({ write: () => this.host.nativeElement.querySelector('.result.bad')?.scrollIntoView?.({ block: 'nearest' }) }, { injector: this.injector });
-    });
+  }
+
+  private finished(run: GroupRun): void {
+    const refused = run.refused();
+    if (refused) {
+      this.show(null);
+      this.why.set(`Non è partito nulla. ${refused.message}. Questa è l’anteprima aggiornata.`.replace('..', '.'));
+      if (!this.targets.length) this.targets = run.rows.map(({ target }) => ({ repo: target.repo, ref: target.ref, sha: null }));
+      if (run.action === 'fetch') this.problem.set(refused.message); else void this.again();
+      return;
+    }
+    // Il pulsante Annulla è appena sparito; e il primo errore può essere fuori vista.
+    this.focusTitle();
+    afterNextRender({ write: () => this.host.nativeElement.querySelector('.result.bad')?.scrollIntoView?.({ block: 'nearest' }) }, { injector: this.injector });
   }
 
   /** Un fetch non cambia nulla del lavoro: parte subito, una volta per repository, perché i worktree condividono i riferimenti. */
@@ -428,17 +383,13 @@ export class GroupPanel {
     return [rows.filter((r) => r.skip === null), rows.filter((r) => r.skip !== null)];
   }
 
-  /** Solo quelli non riusciti, e con un'anteprima nuova: ciò che si era visto può non valere più. */
+  /** Con un'anteprima nuova: ciò che si era visto può non valere più. */
   protected retry(run: GroupRun): void {
-    this.targets = this.retriable().map(({ target }) => ({ repo: target.repo, ref: target.ref, sha: null }));
+    this.targets = run.unsuccessful().map(({ target }) => ({ repo: target.repo, ref: target.ref, sha: null }));
+    this.scope = runTitle(run).replace(/^\S+ · /, '');
     this.show(null);
     if (run.action === 'fetch') this.start(...this.fetchRows());
     else void this.again();
-  }
-
-  protected async stopJob(job: FoundJob): Promise<void> {
-    this.stopping.set(true);
-    await this.runs.cancelJob(job.info.id);
   }
 
   /** Il pulsante con il fuoco sparisce quando cambia la fase: il fuoco va al titolo, mai su un pulsante che agisce. */

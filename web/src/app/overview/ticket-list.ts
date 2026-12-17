@@ -54,22 +54,22 @@ class FoundCommit {
           @if (card.closed) { <app-badge icon="check">tutto in {{ card.integration }}</app-badge> }
           @if (!card.closed || open) {
             <button type="button" class="button quiet" [appHint]="'Apri in tab ' + repositories(card.open.length)" [attr.aria-label]="'Apri in tab ' + repositories(card.open.length) + ' di ' + card.name" (click)="openTabs(card)"><app-icon name="open" /><span class="wide">Apri in tab</span></button>
-            <ng-container [ngTemplateOutlet]="more" [ngTemplateOutletContext]="{ $implicit: card }" />
+            <ng-container [ngTemplateOutlet]="more" [ngTemplateOutletContext]="{ $implicit: card, code: card.code }" />
           }
-          @if (card.push.length) { <ng-container [ngTemplateOutlet]="push" [ngTemplateOutletContext]="{ $implicit: card }" /> }
+          @if (card.push.length) { <ng-container [ngTemplateOutlet]="push" [ngTemplateOutletContext]="{ $implicit: card, code: card.code }" /> }
         </div>
         @if (open) {
           @for (group of card.groups; track group.name) {
             @if (card.grouped && group.rows.length > 1) {
               <div class="group">
                 <app-icon class="small" name="branch" /><h3 class="mono">{{ group.name }}</h3><span class="count">{{ repositories(group.rows.length) }}</span><span class="grow"></span>
-                <ng-container [ngTemplateOutlet]="more" [ngTemplateOutletContext]="{ $implicit: group }" />
-                @if (group.push.length) { <ng-container [ngTemplateOutlet]="push" [ngTemplateOutletContext]="{ $implicit: group }" /> }
+                <ng-container [ngTemplateOutlet]="more" [ngTemplateOutletContext]="{ $implicit: group, code: card.code }" />
+                @if (group.push.length) { <ng-container [ngTemplateOutlet]="push" [ngTemplateOutletContext]="{ $implicit: group, code: card.code }" /> }
               </div>
             }
             <ul>
               @for (row of group.rows; track row.key) {
-                <ng-container [ngTemplateOutlet]="line" [ngTemplateOutletContext]="{ $implicit: row, alone: card.grouped && group.rows.length === 1 ? group : null, titled: card.grouped && group.rows.length > 1 }" />
+                <ng-container [ngTemplateOutlet]="line" [ngTemplateOutletContext]="{ $implicit: row, alone: card.grouped && group.rows.length === 1 ? group : null, titled: card.grouped && group.rows.length > 1, code: card.code }" />
               }
             </ul>
           }
@@ -79,14 +79,14 @@ class FoundCommit {
               <app-icon name="cloud" /><span>{{ card.groups.length ? 'altri ' : '' }}{{ card.remote.length }} branch solo sul remoto</span><app-icon [name]="all ? 'expand' : 'right'" />
             </button>
             @if (all) {
-              <ul>@for (row of card.remote; track row.key) { <ng-container [ngTemplateOutlet]="line" [ngTemplateOutletContext]="{ $implicit: row, alone: null, titled: false }" /> }</ul>
+              <ul>@for (row of card.remote; track row.key) { <ng-container [ngTemplateOutlet]="line" [ngTemplateOutletContext]="{ $implicit: row, alone: null, titled: false, code: card.code }" /> }</ul>
             }
           }
         }
       </section>
     }
 
-    <ng-template #line let-row let-alone="alone" let-titled="titled">
+    <ng-template #line let-row let-alone="alone" let-titled="titled" let-code="code">
       <li [attr.data-branch]="row.key">
         <app-icon [name]="row.worktree ? 'worktree' : 'repo'" />
         <span class="what"><span class="name">{{ row.name }}</span> @if (row.place) { <span class="place">{{ row.place }}</span> }</span>
@@ -97,13 +97,13 @@ class FoundCommit {
         <button type="button" class="open" [attr.aria-label]="row.label" [attr.aria-description]="row.state.meaning" [appHint]="hintOf(row)" (click)="store.openRepo(row.open)"></button>
         <span class="tail">
           @if (alone?.push.length) {
-            <button type="button" class="button bare small" [attr.aria-label]="'Push di ' + row.branchName" [appHint]="'Push di ' + row.branchName" (click)="run('push', alone)"><app-icon name="up" /></button>
+            <button type="button" class="button bare small" [attr.aria-label]="'Push di ' + row.branchName" [appHint]="'Push di ' + row.branchName" (click)="run('push', alone, code)"><app-icon name="up" /></button>
           }
           <app-icon name="right" />
         </span>
         @if (row.state.kind === 'check') {
           <p class="note">
-            <span>@if (row.branch.hint; as sha) { In {{ row.integration }} c’è un commit che gli somiglia: <app-found-commit [ws]="ws()" [row]="row" [sha]="sha" /> } @else { Il branch remoto non c’è più e in {{ row.integration }} non c’è traccia di questi commit. }</span>
+            <span>@if (row.branch.hint; as sha) { In {{ row.integration }} c’è un commit che gli somiglia: <app-found-commit [ws]="ws()" [row]="row" [sha]="sha" /> } @else if (row.searching) { Cerco questi commit in {{ row.integration }}… } @else { Il branch remoto non c’è più e in {{ row.integration }} non c’è traccia di questi commit. }</span>
             <button type="button" class="button quiet" [appBusy]="saving() === row.key" [attr.aria-label]="'Segna concluso ' + row.branchName + ' in ' + row.name" (click)="mark(row, true)"><app-icon name="check" />Segna concluso</button>
           </p>
         } @else if (row.marked) {
@@ -115,17 +115,17 @@ class FoundCommit {
       </li>
     </ng-template>
 
-    <ng-template #push let-on>
-      <button type="button" class="button small" [attr.aria-label]="'Push di ' + on.name + ': ' + branches(on.pushes)" (click)="run('push', on)"><app-icon name="up" />Push @if (on.pushes) { <span class="number">{{ on.pushes }}</span> }</button>
+    <ng-template #push let-on let-code="code">
+      <button type="button" class="button small" [attr.aria-label]="'Push di ' + on.name + ': ' + branches(on.pushes)" (click)="run('push', on, code)"><app-icon name="up" />Push @if (on.pushes) { <span class="number">{{ on.pushes }}</span> }</button>
     </ng-template>
 
-    <ng-template #more let-on>
-      <button type="button" class="button quiet dots" [cdkMenuTriggerFor]="menu" [cdkMenuTriggerData]="{ $implicit: on }" [attr.aria-label]="'Altre azioni per ' + on.name" appHint="Fetch e pull"><app-icon name="dots" /></button>
+    <ng-template #more let-on let-code="code">
+      <button type="button" class="button quiet dots" [cdkMenuTriggerFor]="menu" [cdkMenuTriggerData]="{ $implicit: on, code }" [attr.aria-label]="'Altre azioni per ' + on.name" appHint="Fetch e pull"><app-icon name="dots" /></button>
     </ng-template>
-    <ng-template #menu let-on>
+    <ng-template #menu let-on let-code="code">
       <div class="menu" cdkMenu>
-        <button type="button" cdkMenuItem (cdkMenuItemTriggered)="run('fetch', on)"><app-icon name="sync" />Fetch di {{ repositories(on.fetch.length) }}</button>
-        @if (on.pull.length) { <button type="button" cdkMenuItem (cdkMenuItemTriggered)="run('pull', on)"><app-icon name="down" /><span class="grow">Pull di {{ branches(on.pull.length) }}</span>@if (on.pulls) { <app-badge tone="down" icon="down">{{ on.pulls }}</app-badge> }</button> }
+        <button type="button" cdkMenuItem (cdkMenuItemTriggered)="run('fetch', on, code)"><app-icon name="sync" />Fetch di {{ repositories(on.fetch.length) }}</button>
+        @if (on.pull.length) { <button type="button" cdkMenuItem (cdkMenuItemTriggered)="run('pull', on, code)"><app-icon name="down" /><span class="grow">Pull di {{ branches(on.pull.length) }}</span>@if (on.pulls) { <app-badge tone="down" icon="down">{{ on.pulls }}</app-badge> }</button> }
       </div>
     </ng-template>
 
@@ -210,9 +210,9 @@ export class TicketList {
     return [`${row.name}${row.place ? ` in ${row.place}` : ''}`, row.branchName, `${row.state.text}: ${row.state.meaning.charAt(0).toLowerCase()}${row.state.meaning.slice(1)}`, row.late && `In ${row.integration} ci sono ${row.branch.late} commit che il branch non ha`].filter(Boolean).join('\n');
   }
 
-  protected run(action: GroupAction, on: Actions): void {
+  protected run(action: GroupAction, on: Actions, code: string): void {
     const targets: GroupTarget[] = on[action];
-    this.groups.open(action, targets, on.name);
+    this.groups.open(action, targets, on.name, () => this.host.nativeElement.querySelector(`[data-ticket="${CSS.escape(code)}"] .toggle`));
   }
 
   protected async openTabs(card: TicketCard): Promise<void> {

@@ -59,6 +59,11 @@ export function titlesOf(repos: readonly RepoInfo[]): ReadonlyMap<RepoId, RepoTi
     : { name: names.get(r.main) ?? r.name, place: r.name, worktree: true }]));
 }
 
+/** Come si chiama un repository di un'operazione, che nel frattempo può essere stato tolto; finché l'elenco è vuoto non lo si può dire. */
+export function titleOf(repos: readonly RepoInfo[], id: RepoId): RepoTitle {
+  return titlesOf(repos).get(id) ?? { name: repos.length ? 'Repository non più presente' : '…', place: '', worktree: false };
+}
+
 export function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }

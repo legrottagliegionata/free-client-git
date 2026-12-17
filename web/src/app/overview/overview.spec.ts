@@ -157,6 +157,30 @@ describe('Panoramica', () => {
       expect(api.previews).toEqual([{ action: 'push', targets: [{ repo: 'core', ref: null, sha: null }] }]);
     });
 
+    it('con un filtro e senza selezione i pulsanti valgono solo per ciò che è mostrato, e lo dicono', async () => {
+      set('core', { branch: CACHE, upstream: `origin/${CACHE}`, ahead: 1 });
+      set('utils', { behind: 2 });
+      api.ticketsBy.set('w1', [ticket('S3-704', [inRepo('core', branch(CACHE, { state: 'ahead', ahead: 1 })), inRepo('core', branch('feature/S3-9', { state: 'ahead', ahead: 1 }))])]);
+      const page = await open();
+      const labels = () => page.all('[data-action]').map(textOf);
+      expect(labels()).toEqual(['Fetch', 'Pull 1', 'Push 2']);
+      await page.type('.filter input', 'o');
+      expect(page.all('tr[data-repo]').map((r) => r.dataset['repo'])).toEqual(['core', 'utils', 'jdbc', 'docs']);
+      await page.type('.filter input', 'c');
+      const shown = page.all('tr[data-repo]').map((r) => r.dataset['repo']!);
+      expect(shown).toEqual(['core', 'jdbc', 'docs']);
+      expect(labels()).toEqual(['Fetch dei 3 mostrati', 'Pull dei 3 mostrati 0', 'Push dei 3 mostrati 1']);
+      await page.click(toolbar(page, 'push'));
+      expect(api.previews.at(-1)!.targets).toEqual(shown.map((repo) => ({ repo, ref: null, sha: null })));
+      expect(textOf(page.all('[role=dialog] h1')[0])).toBe('Push · 3 repository mostrati');
+      await page.click(page.byText('[role=dialog] button', 'Chiudi'));
+      await page.click(toolbar(page, 'fetch'));
+      expect(api.runs.at(-1)!.targets.map((t) => t.repo)).toEqual(shown);
+      await page.click(page.byText('[role=dialog] button', 'Chiudi'));
+      await page.type('.filter input', 'inesistente');
+      expect(page.all('[data-action]').map((b) => (b as HTMLButtonElement).disabled)).toEqual([true, true, true]);
+    });
+
     it('"seleziona tutti" prende solo le righe filtrate; quelle scelte e poi nascoste si dicono', async () => {
       const page = await open();
       await page.type('.filter input', 'docs');
@@ -340,6 +364,44 @@ describe('Panoramica', () => {
       await page.settle();
       expect(branches(page, 'S3-704').map((r) => textOf(r.querySelector('app-state-badge')))).toEqual(['inviato', '1 da inviare']);
       expect(numberOf(toolbar(page, 'push'))).toBe('1');
+    });
+
+    it('con un filtro i pulsanti valgono per i ticket mostrati, mai per altro', async () => {
+      api.ticketsBy.set('w1', [
+        ticket('S3-704', [inRepo('core', branch(CACHE, { state: 'ahead', ahead: 1 })), onRemote('docs', CACHE)]),
+        ticket('S3-705', [inRepo('utils', branch('feature/S3-705', { state: 'ahead', ahead: 1 }))]),
+        ticket('S3-9', [inRepo('jdbc', branch('feature/S3-9', { state: 'ahead', ahead: 1 })), inRepo('core', branch('feature/S3-9'))]),
+      ]);
+      const page = await open();
+      await page.type('.filter input', 's3-70');
+      expect(page.all('[data-action]').map(textOf)).toEqual(['Fetch dei 2 mostrati', 'Pull dei 2 mostrati 0', 'Push dei 2 mostrati 2']);
+      await page.click(toolbar(page, 'push'));
+      expect(api.previews.at(-1)!.targets.map((t) => `${t.repo} ${t.ref}`)).toEqual([`core refs/heads/${CACHE}`, 'utils refs/heads/feature/S3-705']);
+      expect(textOf(page.all('[role=dialog] h1')[0])).toBe('Push · 2 ticket mostrati');
+      await page.click(page.byText('[role=dialog] button', 'Chiudi'));
+      await page.click(toolbar(page, 'fetch'));
+      expect(api.runs.at(-1)!.targets.map((t) => t.repo)).toEqual(['core', 'docs', 'utils']);
+      await page.click(page.byText('[role=dialog] button', 'Chiudi'));
+      // Nulla da ricevere tra quelli mostrati: un elenco vuoto varrebbe per tutto il workspace.
+      expect((toolbar(page, 'pull') as HTMLButtonElement).disabled).toBe(true);
+      await page.type('.filter input', 's3-9');
+      expect(textOf(toolbar(page, 'push'))).toBe('Push di 1 mostrato 1');
+    });
+
+    it('tolto il segno "concluso", finché il branch non si rilegge non si afferma nulla', async () => {
+      const sha = SHA;
+      api.list[0]!.done = { '/progetti/w1/core': { 'refs/heads/hotfix/S3-690': sha } };
+      // Così lo manda il server quando è segnato: senza cercare il commit simile.
+      api.ticketsBy.set('w1', [ticket('S3-690', [inRepo('core', branch('hotfix/S3-690', { gone: true, state: 'done', missing: 2 })), inRepo('utils', branch('hotfix/S3-690'))])]);
+      const page = await open();
+      const release = api.hold('tickets:w1');
+      await page.click(page.byText('button', 'Togli il segno'));
+      const note = () => textOf(branches(page, 'S3-690')[0]!.querySelector('.note'));
+      expect(note()).toContain('Cerco questi commit in develop');
+      expect(note()).not.toContain('non c’è traccia');
+      api.ticketsBy.set('w1', [ticket('S3-690', [inRepo('core', branch('hotfix/S3-690', { gone: true, state: 'check', missing: 2, hint: 'c'.repeat(40) }))])]);
+      release();
+      await vi.waitFor(async () => { await page.settle(); expect(note()).toContain('cccccccc'); }, 4_000);
     });
 
     it('un nome di branch ostile resta testo', async () => {

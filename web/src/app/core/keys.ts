@@ -1,6 +1,20 @@
 const MAC = /Mac/.test(navigator.platform);
+const main = (key: string) => (MAC ? `⌘${key}` : `Ctrl ${key}`);
+const alt = (key: string) => (MAC ? `⌥${key}` : `Alt ${key}`);
 
 /** Scorciatoie come si leggono sulla tastiera in uso. */
-export const KEYS = {
-  search: MAC ? '⌘T' : 'Ctrl T',
-};
+export const KEYS = { search: main('T') };
+
+/**
+ * Tutte le scorciatoie, con le alternative per quando il browser si tiene la prima: l'elenco che si mostra all'utente.
+ * A riconoscerle è shell/shortcuts.ts.
+ */
+export const SHORTCUTS: readonly { what: string; keys: readonly string[] }[] = [
+  { what: 'Cerca un repository o un branch', keys: [KEYS.search] },
+  { what: 'Chiudi la tab aperta', keys: [main('W'), alt('W')] },
+  { what: 'Tab precedente o successiva', keys: [alt('← →')] },
+  { what: 'Sposta la tab aperta', keys: [MAC ? '⌥⇧← →' : 'Alt Maiusc ← →'] },
+  { what: 'Passa a un workspace', keys: [main('1…9'), alt('1…9')] },
+  { what: 'Riga precedente o successiva di un elenco', keys: ['↑ ↓'] },
+  { what: 'Chiudi una finestra o un suggerimento', keys: ['Esc'] },
+];

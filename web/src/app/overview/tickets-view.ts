@@ -14,6 +14,8 @@ export interface BranchRow {
   push: PushKind;
   /** Segnato concluso dall'utente: si può ripensarci. */
   marked: boolean;
+  /** Il segno è appena stato tolto: se in integrazione c'è un commit simile lo dirà la prossima lettura dei ticket. */
+  searching: boolean;
   label: string;
 }
 
@@ -101,7 +103,7 @@ export function ticketCards(tickets: readonly Ticket[], { repos, status, done }:
     const late = branch.late ? `${branch.late} dietro` : '';
     return {
       key: `${id}:${read.ref}`, repo, name, place, open: linked?.id ?? id, worktree: linked !== undefined, branch, branchName, remoteOnly, state, missing, late, integration: into,
-      push: remoteOnly || status.get(id)?.hasRemote === false ? null : pushOf(branch, integration), marked,
+      push: remoteOnly || status.get(id)?.hasRemote === false ? null : pushOf(branch, integration), marked, searching: undecided && !marked && read.state === 'done',
       label: [`Apri ${name}${place ? ` in ${place}` : ''}`, branchName, stateText(state), missing, late].filter(Boolean).join(', '),
     };
   };

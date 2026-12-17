@@ -45,6 +45,19 @@ const preview = async (page) => {
   await page.click('[data-action=push]');
   await page.until(() => document.querySelector('.dialog [data-row]'));
 };
+/** La finestra ignora i comandi dati appena cambia ciò che mostra: aspetta come farebbe chi legge. */
+const read = (page) => page.evaluate(() => new Promise((ok) => setTimeout(ok, 600)));
+const push = async (page) => {
+  await preview(page);
+  await read(page);
+  await page.click('.dialog-foot .primary');
+};
+const pushed = async (page) => {
+  await push(page);
+  await page.until(() => document.querySelector('.dialog .result.bad') && /Riprova/.test(document.querySelector('.dialog-foot').textContent));
+};
+const filtered = (view, text) => async (page) => { await overview(view)(page); await page.type('.filter input', text); await page.until(() => /mostrat/.test(document.querySelector('[data-action=push]').textContent)); };
+const unfiltered = (page) => page.type('.filter input', '');
 const main = async (page) => {
   await home(page);
   for (const name of ['feature/PIA-704', ...TABS.slice(0, 2)]) await page.click(row(name));
@@ -100,7 +113,21 @@ const SCENES = [
   { name: 'push-preview', run: preview },
   { name: 'push-preview-dark', dark: true, run: preview },
   { name: 'push-preview-small', size: SMALL, run: preview },
-  { name: 'pull-preview', run: async (page) => { await overview(2)(page); await page.click('[data-action=pull]'); await page.until(() => document.querySelector('.dialog .fold')); await page.click('.dialog .fold'); } },
+  { name: 'pull-preview', run: async (page) => { await overview(2)(page); await page.click('[data-action=pull]'); await page.until(() => document.querySelector('.dialog .fold')); await read(page); await page.click('.dialog .fold'); } },
+  // Una riga scelta in una parte richiusa: lo dice il suo titolo.
+  { name: 'pull-folded', run: async (page) => {
+    await overview(2)(page);
+    await page.click('[data-action=pull]');
+    await page.until(() => document.querySelector('.dialog .fold'));
+    await read(page);
+    await page.click('.dialog .fold');
+    await page.click('.dialog .idle li input');
+    await page.click('.dialog .fold');
+  } },
+  { name: 'filter-tickets', run: filtered(2, 'PIA-7'), after: unfiltered },
+  { name: 'filter-repositories-small', size: SMALL, dark: true, run: filtered(1, 'modulo'), after: unfiltered },
+  { name: 'shortcuts', run: async (page) => { await overview(2)(page); await page.click('button[aria-label="Scorciatoie da tastiera"]'); await page.until(() => document.querySelector('.dialog dl')); } },
+  { name: 'shortcuts-dark', size: SMALL, dark: true, run: async (page) => { await overview(2)(page); await page.click('button[aria-label="Scorciatoie da tastiera"]'); await page.until(() => document.querySelector('.dialog dl')); } },
   { name: 'loading', hold: '*/api/repos*', run: (page) => page.until(() => document.querySelector('#repositories .bone')) },
   { name: 'start-failed', block: '*/api/workspaces*', run: (page) => page.until(() => document.querySelector('.message .button')) },
   { name: 'many-tabs-small', size: SMALL, run: async (page) => { await home(page); for (const name of TABS) await page.click(row(name)); await page.click('[role=tab][aria-label^="piattaforma-jdbc"]'); } },
@@ -153,17 +180,31 @@ const SCENES = [
     await page.until(() => document.querySelector('.menu'));
   }, after: (page) => page.evaluate(extraWorkspaces, []) },
   { name: 'fetch-running', run: async (page) => { await overview(2)(page); await page.click('[data-action=fetch]'); await page.until(() => document.querySelectorAll('.dialog .ok').length > 15); } },
-  { name: 'push-running', fresh: true, run: async (page) => { await preview(page); await page.click('.dialog-foot .primary'); await page.until(() => document.querySelectorAll('.dialog .ok').length > 3 && document.querySelector('.dialog .result.bad')); } },
-  { name: 'push-results', fresh: true, run: async (page) => {
-    await preview(page);
-    await page.click('.dialog-foot .primary');
-    await page.until(() => document.querySelector('.dialog .result.bad') && document.querySelector('.dialog-foot .primary'));
+  { name: 'push-running', fresh: true, run: async (page) => { await push(page); await page.until(() => document.querySelectorAll('.dialog .ok').length > 3 && document.querySelector('.dialog .result.bad')); } },
+  { name: 'push-results', fresh: true, run: pushed },
+  // La pagina si ricarica durante il push: l'esito vero si ritrova nella barra in basso.
+  { name: 'push-reloaded', fresh: true, run: async (page) => {
+    await push(page);
+    await page.until(() => document.querySelectorAll('.dialog .ok').length > 3);
+    await page.reload();
+    await page.until(() => /non riuscito/.test(document.querySelector('app-status-bar .run')?.textContent));
+  } },
+  // Come se il server fosse ripartito: dell'operazione non sa più nulla.
+  { name: 'push-unknown', fresh: true, run: async (page) => {
+    await push(page);
+    await page.until(() => document.querySelectorAll('.dialog .ok').length > 3);
+    await page.evaluate(() => { const key = 'gitworkspaces-runs'; sessionStorage.setItem(key, JSON.stringify(JSON.parse(sessionStorage.getItem(key)).map((run) => ({ ...run, job: 'dimenticato' })))); });
+    await page.reload();
+    await page.until(() => [...document.querySelectorAll('app-status-bar .run button')].some((b) => /esito non noto/.test(b.textContent)));
+    await page.until(() => document.querySelector('[data-ticket]') && document.querySelector('[data-action=push]:enabled'));
+    await page.click('app-status-bar .run + .run button');
+    await page.until(() => document.querySelector('.dialog [data-row]'));
   } },
   // La finestra si chiude, il push continua e si vede nella barra in basso.
   { name: 'push-background', fresh: true, run: async (page) => {
-    await preview(page);
-    await page.click('.dialog-foot .primary');
+    await push(page);
     await page.until(() => document.querySelectorAll('.dialog .ok').length > 3);
+    await read(page);
     await page.click('.dialog button[aria-label="Chiudi la finestra"]');
     await page.until(() => document.querySelector('app-status-bar .run'));
   } },
@@ -322,6 +363,7 @@ async function openPage(browser, { guest, dark, hover, hold, block, script, size
     problems, evaluate, until, press, hold: holdBack,
     goto: (url) => send('Page.navigate', { url }),
     has: (selector) => evaluate((s) => document.querySelector(s) !== null, selector),
+    reload: () => send('Page.reload'),
     async hover(selector) { await mouse('mouseMoved', await point(selector)); },
     async click(selector) {
       const at = await point(selector);

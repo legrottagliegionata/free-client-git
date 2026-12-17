@@ -44,6 +44,8 @@ export class Hint {
   private shown: OverlayRef | null = null;
   private panel: HintPanel | null = null;
   private openedAt = 0;
+  /** Aperto dal fuoco da tastiera: solo allora chi preme Esc lo fa per il suggerimento, e non per ciò che sta sotto. */
+  private byKeyboard = false;
   private activatedAt = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -59,7 +61,7 @@ export class Hint {
   /** Un momento di attesa, perché il puntatore possa passare sul suggerimento. */
   protected leave(): void { this.after(CLOSE_MS, () => this.close()); }
   protected focused(event: FocusEvent): void {
-    if (Date.now() - this.activatedAt > ACTIVATED_MS && (event.target as HTMLElement).matches(':focus-visible')) this.open();
+    if (Date.now() - this.activatedAt > ACTIVATED_MS && (event.target as HTMLElement).matches(':focus-visible')) this.open(true);
   }
   protected activated(): void {
     this.activatedAt = Date.now();
@@ -75,11 +77,13 @@ export class Hint {
     this.panel = null;
   }
 
-  /** In cattura: un dialogo aperto sotto il suggerimento si chiude solo con l'Esc successivo. */
+  /** In cattura: con il suggerimento aperto da tastiera un dialogo lì sotto si chiude solo con l'Esc successivo. */
   private readonly escape = (event: KeyboardEvent): void => {
     if (event.key !== 'Escape') return;
-    event.preventDefault();
-    event.stopPropagation();
+    if (this.byKeyboard) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
     this.close();
   };
 
@@ -101,9 +105,10 @@ export class Hint {
     this.timer = setTimeout(then, ms);
   }
 
-  private open(): void {
+  private open(byKeyboard = false): void {
     clearTimeout(this.timer);
     if (this.shown || !this.appHint()) return;
+    this.byKeyboard = byKeyboard;
     const positionStrategy = this.overlay.position().flexibleConnectedTo(this.element).withPush(true).withViewportMargin(8)
       .withPositions(this.hintSide() === 'right' ? right : below);
     const shown = this.shown = this.overlay.create({ positionStrategy, scrollStrategy: this.overlay.scrollStrategies.close() });

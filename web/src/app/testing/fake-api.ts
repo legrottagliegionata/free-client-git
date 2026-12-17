@@ -83,6 +83,8 @@ export class FakeApi implements Shape {
   runs: { action: GroupAction; targets: GroupTarget[] }[] = [];
   jobList: JobInfo[] = [];
   bodies = new Map<string, string>();
+  /** Dopo quanti esiti la risposta di groupRun si interrompe, mentre il lavoro continua. */
+  cutAfter: number | null = null;
   private cancels = new Map<string, () => void>();
   private gates = new Map<string, Promise<void>>();
   private listeners = new Set<{ push(event: ServerEvent): void; end(): void }>();
@@ -179,8 +181,8 @@ export class FakeApi implements Shape {
   async jobs(ws: string) { await this.enter(`jobs:${ws}`); return structuredClone(this.jobList); }
   async cancel(job: string) {
     await this.enter('cancel');
-    const cancelled = this.jobList.some((j) => j.id === job);
-    this.cancels.get(job)?.();
+    const cancelled = this.jobList.some((j) => j.id === job && j.ended === undefined);
+    if (cancelled) this.cancels.get(job)?.();
     return { cancelled };
   }
   async groupPreview(ws: string, action: GroupAction, targets: GroupTarget[], signal?: AbortSignal) {
@@ -199,15 +201,29 @@ export class FakeApi implements Shape {
       throw new ApiError('Indica la destinazione e l\'avviso mostrati nell\'anteprima', 400, 'invalid');
     }
     const id = `job-${this.runs.length}`;
-    this.jobList.push({ id, kind: `group-${action}`, repos: targets.map((t) => t.repo), started: Date.now() });
+    const job: JobInfo & { results: GroupResult[] } = { id, kind: `group-${action}`, repos: targets.map((t) => t.repo), started: Date.now(), targets, results: [] };
+    this.jobList.push(job);
     let stopped = false;
+    let wake = () => {};
     const stop = new Promise<void>((ok) => { this.cancels.set(id, () => { stopped = true; ok(); }); });
+    // Come sul server, il lavoro non dipende da chi ne legge la risposta.
+    const working = (async () => {
+      for (const target of structuredClone(targets)) {
+        await Promise.race([this.gates.get(`result:${target.repo}`), stop]);
+        job.results.push({ target, ...(stopped ? { ok: false, code: 'cancelled' as const, message: 'Operazione annullata' } : this.outcomes.get(target.repo) ?? { ok: true, message: 'Fatto' }) });
+        wake();
+      }
+      job.ended = Date.now();
+      wake();
+    })();
     yield { type: 'start', job: id };
-    for (const target of structuredClone(targets)) {
-      await Promise.race([this.gates.get(`result:${target.repo}`), stop]);
-      yield { target, ...(stopped ? { ok: false, code: 'cancelled' as const, message: 'Operazione annullata' } : this.outcomes.get(target.repo) ?? { ok: true, message: 'Fatto' }) };
+    for (let n = 0; ; n++) {
+      if (n === this.cutAfter) throw new ApiError('GitWorkspaces non risponde', 0);
+      while (job.results.length <= n && job.ended === undefined) await new Promise<void>((ok) => { wake = ok; });
+      if (job.results.length <= n) break;
+      yield structuredClone(job.results[n]!);
     }
-    this.jobList = this.jobList.filter((j) => j.id !== id);
+    await working;
   }
   // Come parseGroup e groupRepos sul server.
   private accept(ws: string, targets: GroupTarget[]): void {

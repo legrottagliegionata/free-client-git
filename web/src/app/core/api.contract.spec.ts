@@ -237,11 +237,14 @@ describe.each(['vero', 'finto'])('comportamenti condivisi: server %s', (kind) =>
     const running = (async () => { for await (const line of subject.groupRun('c1', 'push', [rows[0]!.target])) lines.push(line); })();
     await vi.waitFor(() => expect(lines).toEqual([{ type: 'start', job: expect.any(String) }]));
     const { job } = lines[0] as { job: string };
-    expect(await subject.jobs('c1')).toEqual([{ id: job, kind: 'group-push', repos: [id], started: expect.any(Number) }]);
+    const known = { id: job, kind: 'group-push', repos: [id], started: expect.any(Number), targets: [rows[0]!.target] };
+    expect(await subject.jobs('c1')).toEqual([{ ...known, results: [] }]);
     expect(await subject.cancel(job)).toEqual({ cancelled: true });
     await running;
     expect(lines[1]).toMatchObject({ target: rows[0]!.target, ok: false, code: 'cancelled' });
-    expect(await subject.jobs('c1')).toEqual([]);
+    // Finita, resta nell'elenco con gli stessi esiti: chi ha ricaricato la pagina li trova lì. Annullarla non ha più effetto.
+    expect(await subject.jobs('c1')).toEqual([{ ...known, results: [lines[1]], ended: expect.any(Number) }]);
+    expect(await subject.cancel(job)).toEqual({ cancelled: false });
   });
 
   it('lo stato dell\'interfaccia si unisce un workspace alla volta', async () => {

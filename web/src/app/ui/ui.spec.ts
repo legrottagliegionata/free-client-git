@@ -112,6 +112,18 @@ describe('componenti condivisi', () => {
     expect(find('.hint')).not.toBeNull();
   });
 
+  it('con il suggerimento aperto dal mouse un solo Esc lo chiude e arriva al resto della pagina', () => {
+    const seen = vi.fn();
+    document.body.addEventListener('keydown', seen);
+    find('button')!.dispatchEvent(new MouseEvent('mouseenter'));
+    vi.advanceTimersByTime(600);
+    expect(find('.hint')).not.toBeNull();
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(escape);
+    document.body.removeEventListener('keydown', seen);
+    expect([find('.hint'), seen.mock.calls.length, escape.defaultPrevented]).toEqual([null, 1, false]);
+  });
+
   it('Esc chiude prima il suggerimento e solo alla seconda volta arriva al resto della pagina', () => {
     const heard = vi.fn();
     document.body.addEventListener('keydown', heard);

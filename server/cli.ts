@@ -92,9 +92,8 @@ function closeOnSignal(close: () => Promise<void>): void {
 }
 
 async function fromTerminal(folder: string | undefined, port: number | undefined, open: boolean): Promise<void> {
-  const started = await launch({ build: BUILD_ID, folder, port, icon: false, webDir: WEB_DIR });
+  const started = await launch({ build: BUILD_ID, folder, port, icon: false, webDir: WEB_DIR, onServer: closeOnSignal });
   const { server } = started;
-  if (server) closeOnSignal(server.close);
   console.log(`GitWorkspaces è ${server ? '' : 'già '}attivo su http://127.0.0.1:${started.port}${server ? ' · Ctrl+C per chiudere' : ''}`);
   if (started.outdated) console.log(LATER);
   if (!open) console.log(`Apri entro un minuto: ${address(started)}`);
@@ -107,10 +106,9 @@ async function fromTerminal(folder: string | undefined, port: number | undefined
 }
 
 async function fromIcon(): Promise<void> {
-  const started = await launch({ build: BUILD_ID, icon: true, webDir: WEB_DIR });
+  const started = await launch({ build: BUILD_ID, icon: true, webDir: WEB_DIR, onServer: closeOnSignal });
   const { server } = started;
   if (server) {
-    closeOnSignal(server.close);
     setInterval(trimLog, TRIM_MS).unref();
     log(`avviato sulla porta ${started.port}`);
   }

@@ -1,5 +1,5 @@
 import { afterRenderEffect, Component, computed, DestroyRef, ElementRef, inject, viewChild } from '@angular/core';
-import type { GroupAction, GroupTarget, RepoId, RepoStatus } from '../../../../shared/api';
+import type { GroupAction, GroupTarget, RepoId, RepoInfo, RepoStatus } from '../../../../shared/api';
 import { pullsAlone, pushOf } from '../core/branch-state';
 import { ago, Clock } from '../core/clock';
 import { plural, titlesOf } from '../core/repos';
@@ -23,6 +23,17 @@ const NAMES: Record<GroupAction, { label: string; icon: IconName }> = {
   fetch: { label: 'Fetch', icon: 'sync' }, pull: { label: 'Pull', icon: 'down' }, push: { label: 'Push', icon: 'up' },
 };
 
+interface Reach {
+  count: number;
+  /** Ciò che il pulsante aggiunge al numero, senza la vocale finale: " mostrat". */
+  suffix: string;
+  nouns: [string, string];
+  /** Nome dell'unico elemento. */
+  name: string | null;
+  targets: Record<GroupAction, GroupTarget[]>;
+  pulls: number | null; pushes: number | null;
+}
+
 /** Panoramica del workspace: lo stato di tutti i repository, per repository o per ticket, e le azioni su molti insieme. */
 @Component({
   selector: 'app-overview',
@@ -36,9 +47,9 @@ const NAMES: Record<GroupAction, { label: string; icon: IconName }> = {
       <span class="grow"></span>
       @if (chosen().size) {
         <p class="chosen"><span role="status">{{ chosenText() }}</span><button type="button" class="button bare small" aria-label="Deseleziona tutti" appHint="Deseleziona tutti" (click)="select(none)"><app-icon class="small" name="x" /></button></p>
-      } @else if (fetched(); as text) { <p class="fetched" [appHint]="text.about"><span>{{ text.shown }}</span><span class="unseen">{{ text.about }}</span></p> }
+      } @else if (!reach() && fetched(); as text) { <p class="fetched" [appHint]="text.about"><span>{{ text.shown }}</span><span class="unseen">{{ text.about }}</span></p> }
       @for (action of actions(); track action.key) {
-        <button type="button" class="button" [class.primary]="action.key === 'push'" [attr.data-action]="action.key" [disabled]="!store.loaded() || !store.repos().length" [attr.aria-label]="action.about" [appHint]="action.about" (click)="run(action.key)">
+        <button type="button" class="button" [class.primary]="action.key === 'push'" [attr.data-action]="action.key" [disabled]="action.disabled" [attr.aria-label]="action.about" [appHint]="action.about" (click)="run(action.key)">
           <app-icon [name]="action.icon" />{{ action.label }}
           @if (action.key !== 'fetch') { <span class="number" [class.unknown]="action.count === null">{{ action.count }}</span> }
         </button>
@@ -162,27 +173,59 @@ export class Overview {
     return { shown: `Fetch più vecchio ${oldest}`, about: `Il più vecchio è di ${namesWhere((s) => when(s) === oldest).list}` };
   });
 
+  /**
+   * Su che cosa agiscono i pulsanti: i repository scelti, altrimenti ciò che il filtro lascia vedere, altrimenti tutto (null).
+   * Mai più di ciò che si vede: un filtro nasconde righe, e chi preme Push si aspetta che valga per le altre.
+   */
+  protected readonly reach = computed<Reach | null>(() => {
+    const chosen = this.chosen();
+    if (chosen.size) return this.reachOf(this.store.repos().filter((r) => chosen.has(r.id)), '', ['repository selezionato', 'repository selezionati']);
+    if (this.store.find().trim() === '') return null;
+    if (!this.byTicket()) return this.reachOf(this.found(), ' mostrat', ['repository mostrato', 'repository mostrati']);
+    const cards = this.shown();
+    const all = (action: GroupAction) => cards.flatMap((card) => card[action]);
+    return {
+      count: cards.length, suffix: ' mostrat', nouns: ['ticket mostrato', 'ticket mostrati'], name: cards.length === 1 ? cards[0]!.name : null,
+      targets: { fetch: [...new Map(all('fetch').map((t) => [t.repo, t])).values()], pull: all('pull'), push: all('push') },
+      pulls: !this.cards() || cards.some((c) => c.pulls === null) ? null : cards.reduce((sum, c) => sum + c.pulls!, 0),
+      pushes: this.cards() && cards.reduce((sum, c) => sum + c.pushes, 0),
+    };
+  });
+  private reachOf(repos: readonly RepoInfo[], suffix: string, nouns: [string, string]): Reach {
+    const targets = repos.map((r): GroupTarget => ({ repo: r.id, ref: null, sha: null }));
+    return {
+      count: repos.length, suffix, nouns, name: repos.length === 1 ? repos[0]!.name : null, targets: { fetch: targets, pull: targets, push: targets },
+      pulls: this.pullsIn(repos), pushes: this.pushesIn(repos),
+    };
+  }
+
   // Quanti branch l'anteprima selezionerebbe da sola: null finché non si può dire.
-  private readonly pulls = computed(() => {
-    const [chosen, status] = [this.chosen(), this.store.status()];
-    const repos = this.store.repos().filter((r) => !chosen.size || chosen.has(r.id));
+  private pullsIn(repos: readonly RepoInfo[]): number | null {
+    const status = this.store.status();
     if (!this.store.loaded() || repos.some((r) => !status.has(r.id))) return null;
     return repos.filter((r) => pullsAlone(status.get(r.id)!)).length;
-  });
-  private readonly pushes = computed(() => {
-    const [chosen, status, index] = [this.chosen(), this.store.status(), this.index()];
-    const repos = this.store.repos();
-    if (!index || repos.some((r) => (!chosen.size || chosen.has(r.id)) && !status.has(r.id))) return null;
-    const current = new Set(repos.filter((r) => chosen.has(r.id)).map((r) => `${r.main ?? r.id}:refs/heads/${status.get(r.id)!.branch}`));
-    return [...index].filter(([key, branch]) => (!chosen.size || current.has(key)) && pushOf(branch, status.get(key.slice(0, key.indexOf(':')))?.integration ?? null) === 'ready').length;
-  });
+  }
+  /** Da una riga si invia il branch corrente, da tutto il workspace ogni branch. */
+  private pushesIn(repos: readonly RepoInfo[] | null): number | null {
+    const [status, index] = [this.store.status(), this.index()];
+    if (!index || (repos ?? this.store.repos()).some((r) => !status.has(r.id))) return null;
+    const current = repos && new Set(repos.map((r) => `${r.main ?? r.id}:refs/heads/${status.get(r.id)!.branch}`));
+    return [...index].filter(([key, branch]) => (!current || current.has(key)) && pushOf(branch, status.get(key.slice(0, key.indexOf(':')))?.integration ?? null) === 'ready').length;
+  }
   protected readonly actions = computed(() => {
-    const count = this.chosen().size;
-    const where = count === 0 ? 'di tutto il workspace' : count === 1 ? 'del repository selezionato' : `dei ${count} repository selezionati`;
+    const reach = this.reach();
+    const one = reach?.count === 1;
+    const short = !reach ? '' : one ? ` di 1${reach.suffix && `${reach.suffix}o`}` : ` dei ${reach.count}${reach.suffix && `${reach.suffix}i`}`;
+    const where = !reach ? 'di tutto il workspace' : one ? `del ${reach.nouns[0]}` : `dei ${reach.count} ${reach.nouns[1]}`;
+    const counts = { fetch: null, pull: reach ? reach.pulls : this.pullsIn(this.store.repos()), push: reach ? reach.pushes : this.pushesIn(null) };
     return (['fetch', 'pull', 'push'] as const).map((key) => {
-      const ready = key === 'pull' ? this.pulls() : key === 'push' ? this.pushes() : null;
       const { label, icon } = NAMES[key];
-      return { key, icon, label: count ? `${label} ${count === 1 ? 'di 1' : `dei ${count}`}` : label, count: ready, about: `${label} ${where}${ready === null ? '' : `: ${plural(ready, 'branch', 'branch')}`}` };
+      const count = counts[key];
+      return {
+        key, icon, label: label + short, count, about: `${label} ${where}${count === null ? '' : `: ${plural(count, 'branch', 'branch')}`}`,
+        // Un elenco vuoto varrebbe per tutto il workspace.
+        disabled: !this.store.loaded() || !this.store.repos().length || reach?.targets[key].length === 0,
+      };
     });
   });
 
@@ -198,8 +241,8 @@ export class Overview {
   protected select(repos: ReadonlySet<RepoId>): void { this.memory.select(this.ws(), repos); }
 
   protected run(action: GroupAction): void {
-    const chosen = this.store.repos().filter((r) => this.chosen().has(r.id));
-    const targets = chosen.map((r): GroupTarget => ({ repo: r.id, ref: null, sha: null }));
-    this.groups.open(action, targets, !chosen.length ? 'tutto il workspace' : chosen.length === 1 ? chosen[0]!.name : `${chosen.length} repository selezionati`);
+    const reach = this.reach();
+    if (reach && !reach.targets[action].length) return;
+    this.groups.open(action, reach?.targets[action] ?? [], !reach ? 'tutto il workspace' : reach.name ?? `${reach.count} ${reach.nouns[1]}`, () => document.querySelector(`[data-action=${action}]:enabled`));
   }
 }
