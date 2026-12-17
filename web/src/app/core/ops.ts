@@ -85,7 +85,7 @@ export class Ops {
     inject(DestroyRef).onDestroy(() => { this.gone = true; clearTimeout(this.timer); });
     // Chi torna su una tab trova l'output di adesso, non quello dell'ultimo giro.
     effect(() => { if (this.list().some((run) => run.lost() && !run.ended() && this.isOpen(run))) untracked(() => void this.look()); });
-    effect(() => { const seen = this.runs.seen(); if (seen) untracked(() => this.accept(seen.jobs, seen.asked)); });
+    effect(() => { const seen = this.runs.seen(); if (seen) untracked(() => this.accept(seen.jobs, (run) => seen.asked > run.lostAt)); });
   }
 
   /** Quella che impedisce di cominciarne un'altra nello stesso repository. */
@@ -200,11 +200,11 @@ export class Ops {
     if (this.looking) return;
     this.looking = true;
     clearTimeout(this.timer);
-    const asked = Date.now();
+    const about = this.list().filter((run) => run.lost() && !run.ended());
     try {
-      const workspaces = [...new Set(this.list().filter((run) => run.lost() && !run.ended()).map((run) => run.ws))];
+      const workspaces = [...new Set(about.map((run) => run.ws))];
       const jobs = (await Promise.all(workspaces.map(async (ws) => (await this.jobsOf(ws)).map((info) => ({ ws, info }))))).flat();
-      if (!this.gone) this.accept(jobs, asked);
+      if (!this.gone) this.accept(jobs, (run) => about.includes(run));
     } catch { /* se il server non risponde lo dice già l'avviso di connessione */ } finally { this.looking = false; }
     this.later();
   }
@@ -220,13 +220,13 @@ export class Ops {
     if (!this.gone && this.list().some((run) => run.lost() && !run.ended())) this.timer = setTimeout(() => void this.look(), LOOK_MS);
   }
 
-  private accept(jobs: readonly { ws: string; info: JobInfo }[], asked: number): void {
+  private accept(jobs: readonly { ws: string; info: JobInfo }[], asked: (run: OpRun) => boolean): void {
     this.recover(jobs.filter(({ info }) => info.targets === undefined), new Set(this.store.workspaces().map((w) => w.id)));
     for (const run of this.list()) {
       if (!run.lost() || run.ended()) continue;
       const info = jobs.find((job) => job.info.id === run.job())?.info;
-      // Un elenco chiesto prima di perderne la risposta può essere più vecchio di lei: che non ci sia non vuol dire nulla.
-      if (info || asked >= run.lostAt) this.update(run, info);
+      // Se l'elenco non l'ha chiesto per lei, o è di prima che se ne perdesse la risposta, che non ci sia non vuol dire nulla.
+      if (info || asked(run)) this.update(run, info);
     }
     this.later();
   }
