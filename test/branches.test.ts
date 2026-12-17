@@ -559,6 +559,21 @@ describe('letture durante modifiche', () => {
       }
     });
 
+    it('anche nei worktree di un repository bare, con gli oggetti presi da un percorso relativo', async () => {
+      const r = await withMerges();
+      const bare = join(r.path, '..', 'nudo.git');
+      r.git('clone', '-q', '--bare', '--shared', r.path, bare);
+      writeFileSync(join(bare, 'objects', 'info', 'alternates'), '../../work/.git/objects\n');
+      r.git('-C', bare, 'config', 'remote.origin.url', r.remote!);
+      r.git('-C', bare, 'fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*');
+      const path = join(r.path, '..', 'dal-nudo');
+      r.git('-C', bare, 'worktree', 'add', '-q', path, 'feature/m');
+      const before = statSync(join(bare, 'objects')).mtimeMs;
+      expect((await readBranches(path, workspace())).find((b) => b.ref === 'refs/heads/feature/m')!.missing).toBe(2);
+      expect(statSync(join(bare, 'objects')).mtimeMs).toBe(before);
+      rmSync(join(configDir(), 'missing.json'));
+    });
+
     it('se la lettura non riesce la cartella temporanea si toglie lo stesso, e ciò che lascia un server ucciso si toglie al prossimo avvio', async () => {
       const r = await withMerges();
       const original = vi.mocked(git).getMockImplementation()!;
