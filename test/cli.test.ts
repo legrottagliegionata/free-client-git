@@ -402,6 +402,22 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
     await until(() => inGroup(group).length === 0, 20_000);
   }, 40_000);
 
+  it('se il server cade durante un fetch automatico, git ha il tempo di togliere i suoi file di blocco', async () => {
+    const entry = join(base, 'dist', 'caduta-fetch.js');
+    const note = join(base, `fetch-${Date.now()}`);
+    await build({
+      absWorkingDir: root, outfile: entry, bundle: true, format: 'esm', platform: 'node', target: 'node22', logLevel: 'error',
+      stdin: { resolveDir: root, loader: 'ts', contents: `import { git } from './server/git/run';\nvoid git(process.argv[2]!, ['-c', 'alias.lento=!' + process.argv[3], 'lento'], { mode: 'write', unattended: true });\nprocess.on('SIGUSR2', () => { throw new Error('caduta'); });` },
+    });
+    const script = `${note}.sh`;
+    writeFileSync(script, `#!/bin/sh\ntrap 'sleep 0.3; rm -f "${note}.lock"; exit 1' INT TERM\n: > '${note}.lock'\ni=0; while [ $i -lt 200 ]; do i=$((i+1)); sleep 0.1; done\n`, { mode: 0o755 });
+    const run = start([await slowRepo(), script], {}, entry);
+    await until(() => existsSync(`${note}.lock`));
+    run.child.kill('SIGUSR2');
+    expect(await run.code).not.toBe(0);
+    await until(() => !existsSync(`${note}.lock`), 5_000);
+  }, 30_000);
+
   it('dopo un aggiornamento la versione nuova prende il posto di quella attiva, sulla stessa porta e con lo stesso token', async () => {
     const old = start(['--port', String(await freePort())]);
     const { port, pid } = await until(running);

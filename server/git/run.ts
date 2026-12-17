@@ -163,19 +163,18 @@ const stopping = new Map<AbortSignal, Set<() => void>>();
 /** Non aspetta più gli hook dei comandi già interrotti con questo segnale. */
 export function stopNow(signal: AbortSignal): void { for (const kill of stopping.get(signal) ?? []) kill(); }
 
-/** I gruppi di processi in corso; vero se possono avere degli hook. */
-const alive = new Map<number, boolean>();
-// Git sta in un gruppo di processi a parte, che non finisce con il server. Se il server cade o esce senza aspettare, chi può avere degli
-// hook riceve lo stesso trattamento da un piccolo processo a sé: qui non si può più aspettare. Solo un server chiuso di forza non può farlo.
+const alive = new Set<number>();
+// Git sta in un gruppo di processi a parte, che non finisce con il server. Se il server cade o esce senza aspettare, un piccolo processo
+// a sé dà a tutti gli stessi tempi: agli hook per rimettere a posto, a git per togliere i suoi file di blocco. Qui non si può più
+// aspettare. Solo un server chiuso di forza non può farlo.
 const REAPER = `const [ask, insist, ...pids] = process.argv.slice(1).map(Number); const start = Date.now(); let step = 0;
 const send = (s) => { for (const p of pids) try { process.kill(-p, s); } catch {} };
 setInterval(() => { const ms = Date.now() - start; const left = pids.some((p) => { try { process.kill(-p, 0); return true; } catch { return false; } });
   if (!left || ms > ask + insist + 2000) process.exit(); if (step === 0 && ms > ask) { step = 1; send('SIGTERM'); } if (ms > ask + insist) send('SIGKILL'); }, 100);`;
 process.on('exit', () => {
-  const gentle: number[] = [];
-  for (const [pid, hooks] of alive) { signalTree(pid, hooks ? 'SIGINT' : 'SIGKILL'); if (hooks) gentle.push(pid); }
-  if (!gentle.length || IS_WINDOWS) return;
-  try { spawn(process.execPath, ['-e', REAPER, ...[stopTimes.ask, stopTimes.insist, ...gentle].map(String)], { detached: true, stdio: 'ignore', cwd: tmpdir() }).unref(); } catch { for (const pid of gentle) signalTree(pid, 'SIGKILL'); }
+  for (const pid of alive) signalTree(pid, 'SIGINT');
+  if (!alive.size || IS_WINDOWS) return;
+  try { spawn(process.execPath, ['-e', REAPER, ...[stopTimes.ask, stopTimes.insist, ...alive].map(String)], { detached: true, stdio: 'ignore', cwd: tmpdir() }).unref(); } catch { for (const pid of alive) signalTree(pid, 'SIGKILL'); }
 });
 
 export function git(cwd: string, args: string[], opts: GitOptions & { raw: true }): Promise<Buffer>;
@@ -202,7 +201,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       const pid = child.pid;
       // Un'operazione che nessuno ha chiesto, come il fetch automatico, non ha modifiche dell'utente da rimettere: non fa aspettare chi viene dopo.
       const hooks = mode === 'write' && !opts.unattended;
-      if (pid !== undefined) alive.set(pid, hooks);
+      if (pid !== undefined) alive.add(pid);
       const out = new StringDecoder('utf8');
       const err = new StringDecoder('utf8');
       let stdout = '';
