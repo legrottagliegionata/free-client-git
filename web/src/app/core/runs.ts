@@ -2,6 +2,7 @@ import { computed, DestroyRef, effect, inject, Service, signal, untracked } from
 import type { GroupAction, GroupResult, GroupRow, GroupTarget, JobInfo } from '../../../../shared/api';
 import { Api, ApiError } from './api';
 import { StartedJobs } from './started';
+import { Streams } from './streams';
 import { Store } from './store';
 
 const LOOK_MS = 2_000;
@@ -22,6 +23,8 @@ export class GroupRun {
   readonly refused = signal<ApiError | null>(null);
   /** La risposta si è interrotta, o è di una pagina ricaricata: gli esiti si chiedono al server ogni tanto. */
   readonly lost = signal(false);
+  /** La si segue così per scelta, perché c'è altro da seguire dal vivo: non si è interrotto nulla. */
+  readonly aside = signal(false);
   /** Una finestra di dialogo la sta mostrando. */
   readonly shown = signal(false);
 
@@ -58,6 +61,7 @@ const rowOf = (target: GroupTarget): GroupRow => ({ target, commits: 0, selected
 export class Runs {
   private readonly api = inject(Api);
   private readonly store = inject(Store);
+  private readonly streams = inject(Streams);
   readonly mine = signal<readonly GroupRun[]>([]);
   readonly others = signal<readonly FoundJob[]>([]);
   /** L'ultimo elenco dei lavori letto dal server, di ogni tipo: chi segue le operazioni sui singoli repository parte da qui. */
@@ -140,11 +144,14 @@ export class Runs {
   }
 
   private async follow(run: GroupRun): Promise<void> {
+    const reading = new AbortController();
+    let release = () => {};
     try {
-      for await (const line of this.api.groupRun(run.ws, run.action, run.rows.map((row) => row.target))) {
+      for await (const line of this.api.groupRun(run.ws, run.action, run.rows.map((row) => row.target), reading.signal)) {
         if ('type' in line) {
           run.job.set(line.job);
           startedHere.add({ job: line.job, ws: run.ws, action: run.action, scope: run.scope, rows: [...run.rows] });
+          release = this.streams.hold({ close: () => { run.aside.set(true); reading.abort(); }, seen: () => run.shown() });
           if (run.cancelling()) void this.stop(run, line.job);
         } else run.add([line]);
       }
@@ -155,7 +162,7 @@ export class Runs {
       run.lost.set(true);
       // Senza l'identificativo non la si può ritrovare: se è partita, comparirà tra quelle in corso.
       if (run.job() === null) run.ended.set(true);
-    }
+    } finally { release(); }
   }
 
   cancel(run: GroupRun): void {

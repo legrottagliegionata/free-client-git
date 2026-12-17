@@ -4,6 +4,7 @@ import { Api, ApiError } from './api';
 import { Drafts } from './drafts';
 import { Runs } from './runs';
 import { StartedJobs } from './started';
+import { Streams } from './streams';
 import { Store } from './store';
 import { TerminalText } from './terminal';
 
@@ -66,6 +67,7 @@ export class Ops {
   private readonly store = inject(Store);
   private readonly drafts = inject(Drafts);
   private readonly runs = inject(Runs);
+  private readonly streams = inject(Streams);
   /** In corso, o finite e non ancora viste. */
   readonly list = signal<readonly OpRun[]>([]);
   /** L'ultimo successo, da leggere ad alta voce: per chi guarda è già scritto dove l'operazione è partita. */
@@ -77,6 +79,8 @@ export class Ops {
 
   constructor() {
     inject(DestroyRef).onDestroy(() => { this.gone = true; clearTimeout(this.timer); });
+    // Chi torna su una tab trova l'output di adesso, non quello dell'ultimo giro.
+    effect(() => { if (this.list().some((run) => run.lost() && !run.ended() && this.isOpen(run))) untracked(() => void this.look()); });
     effect(() => { const seen = this.runs.seen(); if (seen) untracked(() => this.accept(seen.jobs, seen.asked)); });
   }
 
@@ -112,12 +116,19 @@ export class Ops {
     this.runs.forgetJob(job);
   }
 
+  /** La sua tab è quella che si vede. */
+  private isOpen(run: OpRun): boolean { return this.store.active()?.id === run.ws && this.store.activeTab() === run.repo; }
+
   private async follow(run: OpRun, operation: Operation): Promise<void> {
     const text = new TerminalText();
+    const reading = new AbortController();
+    let release = () => {};
     try {
-      for await (const line of this.api.run(run.ws, run.repo, operation)) {
+      for await (const line of this.api.run(run.ws, run.repo, operation, reading.signal)) {
         if (line.type === 'start') {
           run.job.set(line.job);
+          // Quelle sull'indice durano poco, e il server non ne ricorda l'esito: la loro risposta si legge fino in fondo.
+          if (!INDEX_ONLY.includes(run.kind)) release = this.streams.hold({ close: () => reading.abort(), seen: () => this.isOpen(run) });
           if (!INDEX_ONLY.includes(run.kind)) started.add({ job: line.job, ws: run.ws, repo: run.repo, place: run.place, operation, at: run.started });
           if (run.cancelling()) void this.stop(run, line.job);
         } else if (line.type === 'output') { text.add(line.text); run.output.set(text.read()); } else {
@@ -130,7 +141,7 @@ export class Ops {
       const known = error instanceof ApiError ? error : new ApiError(error instanceof Error ? error.message : String(error), 0);
       // Il server ha risposto con un rifiuto: non è partito nulla.
       if (run.job() === null && known.status !== 0) { await this.finish(run, { ok: false, ...(known.code ? { code: known.code } : {}), message: known.message }); return; }
-    }
+    } finally { release(); }
     if (run.ended()) return;
     // Senza l'identificativo non la si può ritrovare.
     if (run.job() === null) { await this.finish(run, null); return; }
@@ -187,7 +198,7 @@ export class Ops {
     clearTimeout(this.timer);
     const asked = Date.now();
     try {
-      const workspaces = this.store.workspaces().map((w) => w.id);
+      const workspaces = [...new Set(this.list().filter((run) => run.lost() && !run.ended()).map((run) => run.ws))];
       const jobs = (await Promise.all(workspaces.map(async (ws) => (await this.api.jobs(ws)).map((info) => ({ ws, info }))))).flat();
       if (!this.gone) this.accept(jobs, asked);
     } catch { /* se il server non risponde lo dice già l'avviso di connessione */ } finally { this.looking = false; }

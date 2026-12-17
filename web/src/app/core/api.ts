@@ -100,14 +100,15 @@ export class Api {
   file(ws: string, repo: RepoId, path: string, signal?: AbortSignal): Promise<{ work: string }> { return this.json('GET', '/api/file', { query: { ws, repo, path }, signal }); }
   replaced(ws: string, repo: RepoId, ref: string, signal?: AbortSignal): Promise<Replaced> { return this.json('GET', '/api/replaced', { query: { ws, repo, ref }, signal }); }
 
-  run(ws: string, repo: RepoId, operation: Operation): AsyncIterable<JobLine> { return this.lines('POST', '/api/run', { body: { ws, repo, operation } }); }
+  /** signal: smette di leggere la risposta; l'operazione continua. */
+  run(ws: string, repo: RepoId, operation: Operation, signal?: AbortSignal): AsyncIterable<JobLine> { return this.lines('POST', '/api/run', { body: { ws, repo, operation }, signal }); }
   jobs(ws: string): Promise<JobInfo[]> { return this.json('GET', '/api/jobs', { query: { ws } }); }
   /** force: senza più aspettare gli hook che stanno finendo. */
   cancel(job: string, force = false): Promise<{ cancelled: boolean }> { return this.json('POST', '/api/cancel', { body: force ? { job, force } : { job } }); }
   groupPreview(ws: string, action: GroupAction, targets: GroupTarget[], signal?: AbortSignal): Promise<GroupRow[]> {
     return this.json('POST', '/api/group/preview', { body: { ws, action, targets }, signal });
   }
-  groupRun(ws: string, action: GroupAction, targets: GroupTarget[]): AsyncIterable<GroupLine> { return this.lines('POST', '/api/group/run', { body: { ws, action, targets } }); }
+  groupRun(ws: string, action: GroupAction, targets: GroupTarget[], signal?: AbortSignal): AsyncIterable<GroupLine> { return this.lines('POST', '/api/group/run', { body: { ws, action, targets }, signal }); }
 
   ui(): Promise<Record<string, unknown>> { return this.json('GET', '/api/ui'); }
   /** keepalive: la richiesta arriva al server anche se la finestra si sta chiudendo. */

@@ -19,6 +19,8 @@ export interface GitOptions {
   trace?: string;
   /** Parla con un remoto, quindi può restare fermo: occupa solo i posti riservati alla rete. */
   network?: boolean;
+  /** Può durare molto: un commit con i suoi hook, uno strumento di merge aperto. */
+  long?: boolean;
   /** Tempo massimo senza alcun output. */
   silentMs?: number;
   /** Nessuna richiesta di credenziali o passphrase, nemmeno in una finestra: se mancano, il comando fallisce. */
@@ -40,6 +42,8 @@ export class GitError extends Error {
 export class SilentError extends GitError {}
 
 const MAX_PROCESSES = 8;
+/** Comandi che possono durare minuti, per un hook o perché aspettano l'utente: hanno posti loro, così non li tolgono agli altri. */
+const MAX_LONG = 8;
 /** Operazioni di rete insieme, in tutto il server. */
 export const MAX_NETWORK = 4;
 const READ_TIMEOUT_MS = 30_000;
@@ -86,6 +90,7 @@ function createLimit(max: number): (signal?: AbortSignal) => Promise<() => void>
 }
 
 const acquire = createLimit(MAX_PROCESSES);
+const acquireLong = createLimit(MAX_LONG);
 // Preso prima del posto generale: i comandi di rete, che possono restare fermi, non occupano mai più di metà dei posti.
 const acquireNetwork = createLimit(MAX_NETWORK);
 
@@ -183,7 +188,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
   const releaseNetwork = opts.network ? await acquireNetwork(opts.signal) : null;
   let release: (() => void) | null = null;
   try {
-    release = await acquire(opts.signal);
+    release = await (opts.long ? acquireLong : acquire)(opts.signal);
     if (opts.signal?.aborted) throw cancelled();
     return await new Promise<string | Buffer>((resolve, reject) => {
       // Su macOS e Linux il gruppo di processi dedicato toglie il terminale a SSH e permette di chiudere anche gli hook.

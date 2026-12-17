@@ -235,7 +235,7 @@ export class GroupPanel {
     if (run?.unknown()) return run.job() === null ? 'La connessione si è interrotta prima di sapere se è partita.' : 'Il server non ne sa più nulla: riapri l’anteprima per vedere che cosa manca.';
     if (run?.ended()) return '';
     // Il nome della scheda serve solo se la risposta si è interrotta sotto gli occhi dell'utente.
-    if (run?.lost() && !('run' in this.request)) return 'La connessione si è interrotta: l’operazione continua, e gli esiti arrivano con qualche secondo di ritardo.';
+    if (run?.lost() && !run.aside() && !('run' in this.request)) return 'La connessione si è interrotta: l’operazione continua, e gli esiti arrivano con qualche secondo di ritardo.';
     if (run) return 'Puoi chiudere: continua da sola e la ritrovi nella barra in basso.';
     const warned = this.selected().filter((r) => r.warning !== null).length;
     return warned ? `${warned === 1 ? 'Compreso' : 'Compresi'} ${warned} con un avviso` : '';

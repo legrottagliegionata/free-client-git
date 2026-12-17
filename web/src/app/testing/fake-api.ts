@@ -207,7 +207,13 @@ export class FakeApi implements Shape {
     const name = ref.replace('refs/heads/', '');
     return structuredClone({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, previous: true, sha: 'a'.repeat(40), added: [], destination: `origin/${name}`, you: 'anna@example.com', ...this.replacedBy.get(ref), total: { added: 0, replaced: 0, lost: 0, unsent: 1, ...this.replacedBy.get(ref)?.total } });
   }
-  async *run(ws: string, repo: string, operation: Operation): AsyncGenerator<JobLine, void, undefined> {
+  /** Risposte di run e groupRun ancora aperte: ognuna occupa una connessione. */
+  open = 0;
+  private async until<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return work;
+    return Promise.race([work, new Promise<never>((_, no) => { const stop = () => no(new DOMException('Annullata', 'AbortError')); if (signal.aborted) stop(); else signal.addEventListener('abort', stop); })]);
+  }
+  async *run(ws: string, repo: string, operation: Operation, signal?: AbortSignal): AsyncGenerator<JobLine, void, undefined> {
     this.operations.push(structuredClone({ repo, operation }));
     await this.enter(`op:${operation.op}`);
     this.known(ws, repo);
@@ -224,10 +230,13 @@ export class FakeApi implements Shape {
       if (index) this.jobList = this.jobList.filter((j) => j !== job); else { job.ended = Date.now(); job.outcome = end; }
       return end;
     })();
-    yield { type: 'start', job: id };
-    if (output) yield { type: 'output', text: output };
-    if (this.cutRun) throw new ApiError('GitWorkspaces non risponde', 0);
-    yield { type: 'end', ...await working };
+    this.open++;
+    try {
+      yield { type: 'start', job: id };
+      if (output) yield { type: 'output', text: output };
+      if (this.cutRun) throw new ApiError('GitWorkspaces non risponde', 0);
+      yield { type: 'end', ...await this.until(working, signal) };
+    } finally { this.open--; }
   }
   async jobs(ws: string) { await this.enter(`jobs:${ws}`); return structuredClone(this.jobList); }
   /** Operazioni che si fermano solo di forza, come quelle con un hook che sta finendo. */
@@ -247,7 +256,7 @@ export class FakeApi implements Shape {
     const asked = (row: GroupRow) => targets.some((t) => t.repo === row.target.repo && (t.ref === null || t.ref === row.target.ref));
     return structuredClone(this.groupRows.filter((row) => !targets.length || asked(row)));
   }
-  async *groupRun(ws: string, action: GroupAction, targets: GroupTarget[]): AsyncGenerator<GroupLine, void, undefined> {
+  async *groupRun(ws: string, action: GroupAction, targets: GroupTarget[], signal?: AbortSignal): AsyncGenerator<GroupLine, void, undefined> {
     this.runs.push(structuredClone({ action, targets }));
     await this.enter(`run:${action}`);
     this.accept(ws, targets);
@@ -271,14 +280,17 @@ export class FakeApi implements Shape {
       job.ended = Date.now();
       wake();
     })();
+    this.open++;
+    try {
     yield { type: 'start', job: id };
     for (let n = 0; ; n++) {
       if (n === this.cutAfter) throw new ApiError('GitWorkspaces non risponde', 0);
-      while (job.results.length <= n && job.ended === undefined) await new Promise<void>((ok) => { wake = ok; });
+      while (job.results.length <= n && job.ended === undefined) await this.until(new Promise<void>((ok) => { wake = ok; }), signal);
       if (job.results.length <= n) break;
       yield structuredClone(job.results[n]!);
     }
     await working;
+    } finally { this.open--; }
   }
   // Come parseGroup e groupRepos sul server.
   private accept(ws: string, targets: GroupTarget[]): void {

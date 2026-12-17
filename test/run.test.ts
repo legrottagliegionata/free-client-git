@@ -43,6 +43,17 @@ describe('esecutore git', () => {
     expect(typeof (await git(repo.path, ['rev-parse', 'HEAD']))).toBe('string');
   });
 
+  it.skipIf(process.platform === 'win32')('commit lunghi e strumenti di merge aperti hanno posti loro: le letture ne trovano sempre uno', async () => {
+    const stop = new AbortController();
+    const long = Array.from({ length: 12 }, () => git(repo.path, ['-c', 'alias.s=!sleep 20', 's'], { mode: 'write', long: true, signal: stop.signal }).catch(() => {}));
+    await sleep(200);
+    const start = Date.now();
+    for (let i = 0; i < 5; i++) await git(repo.path, ['status']);
+    expect(Date.now() - start).toBeLessThan(1_000);
+    stop.abort();
+    await Promise.all(long);
+  });
+
   it('non avvia più di 8 processi insieme', async () => {
     const script = join(repo.path, '..', 'conta.sh');
     const log = join(repo.path, '..', 'conta.log');

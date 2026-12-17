@@ -10,7 +10,7 @@ describe('operazioni su un repository', () => {
   let api: FakeApi;
   let ops: Ops;
   const settle = async () => { for (let n = 0; n < 6; n++) { await new Promise((ok) => setTimeout(ok)); TestBed.tick(); } };
-  const until = (check: () => void) => vi.waitFor(async () => { await settle(); check(); }, 5_000);
+  const until = (check: () => void) => vi.waitFor(async () => { await settle(); check(); }, 4_000);
   /** Come una pagina appena aperta, o ricaricata: la memoria della scheda resta. */
   const load = async () => {
     TestBed.resetTestingModule();
@@ -172,5 +172,58 @@ describe('operazioni su un repository', () => {
     const staged = ops.start('w1', 'a', { op: 'stage', paths: ['x'] }, 'files')!;
     await until(() => expect(staged.busy()).toBe(false));
     expect([ops.at('w1', 'a', 'files'), ops.at('w1', 'a', 'commit')]).toEqual([null, failed]);
+  });
+
+  describe('molte operazioni lunghe insieme', () => {
+    const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    beforeEach(async () => {
+      api.list = [];
+      api.add(workspace('w1'), names.map((n) => repo(n)));
+      api.ends.set('commit', { output: 'controllo\n' });
+      await load();
+    });
+
+    it('resta aperta una risposta sola, quella della tab che si vede; le altre si seguono senza perdere output ed esito', async () => {
+      const store = TestBed.inject(Store);
+      store.openRepos(names);
+      const release = api.hold('end:commit');
+      const runs = names.map((name) => ops.start('w1', name, commit, 'commit')!);
+      await until(() => expect(runs.every((run) => run.job() !== null)).toBe(true));
+      await until(() => expect(api.open).toBe(1));
+      // Quella a cui si è tolta la risposta non sembra interrotta: è in corso, con ciò che ha scritto.
+      store.activate('h');
+      await until(() => expect(runs.map((run) => [run.ended(), run.output()])).toEqual(names.map(() => [false, 'controllo\n'])));
+      release();
+      await until(() => expect(runs.map((run) => run.outcome())).toEqual(names.map(() => ({ ok: true, message: 'Fatto' }))));
+      expect(api.open).toBe(0);
+    });
+
+    it('aprendo la tab di una che non ha più la risposta aperta, il suo output si legge subito', async () => {
+      const store = TestBed.inject(Store);
+      store.openRepos(['a', 'b']);
+      api.hold('end:commit');
+      const run = ops.start('w1', 'a', commit, 'commit')!;
+      await settle();
+      store.activate('b');
+      ops.start('w1', 'b', commit, 'commit');
+      await until(() => expect(api.open).toBe(1));
+      await settle();
+      api.jobList.find((j) => j.repos[0] === 'a')!.output = 'controllo\naltri controlli\n';
+      const before = Date.now();
+      store.activate('a');
+      await until(() => expect(run.output()).toContain('altri controlli'));
+      expect(Date.now() - before).toBeLessThan(1_000);
+    });
+
+    it('uno stage non perde mai la risposta: dura poco, e il server non ne ricorda l\'esito', async () => {
+      const stage = api.hold('end:stage');
+      const run = ops.start('w1', 'a', { op: 'stage', paths: ['x'] }, 'files')!;
+      await settle();
+      api.hold('end:commit');
+      for (const name of ['b', 'c', 'd']) ops.start('w1', name, commit, 'commit');
+      await settle();
+      stage();
+      await until(() => expect(run.outcome()).toEqual({ ok: true, message: 'Fatto' }));
+    });
   });
 });

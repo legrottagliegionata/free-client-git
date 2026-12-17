@@ -337,7 +337,7 @@ export async function commitOperation(ctx: Context, op: Extract<Operation, { op:
   let outcome: string | null = null;
   try {
     await git(repo.path, ['commit', ...(op.amend ? ['--amend'] : []), '--cleanup=whitespace', '-F', '-'], {
-      mode: 'write', input: op.message, signal: ctx.signal, onOutput: ctx.onOutput,
+      mode: 'write', long: true, input: op.message, signal: ctx.signal, onOutput: ctx.onOutput,
     });
   } catch (error) {
     if (!(error instanceof GitError)) throw error;

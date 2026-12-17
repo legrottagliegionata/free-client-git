@@ -189,7 +189,7 @@ export async function mergetoolOperation(ctx: Context): Promise<string> {
     return invalid('Nessuno strumento di merge configurato: imposta merge.tool (git config --global merge.tool "nome"), poi riprova');
   }
   let failure: GitError | null = null;
-  try { await git(path, ['mergetool', ...(configured ? [] : ['--gui']), '--no-prompt'], { mode: 'write', signal: ctx.signal, onOutput: ctx.onOutput }); } catch (error) {
+  try { await git(path, ['mergetool', ...(configured ? [] : ['--gui']), '--no-prompt'], { mode: 'write', long: true, signal: ctx.signal, onOutput: ctx.onOutput }); } catch (error) {
     if (!(error instanceof GitError) || error.code === 'cancelled') throw error;
     failure = error;
   }
