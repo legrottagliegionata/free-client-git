@@ -64,14 +64,14 @@ export async function shellEnvironment(shell = process.env.SHELL || userInfo().s
 }
 
 async function checkGit(): Promise<void> {
-  const advice = 'GitWorkspaces richiede git 2.35 o successivo: installalo da https://git-scm.com e riprova.';
+  const advice = 'GitWorkspaces richiede git 2.36 o successivo: installalo da https://git-scm.com e riprova.';
   let text: string;
   try { text = await git(homedir(), ['--version'], { timeoutMs: GIT_MS }); } catch (error) {
     if (error instanceof GitError) throw new LaunchError(`git non si trova o non si avvia. ${advice}`);
     throw error;
   }
   const [, major, minor] = /(\d+)\.(\d+)/.exec(text) ?? [];
-  if (Number(major) > 2 || (Number(major) === 2 && Number(minor) >= 35)) return;
+  if (Number(major) > 2 || (Number(major) === 2 && Number(minor) >= 36)) return;
   throw new LaunchError(`La versione di git installata è troppo vecchia (${text.trim().replace(/^git version /, '')}). ${advice}`);
 }
 

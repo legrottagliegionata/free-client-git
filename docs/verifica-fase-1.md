@@ -64,5 +64,5 @@ Con la sola tastiera: ricerca, apertura di un repository, stage di un file e di 
 - **Safari e Firefox**: solo Chrome.
 - **Lettori di schermo**: controllati nomi e ordine del fuoco, non l'ascolto con VoiceOver o altri.
 - **Node 22.22.3**, la versione minima: i test hanno usato Node 26; con Node 24 è stata provata solo la lettura di un workspace. Una versione più vecchia del minimo viene rifiutata con un messaggio chiaro.
-- **git 2.35**, la versione minima: usato solo git 2.54. Il controllo dei merge usa `--remerge-diff`, che risulta introdotto dopo, con la 2.36. Con un git a cui è stata tolta quell'opzione, un branch concluso che contiene un merge pulito di develop risulta ancora da integrare: un errore prudente, ma da decidere se alzare la versione minima.
+- **git 2.36**, la versione minima: usato solo git 2.54. Il minimo era 2.35, ma il controllo dei merge usa `--remerge-diff`, che secondo le note di rilascio di git arriva con la 2.36.0. Una versione più vecchia viene rifiutata all'avvio con un messaggio chiaro.
 - **Remoti veri**: fetch, pull e push attraverso la rete, con le credenziali dell'utente.

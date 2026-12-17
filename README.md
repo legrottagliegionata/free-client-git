@@ -7,7 +7,7 @@ Gira tutto sul tuo computer: un piccolo server, raggiungibile solo da lì, usa i
 ## Requisiti
 
 - Node 22.22.3 o successivo
-- git 2.35 o successivo
+- git 2.36 o successivo
 - Edge o Chrome per avere una finestra propria; altrimenti si apre nel browser predefinito
 
 ## Installazione

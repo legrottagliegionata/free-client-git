@@ -467,7 +467,7 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
 
   it.each([
     ['assente', null, 'git non si trova'],
-    ['precedente alla 2.35', 'git version 2.34.9', '2.34.9'],
+    ['precedente alla 2.36', 'git version 2.35.9', '2.35.9'],
   ])('git %s: messaggio chiaro e uscita 1', async (_, version, expected) => {
     const bin = join(home, '..', 'bin');
     mkdirSync(bin);
@@ -475,12 +475,12 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
     const run = start([], { PATH: bin });
     expect(await run.code).toBe(1);
     expect(run.err()).toContain(expected);
-    expect(run.err()).toContain('2.35');
+    expect(run.err()).toContain('git 2.36 o successivo');
     expect(run.err()).not.toContain('    at ');
     expect(lines(opened)).toEqual([]);
   });
 
-  it.each(['git version 2.35.0', 'git version 2.54.0 (Apple Git-157)', 'git version 3.0.1.windows.2'])('accetta %s', async (version) => {
+  it.each(['git version 2.36.0', 'git version 2.54.0 (Apple Git-157)', 'git version 3.0.1.windows.2'])('accetta %s', async (version) => {
     const bin = join(home, '..', 'bin');
     script(join(bin, 'git'), `echo "${version}"`);
     start(['--port', String(await freePort())], { PATH: bin });

@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Node `>=22.22.3`, git `>=2.35`. `dependencies` di `package.json` resta vuoto: tutto è compilato in `dist/`.
+- Node `>=22.22.3`, git `>=2.36`. `dependencies` di `package.json` resta vuoto: tutto è compilato in `dist/`.
 - `"private": true`, `"name": "gitworkspaces"`, `"bin": { "gitworkspaces": … }`. Non essendo pubblicato, nessuna istruzione deve suggerire `npx gitworkspaces` o `npm install gitworkspaces`: si installa dal file del pacchetto. Non si pubblica nulla.
 - **Mai scrivere nei repository di lavoro.** I test usano solo repository temporanei; le prove manuali di scrittura solo copie. Sui repository veri sono ammesse le letture.
 - git si avvia solo da `server/git/run.ts`, con argomenti in array e mai con una shell. I riferimenti si passano sempre completi (`refs/heads/…`).
@@ -449,7 +449,7 @@ it('non resta in attesa di una passphrase sul terminale', …  // GIT_SSH_COMMAN
   - `shellEnvironment legge PATH anche se il profilo della shell stampa altro testo, e dopo 5 s rinuncia`
   - `gitworkspaces icon crea GitWorkspaces.app` nella cartella indicata da `GITWORKSPACES_APPS`, con `node` e `cli` in percorsi assoluti; ripetuto, la aggiorna; `--remove` elimina solo un'app creata da GitWorkspaces
   - `se il node registrato non esiste più, l'avviatore lo cerca nella shell`
-  - `git assente o precedente alla 2.35: messaggio chiaro e uscita 1`
+  - `git assente o precedente alla 2.36: messaggio chiaro e uscita 1`
   - `pacchetto`: `pnpm pack`, installazione in una cartella temporanea con spazi e senza rete, avvio, `GET /` → 200; nessun file di `prototipo/`, `test/` o `web/src` nell'archivio; `dependencies` vuoto
 - [ ] **Step 2:** FAIL. **Step 3:** implementare. L'app è uno script in un bundle creato sul posto; un errore di avvio si mostra con `osascript` `display alert`. **Step 4:** PASS.
 - [ ] **Step 5: con l'utente:** `gitworkspaces icon`, doppio clic, la finestra si apre; un commit di prova su una copia esegue un hook che usa `node`.
