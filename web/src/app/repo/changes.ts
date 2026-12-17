@@ -1,4 +1,4 @@
-import { Component, computed, inject, input, viewChild, viewChildren } from '@angular/core';
+import { Component, computed, effect, ElementRef, inject, input, signal, untracked, viewChild, viewChildren } from '@angular/core';
 import type { BranchInfo, RepoStatus } from '../../../../shared/api';
 import { Ops } from '../core/ops';
 import { plural } from '../core/repos';
@@ -30,7 +30,7 @@ interface Group { key: 'conflicts' | 'unstaged' | 'staged'; title: string; files
           @if (group.action && stageable(group).length) { <button type="button" class="button quiet" [attr.aria-disabled]="locked() ? true : null" (click)="actOn(group)">{{ several(group) || group.all }}</button> }</h2>
         @if (group.key === 'conflicts') { <p class="about">Per ora i conflitti si risolvono in uno strumento esterno: poi il file passa in stage.</p> }
         <app-file-list [files]="group.files" [label]="group.title" [chosen]="view().file()?.key ?? null" [picked]="view().picks()" [action]="group.action" [locked]="locked()" [going]="going()" [nothing]="group.nothing" [style.min-height.px]="least(group)"
-          (choose)="view().choose($event)" (pick)="view().pickFiles($event.keys, $event.lead)" (act)="act(group, $event)" />
+          (choose)="view().choose($event)" (pick)="view().pickFiles($event.keys, $event.lead)" (act)="act(group, $event.keys, $event.typed)" />
       } @empty {
         <app-empty class="compact" icon="check" heading="Nessuna modifica"><p>{{ view().unborn() ? 'I file che aggiungi al repository compariranno qui.' : 'I file sono uguali all’ultimo commit.' }}</p></app-empty>
       }
@@ -80,7 +80,28 @@ export class Changes {
   /** Con più file scelti il pulsante del titolo vale per loro, e lo dice. */
   protected several(group: Group): string { const { length } = this.picked(group); return length > 1 ? `${group.action!.verb} ${plural(length, 'file', 'file')}` : ''; }
   protected actOn(group: Group): void { this.send(group, this.several(group) ? this.picked(group) : this.stageable(group)); }
-  protected act(group: Group, keys: readonly string[]): void { this.send(group, group.files.filter((f) => keys.includes(f.key))); }
+  protected act(group: Group, keys: readonly string[], typed: boolean): void {
+    // Chi preme Spazio in fretta è già al file dopo: si aspetta che quello prima sia entrato, e si agisce su ciò che è scelto allora.
+    if (typed && this.run()?.place === 'files') { this.waiting.update((w) => ({ key: group.key, count: w?.key === group.key ? w.count + 1 : 1 })); return; }
+    this.send(group, group.files.filter((f) => keys.includes(f.key)));
+  }
+  private readonly waiting = signal<{ key: Group['key']; count: number } | null>(null);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
+
+  constructor() {
+    effect(() => {
+      const waiting = this.waiting();
+      if (!waiting || this.run()) return;
+      untracked(() => {
+        const group = this.groups().find((g) => g.key === waiting.key);
+        const files = group ? this.picked(group) : [];
+        // Dopo un errore, o se intanto si è passati ad altro, non si prosegue da soli.
+        const still = files.length > 0 && this.ops.at(this.view().ws, this.view().repo, 'files') === null && this.host.nativeElement.querySelector('.lists')!.contains(document.activeElement);
+        this.waiting.set(still && waiting.count > 1 ? { ...waiting, count: waiting.count - 1 } : null);
+        if (still) this.send(group!, files);
+      });
+    });
+  }
 
   /** Solo i percorsi indicati, mai "tutto": ciò che è comparso dopo l'ultima lettura l'utente non l'ha visto. */
   private send(group: Group, files: readonly FileItem[]): void {

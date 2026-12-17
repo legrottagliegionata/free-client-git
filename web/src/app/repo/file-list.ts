@@ -85,7 +85,8 @@ export class FileList {
   readonly nothing = input('');
   readonly choose = output<string>();
   readonly pick = output<{ keys: string[]; lead: string }>();
-  readonly act = output<string[]>();
+  /** typed: con la tastiera, quindi per i file scelti. */
+  readonly act = output<{ keys: string[]; typed: boolean }>();
   protected readonly id = `files-${++lists}`;
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly quiet = Math.min(MOVED_MS, inject(QUIET_MS));
@@ -155,7 +156,7 @@ export class FileList {
     event.stopPropagation();
     // Il secondo clic di un doppio clic cadrebbe sulla riga che ha preso il posto di quella appena tolta.
     if (this.locked() || event.detail > 1 || Date.now() - this.movedAt < this.quiet) return;
-    this.act.emit(this.keysFor(key));
+    this.act.emit({ keys: this.keysFor(key), typed: false });
   }
 
   protected key(event: KeyboardEvent): void {
@@ -164,7 +165,7 @@ export class FileList {
       if (event.key === ' ' && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
         event.preventDefault();
         const keys = files.map((f) => f.key).filter((key) => this.isChosen(key));
-        if (!event.repeat && !this.locked() && keys.length) this.act.emit(keys);
+        if (!event.repeat && !this.locked() && keys.length) this.act.emit({ keys, typed: true });
         return;
       }
       if (event.key.toLowerCase() === 'a' && (event.metaKey || event.ctrlKey) && !event.shiftKey) {

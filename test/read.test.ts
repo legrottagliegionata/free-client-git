@@ -515,5 +515,5 @@ describe('letture fedeli ai byte e alla struttura di git', () => {
       expect(await snapshot(), `${key}=${value}`).toBe(expected);
       repo.git('config', '--unset', key);
     }
-  });
+  }, 20_000); // molti comandi uno dopo l'altro: 3 secondi da solo, di più con tutta la suite
 });

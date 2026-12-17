@@ -92,6 +92,31 @@ describe('lavorare nella tab di un repository', () => {
       expect(asked().length).toBe(3);
     });
 
+    it('Spazio premuto mentre il file prima sta ancora entrando in stage vale per il successivo; un clic no, e dopo un errore nemmeno', async () => {
+      files(M('a.ts'), M('b.ts'), M('c.ts'), M('d.ts'));
+      await open();
+      list('Non in stage')!.focus();
+      let release = api.hold('end:stage');
+      for (let n = 0; n < 3; n++) await page.key(list('Non in stage')!, { key: ' ' });
+      expect(asked().length).toBe(1);
+      release();
+      await until(() => expect(asked()).toEqual(['a.ts', 'b.ts', 'c.ts'].map((path) => ({ op: 'stage', paths: [path] }))));
+      await idle();
+      expect(names('Non in stage')).toEqual(['d.ts']);
+      files(M('a.ts'), M('b.ts'), M('c.ts'));
+      await page.store.refresh(['a']);
+      await page.settle();
+      release = api.hold('end:stage');
+      api.ends.set('stage', { ok: false, code: 'locked', message: 'Un altro processo git' });
+      await page.key(list('Non in stage')!, { key: ' ' });
+      await page.key(list('Non in stage')!, { key: ' ' });
+      row('Non in stage', 'b.ts').querySelector('button')!.click();
+      release();
+      await idle();
+      await page.settle();
+      expect(asked().length).toBe(4);
+    });
+
     it('con Maiusc e Cmd si scelgono più file, e si mettono in stage solo quelli', async () => {
       files(M('a.ts'), M('b.ts'), M('c.ts'), M('d.ts'), M('e.ts'));
       await open();
