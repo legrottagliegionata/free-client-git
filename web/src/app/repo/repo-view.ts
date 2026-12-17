@@ -28,6 +28,8 @@ export class RepoView {
   /** Posizione del grafo quando la tab non si vede. */
   scroll = 0;
   started = false;
+  /** Il commit da scegliere è l'ultimo del branch mostrato, non quello attuale. */
+  fromTip = false;
 
   private readonly status = signal<RepoStatus | null>(null);
   private readonly chosen = signal<{ changes: string | null; commit: string | null }>({ changes: null, commit: null });
@@ -80,6 +82,14 @@ export class RepoView {
     if (sha === this.selected() && (this.shown() || this.detail.busy())) return;
     this.selected.set(sha);
     this.readDetail({ wait: hurry ? HURRY_MS : 0 });
+  }
+
+  /** Si arriva da un ticket: il grafo mostra quel branch, o tutti, e il commit si sceglie da capo. */
+  aim(ref: string | null): void {
+    this.started = true;
+    this.fromTip = ref !== null;
+    this.selected.set(null);
+    this.log.open(ref);
   }
 
   private readDetail(how: { wait?: number; keep?: boolean } = {}): void {

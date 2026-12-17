@@ -94,7 +94,7 @@ class FoundCommit {
         <span><app-state-badge [state]="row.state" /></span>
         <span class="muted">{{ row.missing }}</span>
         <span class="muted">{{ row.late }}</span>
-        <button type="button" class="open" [attr.aria-label]="row.label" [attr.aria-description]="row.state.meaning" [appHint]="hintOf(row)" (click)="store.openRepo(row.open)"></button>
+        <button type="button" class="open" [attr.aria-label]="row.label" [attr.aria-description]="row.state.meaning" [appHint]="hintOf(row)" (click)="store.openBranches([{ repo: row.open, ref: row.branch.ref }])"></button>
         <span class="tail">
           @if (alone?.push.length) {
             <button type="button" class="button bare small" [attr.aria-label]="'Push di ' + row.branchName" [appHint]="'Push di ' + row.branchName" (click)="run('push', alone, code)"><app-icon name="up" /></button>
@@ -218,7 +218,7 @@ export class TicketList {
   protected async openTabs(card: TicketCard): Promise<void> {
     const count = card.open.length;
     const sure = count <= MANY_TABS || await ask(this.dialog, { heading: `Aprire ${count} tab?`, text: `${card.name} riguarda ${count} repository: si apre una tab per ciascuno.`, action: `Apri ${count} tab` });
-    if (sure) this.store.openRepos(card.open);
+    if (sure) this.store.openBranches(card.open);
   }
 
   protected async mark(row: BranchRow, done: boolean): Promise<void> {

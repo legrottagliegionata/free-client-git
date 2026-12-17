@@ -135,7 +135,9 @@ export class RepoTab {
       const view = this.view();
       this.history();
       untracked(() => {
-        if (!view.started) { view.started = true; view.log.open(this.store.graphRef(this.repo())); return; }
+        const ref = this.store.graphRef(this.repo());
+        if (this.store.takeAim(this.repo())) { view.aim(ref); return; }
+        if (!view.started) { view.started = true; view.log.open(ref); return; }
         void view.log.refresh();
         view.refreshDetail();
         if (view.branches.stale() !== null) view.readBranches();
@@ -145,7 +147,8 @@ export class RepoTab {
       const view = this.view();
       const status = this.status();
       if (view.selected() !== null || !view.log.loaded() || !status) return;
-      const sha = status.head ?? view.log.rows()[0]?.commit.sha;
+      const first = view.log.rows()[0]?.commit.sha;
+      const sha = view.fromTip ? first : status.head ?? first;
       if (sha !== undefined) untracked(() => view.pick(sha));
     });
     effect(() => { const view = this.view(); view.log.version(); untracked(() => view.refreshDetail()); });

@@ -16,5 +16,9 @@ export const SHORTCUTS: readonly { what: string; keys: readonly string[] }[] = [
   { what: 'Sposta la tab aperta', keys: [MAC ? '⌥⇧← →' : 'Alt Maiusc ← →'] },
   { what: 'Passa a un workspace', keys: [main('1…9'), alt('1…9')] },
   { what: 'Riga precedente o successiva di un elenco', keys: ['↑ ↓'] },
+  { what: 'Prima o ultima riga di un elenco', keys: ['Inizio', 'Fine'] },
+  { what: 'Scorri il grafo di una pagina', keys: ['Pag ↑', 'Pag ↓'] },
+  { what: 'Dal grafo ai file del commit', keys: ['Invio'] },
+  { what: 'Sposta il separatore tra due riquadri', keys: ['← →', '↑ ↓'] },
   { what: 'Chiudi una finestra o un suggerimento', keys: ['Esc'] },
 ];

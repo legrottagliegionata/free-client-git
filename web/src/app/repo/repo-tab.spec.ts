@@ -1,6 +1,6 @@
 import type { ChangeKind } from '../../../../shared/api';
 import { ApiError } from '../core/api';
-import { repo, status, workspace } from '../testing/fake-api';
+import { branch, inRepo, onRemote, repo, status, ticket, workspace } from '../testing/fake-api';
 import { commit, diffOf, FakeGit, file, history, sha } from '../testing/fake-git';
 import { cleanup, render, textOf, type Page } from '../testing/render';
 import { Shell } from '../shell/shell';
@@ -436,6 +436,47 @@ describe('tab di un repository', () => {
       await changed('b', 'refs');
       expect(api.count('status:w1')).toBe(1);
       expect(reads()).toEqual([]);
+    });
+  });
+
+  describe('da un ticket la tab si apre sul suo branch', () => {
+    const scope = () => textOf(page.all('app-scope-menu button')[0]);
+    const openTicket = async () => { page.store.activate('overview'); page.store.setView('tickets'); await page.settle(); await page.click(page.byText('[data-ticket] .head button', 'Apri in tab')); await page.settle(); };
+    beforeEach(() => {
+      api.logs.set('refs/heads/feature/S3-1', [commit(9, { parents: [sha(3)], refs: ['refs/heads/feature/S3-1'] }), ...history(5).slice(2)]);
+      api.logs.set('refs/remotes/origin/feature/S3-1', [commit(8, { parents: [sha(3)], refs: ['refs/remotes/origin/feature/S3-1'] })]);
+      api.refs = ['refs/heads/develop', 'refs/heads/feature/S3-1', 'refs/remotes/origin/feature/S3-1'];
+    });
+
+    it('se non è quello attivo, o è solo sul remoto, il grafo mostra quel branch e il suo ultimo commit; anche in una tab già aperta', async () => {
+      api.ticketsBy.set('w1', [ticket('S3-1', [inRepo('a', branch('feature/S3-1')), onRemote('b', 'feature/S3-1')])]);
+      await open();
+      expect([scope(), chosen()]).toEqual(['Tutti i branch', ['commit 5']]);
+      await openTicket();
+      expect([page.store.activeTab(), scope(), chosen(), details()]).toEqual(['a', 'feature/S3-1', ['commit 9'], 'commit 9']);
+      page.store.activate('b');
+      await page.settle();
+      expect([scope(), chosen(), details()]).toEqual(['origin/feature/S3-1', ['commit 8'], 'commit 8']);
+      // Vale per quell'apertura: poi comanda ciò che si sceglie nella tab.
+      page.store.activate('a');
+      await page.settle();
+      await press('ArrowDown');
+      page.store.activate('overview');
+      await page.settle();
+      page.store.openRepo('a');
+      await page.settle();
+      expect([scope(), chosen()]).toEqual(['feature/S3-1', ['commit 3']]);
+    });
+
+    it('se è quello attivo bastano tutti i branch, anche quando nel grafo ne era rimasto un altro', async () => {
+      api.statusBy.set('w1', [status('a', { head: sha(5), branch: 'feature/S3-1' }), status('b', { head: sha(5) })]);
+      api.ticketsBy.set('w1', [ticket('S3-1', [inRepo('a', branch('feature/S3-1'))])]);
+      api.logs.set('refs/heads/develop', [commit(2), commit(1)]);
+      api.saved = { workspaces: { w1: { tabs: ['a'], active: 'a', graph: { a: 'refs/heads/develop' } } } };
+      await open();
+      expect(scope()).toBe('develop');
+      await openTicket();
+      expect([scope(), chosen(), details()]).toEqual(['Tutti i branch', ['commit 5'], 'commit 5']);
     });
   });
 

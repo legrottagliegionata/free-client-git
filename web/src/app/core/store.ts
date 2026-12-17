@@ -168,6 +168,22 @@ export class Store {
     if (ids.length) this.patchView({ tabs: [...new Set([...this.tabs(), ...ids])], active: ids[0]! });
   }
 
+  /** Come openRepos, ma ogni tab parte da un branch: se non è quello attivo, il grafo mostra solo lui. */
+  openBranches(branches: readonly { repo: RepoId; ref: string }[]): void {
+    for (const { repo, ref } of branches) {
+      const active = this.status().get(repo)?.branch;
+      const shown = this.graphRef(repo);
+      const current = active !== undefined && ref === `refs/heads/${active}`;
+      if (current && (shown === null || shown === ref)) continue;
+      this.setGraphRef(repo, current ? null : ref);
+      this.aims.add(`${this.selected()} ${repo}`);
+    }
+    this.openRepos(branches.map((b) => b.repo));
+  }
+  /** Vero una volta sola, se la tab va portata sul branch da cui la si è aperta. */
+  takeAim(repo: RepoId): boolean { return this.aims.delete(`${this.selected()} ${repo}`); }
+  private readonly aims = new Set<string>();
+
   closeTab(id: RepoId): void {
     const tabs = this.tabs();
     const at = tabs.indexOf(id);

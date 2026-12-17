@@ -34,7 +34,8 @@ export interface TicketCard extends Actions {
   grouped: boolean; groups: BranchGroup[];
   /** Branch solo sul remoto, quando sono troppi per stare tra gli altri. */
   remote: BranchRow[];
-  open: RepoId[];
+  /** Un branch per repository: la cartella in cui è aperto, o il repository. */
+  open: { repo: RepoId; ref: string }[];
   integration: string; text: string;
 }
 
@@ -140,8 +141,8 @@ export function ticketCards(tickets: readonly Ticket[], { repos, status, done }:
     const title = code === '' ? 'Branch senza ticket' : shared(names) || (names.length > 1 ? `${names.length} branch diversi` : '');
     const into = [...new Set(rows.map((r) => r.integration))];
     // Di un repository che compare più volte vale la riga con il branch in locale.
-    const open = new Map<RepoId, RepoId>();
-    for (const row of [...rows.filter((r) => !r.remoteOnly), ...far]) if (!open.has(row.repo.id)) open.set(row.repo.id, row.open);
+    const open = new Map<RepoId, { repo: RepoId; ref: string }>();
+    for (const row of [...rows.filter((r) => !r.remoteOnly), ...far]) if (!open.has(row.repo.id)) open.set(row.repo.id, { repo: row.open, ref: row.branch.ref });
     const order = [...new Set(rows.map((r) => r.repo.id))];
     return {
       ...actionsOf(rows, code || 'branch senza ticket'),
