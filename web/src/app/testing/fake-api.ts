@@ -82,6 +82,8 @@ export class FakeApi implements Shape {
   previews: { action: GroupAction; targets: GroupTarget[] }[] = [];
   runs: { action: GroupAction; targets: GroupTarget[] }[] = [];
   jobList: JobInfo[] = [];
+  /** Repository indicati da ogni lettura dei ticket; null: tutti. */
+  ticketReads: (string[] | null)[] = [];
   bodies = new Map<string, string>();
   /** Dopo quanti esiti la risposta di groupRun si interrompe, mentre il lavoro continua. */
   cutAfter: number | null = null;
@@ -166,7 +168,7 @@ export class FakeApi implements Shape {
       yield line;
     }
   }
-  async tickets(ws: string, signal?: AbortSignal) { await this.enter(`tickets:${ws}`, signal); return structuredClone(this.ticketsBy.get(ws) ?? []); }
+  async tickets(ws: string, signal?: AbortSignal, changed: readonly string[] | null = null) { this.ticketReads.push(changed && [...changed]); await this.enter(`tickets:${ws}`, signal); return structuredClone(this.ticketsBy.get(ws) ?? []); }
   async branches() { return []; }
   async log(ws: string, repo: string, o: { ref?: string | null } = {}) {
     await this.enter('log');

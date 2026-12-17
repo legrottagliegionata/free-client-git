@@ -1,4 +1,5 @@
-import type { FSWatcher } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { writeFileSync, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RepoInfo } from '../shared/api';
@@ -47,5 +48,94 @@ describe('osservatore', () => {
     await vi.waitFor(() => expect(seen).toContain('r1'), { timeout: 3_000 });
     expect(watching.failed()).toBe(false);
     watching.close();
+  });
+
+  describe('dice che cosa è cambiato', () => {
+    /** Repository con un worktree, e gli avvisi raccolti: "main refs", "wt index"... */
+    async function watched() {
+      const repo = await makeRepo();
+      const path = join(repo.path, '..', 'wt');
+      repo.git('worktree', 'add', '-b', 'nel-worktree', path);
+      const base = { name: 'x', folder: '.', favorite: false };
+      const seen: string[] = [];
+      const watching = watchRepos([{ ...base, id: 'main', path: repo.path, main: null }, { ...base, id: 'wt', path, main: 'main' }], (id, what) => seen.push(`${id} ${what}`));
+      await watching.ready;
+      const quiet = async () => { await new Promise((ok) => setTimeout(ok, 800)); return seen.splice(0).sort(); };
+      await quiet();
+      const wt = (...args: string[]) => execFileSync('git', args, { cwd: path, stdio: 'pipe' });
+      return { repo, path, wt, quiet, watching };
+    }
+
+    it('git add: solo l\'indice, e solo del repository in cui è fatto', async () => {
+      const { repo, path, wt, quiet, watching } = await watched();
+      repo.write('a.txt', '1');
+      repo.git('add', '-A');
+      expect(await quiet()).toEqual(['main index']);
+      writeFileSync(join(path, 'b.txt'), '1');
+      wt('add', '-A');
+      expect(await quiet()).toEqual(['wt index']);
+      watching.close();
+    });
+
+    it('un commit cambia i riferimenti anche se l\'indice si scrive prima, e riguarda tutti i worktree ma non il loro elenco', async () => {
+      const { repo, path, wt, quiet, watching } = await watched();
+      repo.commit('nel principale');
+      expect(new Set(await quiet())).toEqual(new Set(['main refs', 'wt refs']));
+      writeFileSync(join(path, 'b.txt'), '1');
+      wt('add', '-A');
+      wt('commit', '-q', '-m', 'nel worktree');
+      expect(new Set(await quiet())).toEqual(new Set(['main refs', 'wt refs']));
+      watching.close();
+    });
+
+    it('cambio di branch, configurazione e packed-refs contano come riferimenti', async () => {
+      const { repo, wt, quiet, watching } = await watched();
+      repo.git('switch', '-q', '-c', 'altro');
+      expect(await quiet()).toContain('main refs');
+      wt('switch', '-q', '--detach');
+      expect(await quiet()).toContain('wt refs');
+      repo.git('config', 'branch.altro.description', 'x');
+      expect(await quiet()).toEqual(['main refs', 'wt refs']);
+      repo.git('pack-refs', '--all');
+      expect(new Set(await quiet())).toEqual(new Set(['main refs', 'wt refs']));
+      watching.close();
+    });
+
+    it('l\'elenco dei worktree cambia quando se ne aggiunge, sposta o toglie uno', async () => {
+      const { repo, path, quiet, watching } = await watched();
+      repo.git('worktree', 'add', '-b', 'terzo', `${path}-3`);
+      expect(await quiet()).toContain('main worktrees');
+      repo.git('worktree', 'move', path, `${path}-spostato`);
+      expect(await quiet()).toContain('main worktrees');
+      repo.git('worktree', 'remove', `${path}-3`);
+      expect(await quiet()).toContain('main worktrees');
+      watching.close();
+    });
+
+    it('il primo worktree di un repository si vede', async () => {
+      const repo = await makeRepo();
+      const seen: string[] = [];
+      const watching = watchRepos([{ id: 'main', name: 'x', folder: '.', path: repo.path, main: null, favorite: false }], (id, what) => seen.push(`${id} ${what}`));
+      await watching.ready;
+      await new Promise((ok) => setTimeout(ok, 600));
+      repo.git('worktree', 'add', '-b', 'primo', join(repo.path, '..', 'primo'));
+      await vi.waitFor(() => expect(seen).toContain('main worktrees'), { timeout: 3_000 });
+      watching.close();
+    });
+
+    it('chi sostituisce l\'osservatore può avere subito gli avvisi ancora da dare', async () => {
+      const { repo, watching } = await watched();
+      const seen: string[] = [];
+      const other = watchRepos([{ id: 'main', name: 'x', folder: '.', path: repo.path, main: null, favorite: false }], (id, what) => seen.push(`${id} ${what}`));
+      await other.ready;
+      await new Promise((ok) => setTimeout(ok, 800));
+      seen.length = 0;
+      repo.commit('poco prima');
+      await new Promise((ok) => setTimeout(ok, 150));
+      other.flush();
+      other.close();
+      expect(seen).toEqual(['main refs']);
+      watching.close();
+    });
   });
 });

@@ -1,5 +1,5 @@
 import { computed, DestroyRef, inject, Service, signal } from '@angular/core';
-import type { RepoId, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace } from '../../../../shared/api';
+import type { ChangeKind, RepoId, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace } from '../../../../shared/api';
 import { Api, ApiError } from './api';
 import { keepPresence } from './presence';
 import { totalsOf, type RepoFilter, type Totals } from './repos';
@@ -22,8 +22,11 @@ const RELIST_MS = 2_000;
 // I ticket si calcolano tutti insieme: i cambiamenti ravvicinati diventano una lettura sola.
 const TICKETS_MS = 400;
 const TICKETS_GAP_MS = 1_500;
+// Dopo letture parziali dei ticket, ogni quanto al più se ne fa una completa.
+const WHOLE_TICKETS_MS = 60_000;
 /** Oltre questo numero di repository cambiati insieme conviene una lettura unica. */
 const FEW = 5;
+const WIDTH: Record<ChangeKind, number> = { index: 0, refs: 1, worktrees: 2 };
 
 /** Ciò che si sa di un workspace. Ogni risposta finisce qui sotto il proprio workspace: una in ritardo non può toccare quello attivo. */
 interface Data {
@@ -283,7 +286,8 @@ export class Store {
     for (const ws of list) {
       const old = before?.find((w) => w.id === ws.id);
       if (!old || !same(reading(old), reading(ws))) this.mark(ws.id, { repos: true, status: true });
-      if (old && !same(grouping(old), grouping(ws))) this.touchTickets(ws.id);
+      // Che cosa dipende dalle scelte salvate lo sa il server.
+      if (old && !same(grouping(old), grouping(ws))) this.touchTickets(ws.id, []);
     }
     const known = new Set(list.map((w) => w.id));
     this.data.update((data) => new Map([...data].filter(([id]) => known.has(id))));
@@ -318,7 +322,7 @@ export class Store {
     const ws = this.selected();
     if (ws === null) return;
     if (ids) return this.readSome(ws, ids);
-    for (const { id } of this.workspaces()) { this.mark(id, { repos: true, status: true }); this.touchTickets(id); }
+    for (const { id } of this.workspaces()) { this.mark(id, { repos: true, status: true }); this.touchTickets(id, null); }
     return this.restart();
   }
 
@@ -331,16 +335,26 @@ export class Store {
     return () => { this.followers--; };
   }
 
-  /** Legge i ticket del workspace attivo; se una lettura è già in corso aspetta quella. */
+  /** Legge tutti i ticket del workspace attivo; se una lettura è già in corso aspetta quella. */
   loadTickets(): Promise<void> {
+    const ws = this.selected();
+    if (ws !== null) this.staleTickets.set(ws, null);
+    return this.readStaleTickets();
+  }
+
+  private readStaleTickets(): Promise<void> {
     const ws = this.selected();
     if (ws === null) return Promise.resolve();
     if (this.ticketRound?.ws === ws) return this.ticketRound.done;
     this.leaveTickets();
+    // Senza una lettura completa riuscita non c'è nulla a cui aggiungere una parte.
+    const stale = this.wholeTicketsAt.has(ws) ? this.staleTickets.get(ws) ?? null : null;
     this.staleTickets.delete(ws);
     this.readingTickets.set(true);
     const controller = new AbortController();
-    const done = this.readTickets(ws, controller.signal).finally(() => {
+    const done = this.readTickets(ws, stale, controller.signal).finally(() => {
+      // Interrotta: ciò che doveva leggere resta da leggere.
+      if (controller.signal.aborted && !this.life.signal.aborted) this.touchTickets(ws, stale && [...stale]);
       if (this.ticketRound !== round) return;
       this.leaveTickets();
       this.ticketsAt = Date.now();
@@ -350,10 +364,12 @@ export class Store {
     return done;
   }
 
-  private async readTickets(ws: string, signal: AbortSignal): Promise<void> {
+  private async readTickets(ws: string, changed: ReadonlySet<RepoId> | null, signal: AbortSignal): Promise<void> {
     try {
-      const tickets = await this.api.tickets(ws, signal);
+      const tickets = await this.api.tickets(ws, signal, changed && [...changed]);
       if (signal.aborted) return;
+      if (changed === null) this.wholeTicketsAt.set(ws, Date.now());
+      if (changed === null) this.partialTickets.delete(ws); else this.partialTickets.add(ws);
       const old = this.data().get(ws)?.tickets;
       // Un ticket invariato resta lo stesso oggetto, come le righe di stato.
       const next = tickets.map((t) => old?.find((o) => o.code === t.code && same(o, t)) ?? t);
@@ -361,6 +377,7 @@ export class Store {
       this.patch(ws, () => ({ tickets: unchanged ? old : next, ticketsError: null }));
     } catch (error) {
       if (signal.aborted) return;
+      this.wholeTicketsAt.delete(ws);
       this.patch(ws, () => ({ ticketsError: message(error) }));
       this.report(error);
     }
@@ -372,8 +389,10 @@ export class Store {
     this.readingTickets.set(false);
   }
 
-  private touchTickets(ws: string): void {
-    this.staleTickets.add(ws);
+  /** changed: i repository da rileggere, anche nessuno se è cambiato solo il modo di raggrupparli; null: tutti. */
+  private touchTickets(ws: string, changed: readonly RepoId[] | null): void {
+    const before = this.staleTickets.get(ws);
+    this.staleTickets.set(ws, changed === null || before === null ? null : new Set([...(before ?? []), ...changed]));
     this.scheduleTickets();
   }
 
@@ -390,19 +409,22 @@ export class Store {
       // Prima lo stato dei repository, che è rapido e si vede subito.
       for (let reading; reading !== this.main;) await (reading = this.main);
       this.ticketTimer = undefined;
-      if (!this.life.signal.aborted && due()) void this.loadTickets();
+      if (!this.life.signal.aborted && due()) void this.readStaleTickets();
     }, wait);
   }
   private followers = 0;
   private ticketRound: { ws: string; controller: AbortController; done: Promise<void> } | null = null;
   private ticketTimer: ReturnType<typeof setTimeout> | undefined;
   private ticketsAt = 0;
-  private readonly staleTickets = new Set<string>();
+  private readonly staleTickets = new Map<string, ReadonlySet<RepoId> | null>();
+  private readonly wholeTicketsAt = new Map<string, number>(); // ultima lettura completa dei ticket
+  /** Workspace i cui ticket sono stati letti a pezzi dopo l'ultima lettura completa. */
+  private readonly partialTickets = new Set<string>();
 
   /** Rilegge subito l'elenco dei repository di un workspace, senza lo stato. */
   reloadRepos(ws: string): Promise<void> { return this.readList(ws, this.life.signal); }
 
-  /** Un worktree nuovo si vede solo rileggendo l'elenco: lo si fa quando cambia il suo repository principale. */
+  /** Un worktree nuovo si vede solo rileggendo l'elenco. */
   private async relist(ws: string): Promise<void> {
     const running = this.relisting.get(ws);
     if (running) { running.again = true; return; }
@@ -508,7 +530,7 @@ export class Store {
       // Una riga uguale resta lo stesso oggetto: chi la mostra non si ridisegna.
       if (same(old, line)) continue;
       this.patch(ws, (d) => ({ status: new Map(d.status).set(line.id, line) }));
-      if (old && !same(heads(old), heads(line))) this.touchTickets(ws);
+      if (old && !same(heads(old), heads(line))) this.touchTickets(ws, [line.id]);
     }
     return failing;
   }
@@ -534,7 +556,7 @@ export class Store {
     const before = this.data().get(ws);
     const next = list.map((repo) => before?.repos?.find((old) => old.id === repo.id && same(old, repo)) ?? repo);
     if (before?.repos?.length === next.length && next.every((repo, n) => repo === before.repos![n])) return;
-    if (before?.repos) this.touchTickets(ws);
+    if (before?.repos) this.touchTickets(ws, []);
     const present = new Set(next.map((r) => r.id));
     this.patch(ws, (d) => ({
       repos: next,
@@ -602,7 +624,7 @@ export class Store {
     this.missed = false;
     this.offline.set(false);
     if (this.outage) { this.outage = false; this.notice.set(null); }
-    for (const { id } of this.workspaces()) { this.mark(id, { repos: true, status: true }); this.touchTickets(id); }
+    for (const { id } of this.workspaces()) { this.mark(id, { repos: true, status: true }); this.touchTickets(id, null); }
     this.reload();
     if (this.unsaved.size || this.generalUnsaved || this.colorsUnsaved) this.scheduleSave();
   }
@@ -611,21 +633,25 @@ export class Store {
     if (event.type === 'alive') this.build.set(event.build ?? null);
     if (event.type === 'workspaces') this.reload();
     if (event.type !== 'changed') return;
-    this.changed.add(event.repo);
+    // Di più avvisi vale il più ampio; uno che non dice che cosa è cambiato vale per tutto.
+    const { what = 'worktrees' } = event;
+    const before = this.changed.get(event.repo);
+    if (!before || WIDTH[what] > WIDTH[before]) this.changed.set(event.repo, what);
     this.changedTimer ??= setTimeout(() => {
       this.changedTimer = undefined;
-      const ids = [...this.changed];
+      const changed = new Map(this.changed);
       this.changed.clear();
       for (const [ws, { repos }] of this.data()) {
-        const here = ids.filter((id) => repos?.some((r) => r.id === id));
+        const here = [...changed.keys()].filter((id) => repos?.some((r) => r.id === id));
         if (!here.length) continue;
         void this.readSome(ws, here);
-        this.touchTickets(ws);
-        if (here.some((id) => repos!.find((r) => r.id === id)!.main === null)) void this.relist(ws);
+        const branches = here.filter((id) => changed.get(id) !== 'index');
+        if (branches.length) this.touchTickets(ws, branches);
+        if (here.some((id) => changed.get(id) === 'worktrees')) void this.relist(ws);
       }
     }, CHANGED_MS);
   }
-  private readonly changed = new Set<RepoId>();
+  private readonly changed = new Map<RepoId, ChangeKind>();
   private changedTimer: ReturnType<typeof setTimeout> | undefined;
 
   private watchWindow(): void {
@@ -645,6 +671,8 @@ export class Store {
   private poll(): void {
     const ws = this.selected();
     if (ws === null || document.hidden || this.offline() || this.refreshing() || this.api.expired()) return;
+    // Le letture parziali si fidano degli avvisi: ogni tanto se ne controlla il risultato.
+    if (this.partialTickets.has(ws) && Date.now() - (this.wholeTicketsAt.get(ws) ?? 0) >= WHOLE_TICKETS_MS) this.touchTickets(ws, null);
     const tab = this.activeTab();
     const list = this.old(this.listedAt, ws);
     if (tab !== 'overview') void this.readSome(ws, [tab]);
@@ -663,6 +691,7 @@ export class Store {
       const status = id === this.selected() || this.old(this.readAt, id);
       const repos = this.old(this.listedAt, id);
       if (status || repos) this.mark(id, { repos, status });
+      this.touchTickets(id, null);
     }
     void this.restart();
   }

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RepoInfo, Workspace } from '../shared/api';
 import { git, GitError } from '../server/git/run';
-import { buildTickets } from '../server/workspace/tickets';
+import { buildTickets, ScanMemory } from '../server/workspace/tickets';
 import { repoId } from '../server/workspace/discover';
 import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
 
@@ -277,5 +277,196 @@ describe('buildTickets', () => {
     } finally {
       vi.mocked(git).mockImplementation(original);
     }
+  });
+});
+
+describe('buildTickets rilegge solo ciò che serve', () => {
+  /** I repository in cui si è eseguito git durante il lavoro dato, con quanti processi. */
+  async function during<T>(work: () => Promise<T>): Promise<{ result: T; ran: Record<string, number> }> {
+    vi.mocked(git).mockClear();
+    const result = await work();
+    const ran: Record<string, number> = {};
+    for (const [cwd] of vi.mocked(git).mock.calls) ran[cwd] = (ran[cwd] ?? 0) + 1;
+    return { result, ran };
+  }
+  const fresh = (ws: Workspace, repos: RepoInfo[]) => buildTickets(ws, repos);
+
+  async function three() {
+    const [a, b, c] = [await repoWith('feature/S3-1-a'), await repoWith('feature/S3-1-a', 'feature/S3-2-b'), await repoWith('feature/S3-3-c')];
+    const repos = [await info(a, 'a'), await info(b, 'b'), await info(c, 'c')];
+    const memory = new ScanMemory();
+    const ws = workspace();
+    await buildTickets(ws, repos, memory);
+    return { a, b, c, repos, memory, ws };
+  }
+
+  it('senza cambiamenti non esegue git, e dà lo stesso risultato', async () => {
+    const { repos, memory, ws } = await three();
+    const { result, ran } = await during(() => buildTickets(ws, repos, memory, []));
+    expect(ran).toEqual({});
+    expect(result).toEqual(await fresh(ws, repos));
+  });
+
+  it('un commit in un repository fa leggere solo quello, con pochi processi', async () => {
+    const { b, repos, memory, ws } = await three();
+    b.git('switch', 'feature/S3-2-b');
+    b.commit('ancora');
+    const { result, ran } = await during(() => buildTickets(ws, repos, memory, [repos[1]!.id]));
+    expect(Object.keys(ran)).toEqual([b.path]);
+    expect(ran[b.path]).toBeLessThanOrEqual(12);
+    expect(result).toEqual(await fresh(ws, repos));
+  });
+
+  it('un worktree indicato vale per il suo repository principale', async () => {
+    const { a, repos, memory, ws } = await three();
+    const path = `${a.path}-wt`;
+    a.git('worktree', 'add', path, 'feature/S3-1-a');
+    const list = [repos[0]!, { ...repos[0]!, id: 'wt', path, main: repos[0]!.id }, ...repos.slice(1)];
+    const { result, ran } = await during(() => buildTickets(ws, list, memory, ['wt']));
+    expect(Object.keys(ran)).toEqual([a.path]);
+    expect(result).toEqual(await fresh(ws, list));
+    expect(result[0]!.groups[0]!.branches[0]!.branch.worktree).toBe(path);
+  });
+
+  it('di due worktree orfani dello stesso repository basta indicare quello che non si legge', async () => {
+    const a = await repoWith('feature/S3-1-a');
+    const [w1, w2] = [`${a.path}-w1`, `${a.path}-w2`];
+    for (const path of [w1, w2]) a.git('worktree', 'add', '--detach', path);
+    const repos = [{ ...(await info(a, 'w1')), id: 'w1', path: w1 }, { ...(await info(a, 'w2')), id: 'w2', path: w2 }];
+    const memory = new ScanMemory();
+    await buildTickets(workspace(), repos, memory);
+    a.git('branch', 'feature/S3-8-nuovo');
+    expect((await buildTickets(workspace(), repos, memory, ['w2'])).map((t) => t.code)).toEqual(['S3-1', 'S3-8']);
+  });
+
+  it('un branch nuovo in un repository fa comparire i suoi gemelli remoti negli altri, senza rileggerne i riferimenti', async () => {
+    const { a, b, repos, memory, ws } = await three();
+    b.git('switch', '-c', 'feature/S3-7-r', 'develop');
+    b.commit('solo remoto');
+    b.git('push', 'origin', 'feature/S3-7-r');
+    b.git('switch', 'develop');
+    b.git('branch', '-D', 'feature/S3-7-r');
+    await buildTickets(ws, repos, memory, [repos[1]!.id]);
+    a.git('branch', 'feature/S3-7-r', 'develop');
+    const { result } = await during(() => buildTickets(ws, repos, memory, [repos[0]!.id]));
+    expect(result.find((t) => t.code === 'S3-7')!.groups[0]!.branches.map((x) => [x.repo, x.remoteOnly])).toEqual([[repos[0]!.id, false], [repos[1]!.id, true]]);
+    expect(vi.mocked(git).mock.calls.filter(([cwd, args]) => cwd === b.path && args.includes('refs/heads'))).toEqual([]);
+    expect(result).toEqual(await fresh(ws, repos));
+    // Già contati: alla lettura dopo non serve più nulla.
+    expect((await during(() => buildTickets(ws, repos, memory, []))).ran).toEqual({});
+  });
+
+  it('un altro branch di integrazione fa rileggere solo il repository per cui è scelto', async () => {
+    const { b, repos, memory, ws } = await three();
+    b.git('switch', '-c', 'rilascio', 'develop');
+    b.commit('rilascio');
+    b.git('push', 'origin', 'rilascio');
+    await buildTickets(ws, repos, memory, [repos[1]!.id]);
+    const chosen = workspace({ integration: { [b.path]: 'refs/remotes/origin/rilascio' } });
+    const { result, ran } = await during(() => buildTickets(chosen, repos, memory, []));
+    expect(Object.keys(ran)).toEqual([b.path]);
+    expect(result).toEqual(await fresh(chosen, repos));
+    expect(result).not.toEqual(await fresh(ws, repos));
+    // Tolta la scelta si torna a prima.
+    expect(await buildTickets(ws, repos, memory, [])).toEqual(await fresh(ws, repos));
+  });
+
+  it('segnare concluso un branch fa rileggere solo il suo repository', async () => {
+    const { a, repos, memory, ws } = await three();
+    a.git('push', '-u', 'origin', 'feature/S3-1-a');
+    a.git('push', 'origin', '--delete', 'feature/S3-1-a');
+    const state = (tickets: Awaited<ReturnType<typeof buildTickets>>) => tickets[0]!.groups[0]!.branches[0]!.branch.state;
+    expect(state(await buildTickets(ws, repos, memory, [repos[0]!.id]))).toBe('check');
+    const marked = workspace({ done: { [a.path]: { 'refs/heads/feature/S3-1-a': a.git('rev-parse', 'feature/S3-1-a').trim() } } });
+    const { result, ran } = await during(() => buildTickets(marked, repos, memory, []));
+    expect(Object.keys(ran)).toEqual([a.path]);
+    expect(state(result)).toBe('done');
+    expect(state(await buildTickets(ws, repos, memory, []))).toBe('check');
+  });
+
+  it('un\'altra espressione dei ticket raggruppa di nuovo', async () => {
+    const { repos, memory } = await three();
+    const other = workspace({ ticketPattern: 'S3-[12]' });
+    const { result, ran } = await during(() => buildTickets(other, repos, memory, []));
+    expect(ran).toEqual({});
+    expect(result).toEqual(await fresh(other, repos));
+    expect(result.map((t) => t.code)).toEqual(['S3-1', 'S3-2', null]);
+  });
+
+  it('segue l\'elenco: chi non c\'è più sparisce, chi è nuovo o ha un altro percorso si legge, l\'ordine è quello di adesso', async () => {
+    const { a, b, repos, memory, ws } = await three();
+    const d = await repoWith('feature/S3-4-d');
+    const next = [await info(d, 'd'), repos[2]!, repos[0]!];
+    const { result, ran } = await during(() => buildTickets(ws, next, memory, []));
+    expect(Object.keys(ran)).toEqual([d.path]);
+    expect(result.map((t) => t.code)).toEqual(['S3-4', 'S3-3', 'S3-1']);
+    const moved = [{ ...repos[0]!, path: b.path }];
+    expect((await during(() => buildTickets(ws, moved, memory, []))).ran[b.path]).toBeGreaterThan(0);
+    expect((await during(() => buildTickets(ws, [repos[0]!], memory, []))).ran[a.path]).toBeGreaterThan(0);
+  });
+
+  it('un repository toccato si rilegge anche se chi chiede non lo indica', async () => {
+    const { a, c, repos, memory, ws } = await three();
+    a.git('branch', 'feature/S3-5-a');
+    c.git('branch', 'feature/S3-6-c');
+    memory.touch([repos[2]!.id]);
+    const result = await buildTickets(ws, repos, memory, [repos[0]!.id]);
+    expect(result).toEqual(await fresh(ws, repos));
+  });
+
+  it('un cambiamento durante la lettura non va perso: la lettura dopo lo vede', async () => {
+    const { a, repos, memory, ws } = await three();
+    const original = vi.mocked(git).getMockImplementation()!;
+    let once = false;
+    vi.mocked(git).mockImplementation((async (cwd: string, args: string[], opts?: never) => {
+      const out = await original(cwd, args, opts);
+      if (cwd === a.path && args.includes('refs/heads') && !once) {
+        once = true;
+        a.git('branch', 'feature/S3-5-a');
+        memory.touch([repos[0]!.id]);
+      }
+      return out;
+    }) as typeof git);
+    try { await buildTickets(ws, repos, memory, [repos[0]!.id]); } finally { vi.mocked(git).mockImplementation(original); }
+    expect(once).toBe(true);
+    expect(await buildTickets(ws, repos, memory, [])).toEqual(await fresh(ws, repos));
+  });
+
+  it('una lettura lenta non rimette il risultato vecchio al posto di quello nuovo', async () => {
+    const { a, repos, memory, ws } = await three();
+    const original = vi.mocked(git).getMockImplementation()!;
+    let release = () => {};
+    const gate = new Promise<void>((ok) => { release = ok; });
+    let held = false;
+    vi.mocked(git).mockImplementation((async (cwd: string, args: string[], opts?: never) => {
+      const out = await original(cwd, args, opts);
+      if (cwd === a.path && args.includes('refs/heads') && !held) { held = true; await gate; }
+      return out;
+    }) as typeof git);
+    try {
+      const slow = buildTickets(ws, repos, memory, [repos[0]!.id]);
+      await vi.waitFor(() => expect(held).toBe(true));
+      a.git('branch', 'feature/S3-5-a');
+      await buildTickets(ws, repos, memory, [repos[0]!.id]);
+      release();
+      await slow;
+    } finally { vi.mocked(git).mockImplementation(original); }
+    expect(await buildTickets(ws, repos, memory, [])).toEqual(await fresh(ws, repos));
+  });
+
+  it('una lettura non riuscita non si conserva', async () => {
+    const { a, repos, memory, ws } = await three();
+    const original = vi.mocked(git).getMockImplementation()!;
+    vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) =>
+      cwd === a.path ? Promise.reject(new Error('guasto')) : original(cwd, args, opts)) as typeof git);
+    try { expect((await buildTickets(ws, repos, memory, [repos[0]!.id])).flatMap((t) => t.groups.flatMap((g) => g.branches.map((x) => x.repo)))).not.toContain(repos[0]!.id); } finally { vi.mocked(git).mockImplementation(original); }
+    expect(await buildTickets(ws, repos, memory, [])).toEqual(await fresh(ws, repos));
+  });
+
+  it('senza indicare nulla si rilegge tutto, anche ciò che nessuno ha segnalato', async () => {
+    const { a, repos, memory, ws } = await three();
+    a.git('branch', 'feature/S3-5-a');
+    expect((await buildTickets(ws, repos, memory, [])).map((t) => t.code)).not.toContain('S3-5');
+    expect(await buildTickets(ws, repos, memory)).toEqual(await fresh(ws, repos));
   });
 });

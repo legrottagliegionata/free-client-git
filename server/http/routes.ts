@@ -1,18 +1,18 @@
 import { readFile, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { ErrorCode, GroupLine, GroupResult, GroupTarget, JobInfo, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
+import type { ChangeKind, ErrorCode, GroupLine, GroupResult, GroupTarget, JobInfo, JobLine, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
 import { readCommit, readDiff, readLog, readRefs, readReplaced, readStatus } from '../git/read';
 import { parallel, perform, type Outcome, type Priority } from '../git/queue';
 import { GitError } from '../git/run';
 import { insideRepo, parseOperation, type Context } from '../git/write';
-import { watchRepos } from '../watch';
+import { watchRepos, type Watching } from '../watch';
 import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../workspace/autofetch';
 import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
 import { discover, propose } from '../workspace/discover';
 import { outputTail, parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
-import { buildTickets } from '../workspace/tickets';
+import { buildTickets, ScanMemory } from '../workspace/tickets';
 import type { FolderChooser } from '../desktop';
 import { verifyRequest } from '../instance';
 import type { Presence } from '../lifetime';
@@ -78,6 +78,9 @@ const STATUS_PARALLEL = 8;
 // Esiti delle azioni di gruppo finite: abbastanza per ritrovarli dopo aver ricaricato la finestra, non un archivio.
 const KEEP_DONE_MS = 10 * 60_000;
 const MAX_DONE = 20;
+const REPO_IDS = /^(?:[0-9a-f]{16}(?:,[0-9a-f]{16})*)?$/;
+// Operazioni che toccano solo l'indice del loro repository.
+const INDEX_ONLY = new Set<Operation['op']>(['stage', 'unstage', 'hunk']);
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -98,9 +101,17 @@ function emptyStatus(id: RepoId, error: string): RepoStatus {
 export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; close(): Promise<void> } {
   // Ogni elenco vale solo per la configurazione da cui è nato: un lavoro partito prima di un salvataggio può rimettere qui quello vecchio.
   const discovered = new Map<string, { config: string; list: RepoInfo[] }>();
-  let watcher: { close(): void; failed(): boolean } | null = null;
+  let watcher: Watching | null = null;
   let watched = '';
+  let watchedIds = new Set<RepoId>();
   let watching: Promise<void> = Promise.resolve();
+  /** I branch già letti, per workspace. */
+  const scans = new Map<string, ScanMemory>();
+
+  function changed(repo: RepoId, what: ChangeKind): void {
+    if (what !== 'index') for (const memory of scans.values()) memory.touch([repo]);
+    deps.emit({ type: 'changed', repo, what });
+  }
 
   // L'osservatore segue i repository di ogni workspace già scoperto e si aggiorna quando la scoperta cambia.
   function refreshWatch(): Promise<void> {
@@ -110,10 +121,15 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       const key = [...all.values()].map((r) => `${r.id}=${r.path}`).sort().join('\n');
       if (key === watched && !watcher?.failed()) return;
       watched = key;
-      watcher?.close();
-      const next = watchRepos([...all.values()], (repo) => deps.emit({ type: 'changed', repo }));
+      // Prima si apre il nuovo, poi si chiude il vecchio: ciò che cambia in mezzo lo vede almeno uno dei due.
+      const old = watcher;
+      const next = watchRepos([...all.values()], changed);
       watcher = next;
-      await next.ready;
+      try { await next.ready; } finally { old?.flush(); old?.close(); }
+      // Di chi non si osservava non si sa che cosa è successo nel frattempo.
+      const blind = [...all.keys()].filter((id) => old === null || old.failed() || !watchedIds.has(id));
+      for (const memory of scans.values()) memory.touch(blind);
+      watchedIds = new Set(all.keys());
     }).catch(() => {});
     return watching;
   }
@@ -165,10 +181,11 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   }
 
   // Tutto ciò che condivide la cartella comune di git cambia insieme: il repository principale e i suoi worktree.
-  async function announce(ws: Workspace, repo: RepoInfo): Promise<void> {
+  async function announce(ws: Workspace, repo: RepoInfo, what: ChangeKind = 'refs'): Promise<void> {
+    if (what === 'index') return changed(repo.id, what);
     const root = repo.main ?? repo.id;
     const affected = (await reposOf(ws)).filter((r) => r.id === root || r.main === root).map((r) => r.id);
-    for (const id of new Set([repo.id, ...affected])) deps.emit({ type: 'changed', repo: id });
+    for (const id of new Set([repo.id, ...affected])) changed(id, what);
   }
 
   const jobs = new Map<string, { info: JobInfo; ws: string; controller: AbortController }>();
@@ -181,7 +198,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   async function runOperation(ctx: Context, operation: Operation, how?: { check?: () => Promise<void>; priority: Priority }): Promise<Outcome> {
     const { started, ...outcome } = await perform(ctx, operation, how);
     // Subito, senza aspettare l'osservatore: chi ascolta rilegge lo stato.
-    if (started) await announce(ctx.ws, ctx.repo).catch(() => {});
+    if (started) await announce(ctx.ws, ctx.repo, INDEX_ONLY.has(operation.op) ? 'index' : 'refs').catch(() => {});
     return outcome;
   }
 
@@ -312,7 +329,8 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
           if (error instanceof ConfigError) throw error;
           throw new HttpError(500, 'Impossibile salvare la configurazione: controlla il file dei workspace');
         }
-        discovered.clear();
+        // Gli altri elenchi restano, da osservare finché non si rifanno: se sono di un'altra configurazione non si usano.
+        for (const map of [discovered, scans]) for (const id of map.keys()) if (!valid.some((w) => w.id === id)) map.delete(id);
         void refreshWatch();
         await autoFetch.refresh();
         deps.emit({ type: 'workspaces' });
@@ -353,7 +371,14 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       method: 'GET', path: '/api/tickets',
       async handler({ query }) {
         const ws = await workspaceOf(required(query, 'ws'));
-        return buildTickets(ws, await reposOf(ws));
+        const named = query.get('changed');
+        if (named !== null && !REPO_IDS.test(named)) throw new HttpError(400, 'Elenco di repository non valido', 'invalid');
+        const repos = await reposOf(ws);
+        const memory = scans.get(ws.id) ?? new ScanMemory();
+        scans.set(ws.id, memory);
+        // Solo se i cambiamenti si vedono davvero ci si può fidare di ciò che si era letto.
+        const watched = watcher !== null && !watcher.failed();
+        return buildTickets(ws, repos, memory, named === null || !watched ? null : named.split(',').filter(Boolean));
       },
     },
     {

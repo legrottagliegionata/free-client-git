@@ -440,7 +440,7 @@ describe('Store', () => {
     expect(api.present.size).toBe(1);
     await visibility('hidden');
     const before = api.count('presence');
-    await settle(180_000);
+    await pass(180_000);
     expect(api.count('presence')).toBe(before + 3);
     window.dispatchEvent(new Event('pagehide'));
     await settle();
@@ -562,6 +562,125 @@ describe('Store', () => {
     api.emit({ type: 'changed', repo: 'a' });
     await settle(5_000);
     expect(api.count('tickets:w1')).toBe(reads);
+  });
+
+  describe('dopo un evento si rilegge solo ciò che può essere cambiato', () => {
+    const ONE = { code: 'S3-1', closed: false, groups: [] };
+    let store: Store;
+    let mark: number;
+    beforeEach(async () => {
+      api.ticketsBy.set('w1', [ONE]);
+      store = await started(api);
+      store.followTickets();
+      await settle(5_000);
+      mark = api.calls.length;
+      api.ticketReads.length = 0;
+    });
+    const since = () => api.calls.slice(mark).map((c) => c.name);
+    const say = (repo: string, what?: 'index' | 'refs' | 'worktrees') => api.emit({ type: 'changed', repo, what });
+
+    it('l\'indice: solo lo stato di quel repository', async () => {
+      say('a', 'index');
+      await settle(5_000);
+      expect(since()).toEqual(['status:w1:a']);
+    });
+
+    it('i riferimenti: lo stato e i ticket di quei repository, non l\'elenco', async () => {
+      say('a', 'refs');
+      say('b', 'refs');
+      say('c', 'index');
+      await settle(5_000);
+      expect(since().sort()).toEqual(['status:w1:a', 'status:w1:b', 'status:w1:c', 'tickets:w1']);
+      expect(api.ticketReads.map((ids) => ids?.toSorted())).toEqual([['a', 'b']]);
+    });
+
+    it('di più avvisi sullo stesso repository vale quello più ampio, in qualunque ordine', async () => {
+      for (const order of [['index', 'refs'], ['refs', 'index']] as const) {
+        for (const what of order) say('a', what);
+        await settle(5_000);
+        expect(api.ticketReads.splice(0)).toEqual([['a']]);
+      }
+      expect(since()).not.toContain('repos:w1');
+      say('a', 'worktrees');
+      say('a', 'index');
+      await settle(5_000);
+      expect(since()).toContain('repos:w1');
+      expect(api.ticketReads).toEqual([['a']]);
+    });
+
+    it('un avviso che non dice che cosa vale per tutto', async () => {
+      say('a');
+      await settle(5_000);
+      expect(since()).toEqual(expect.arrayContaining(['status:w1:a', 'repos:w1', 'tickets:w1']));
+    });
+
+    it('i cambiamenti arrivati durante una lettura dei ticket si leggono tutti con quella dopo', async () => {
+      const release = api.hold('tickets:w1');
+      say('a', 'refs');
+      await settle(2_000);
+      for (const repo of ['b', 'c']) { say(repo, 'refs'); await settle(500); }
+      release();
+      await settle(5_000);
+      expect(api.ticketReads.map((ids) => ids?.toSorted())).toEqual([['a'], ['b', 'c']]);
+    });
+
+    it('"Aggiorna" e il ritorno alla finestra rileggono tutto; dopo una lettura parziale anche il tempo, ma non più di una volta al minuto', async () => {
+      await store.refresh();
+      await settle(5_000);
+      expect(api.ticketReads.splice(0)).toEqual([null]);
+      window.dispatchEvent(new Event('focus'));
+      await settle(5_000);
+      expect(api.ticketReads.splice(0)).toEqual([null]);
+      // Senza cambiamenti non c'è nulla da verificare.
+      await pass(180_000);
+      expect(api.ticketReads).toEqual([]);
+      for (let n = 0; n < 60; n++) { say('a', 'refs'); await pass(3_000); }
+      const whole = api.ticketReads.filter((ids) => ids === null).length;
+      expect(whole).toBeGreaterThanOrEqual(2);
+      expect(whole).toBeLessThanOrEqual(3);
+      api.ticketReads.length = 0;
+      await pass(95_000);
+      expect(api.ticketReads.filter((ids) => ids === null).length).toBe(1);
+      api.ticketReads.length = 0;
+      await pass(180_000);
+      expect(api.ticketReads).toEqual([]);
+    });
+
+    it('dopo una lettura non riuscita la successiva è completa', async () => {
+      api.errors.set('tickets:w1', new ApiError('guasto', 500));
+      say('a', 'refs');
+      await settle(5_000);
+      api.errors.clear();
+      say('b', 'refs');
+      await settle(5_000);
+      expect(api.ticketReads).toEqual([['a'], null]);
+    });
+
+    it('un segno "concluso" non fa rileggere gli altri repository: a sapere che cosa ne dipende è il server', async () => {
+      await store.setDone(repo('a'), 'refs/heads/x', 'f'.repeat(40));
+      await settle(5_000);
+      expect(api.ticketReads).toEqual([[]]);
+    });
+
+    it('se si cambia workspace durante la lettura, al ritorno si riprende da ciò che mancava', async () => {
+      const release = api.hold('tickets:w1');
+      say('a', 'refs');
+      await settle(2_000);
+      store.selectWorkspace('w2');
+      release();
+      await settle(5_000);
+      api.ticketReads.length = 0;
+      store.selectWorkspace('w1');
+      await settle(5_000);
+      expect(api.ticketReads).toEqual([['a']]);
+    });
+
+    it('la testa di un branch cambiata senza un avviso fa comunque rileggere i ticket di quel repository', async () => {
+      api.statusBy.set('w1', [status('a', { head: 'e'.repeat(40) }), status('b'), status('c')]);
+      say('a', 'index');
+      await settle(5_000);
+      expect(api.ticketReads).toEqual([['a']]);
+    });
   });
 
   it('una lettura dei ticket non riuscita non si ripete da sola all\'infinito', async () => {

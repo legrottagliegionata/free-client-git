@@ -1061,6 +1061,7 @@ describe.skipIf(IS_WINDOWS)('hook, annullamento e coda', () => {
     repo.git('worktree', 'add', '-q', '-b', 'evento', other);
     await publish();
     const wanted = new Set([await idOf(repo.path), await idOf(other)]);
+    await new Promise((r) => setTimeout(r, 400)); // gli avvisi dei cambiamenti di prima
     const seen = new Set<string>();
     const listening = client.lines('/api/events', undefined, (line) => { if (line.type === 'changed') seen.add(line.repo); return [...wanted].every((id) => seen.has(id)); });
     await until(() => server.windows() >= 1);

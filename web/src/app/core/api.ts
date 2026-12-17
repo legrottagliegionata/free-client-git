@@ -78,7 +78,10 @@ export class Api {
 
   repos(ws: string, signal?: AbortSignal): Promise<RepoInfo[]> { return this.json('GET', '/api/repos', { query: { ws }, signal }); }
   status(ws: string, repo?: RepoId, signal?: AbortSignal): AsyncIterable<RepoStatus> { return this.lines('GET', '/api/status', { query: { ws, repo }, signal }); }
-  tickets(ws: string, signal?: AbortSignal): Promise<Ticket[]> { return this.json('GET', '/api/tickets', { query: { ws }, signal }); }
+  /** changed: i soli repository cambiati dall'ultima lettura; senza, il server rilegge tutto. */
+  tickets(ws: string, signal?: AbortSignal, changed: readonly RepoId[] | null = null): Promise<Ticket[]> {
+    return this.json('GET', '/api/tickets', { query: changed ? { ws, changed: changed.join(',') } : { ws }, signal });
+  }
   branches(ws: string, repo: RepoId, signal?: AbortSignal): Promise<BranchInfo[]> { return this.json('GET', '/api/branches', { query: { ws, repo }, signal }); }
   log(ws: string, repo: RepoId, o: { ref?: string | null; skip?: number } = {}, signal?: AbortSignal): Promise<LogPage> {
     return this.json('GET', '/api/log', { query: { ws, repo, ref: o.ref, skip: o.skip }, signal });

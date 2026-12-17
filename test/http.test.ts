@@ -625,6 +625,73 @@ describe('eventi', () => {
     return { events, changed, quiet, wsId };
   }
 
+  it('un evento dice che cosa è cambiato: l\'indice, i riferimenti o l\'elenco dei worktree', async () => {
+    const repo = await makeRepo();
+    await saveWorkspaces([workspace([repo], { id: 'w12' })]);
+    const id = ((await client.get('/api/repos?ws=w12')).body as RepoInfo[])[0]!.id;
+    const { events, quiet } = await listen('w12');
+    await quiet();
+    const what = () => [...new Set(events.filter((e) => e.repo === id).map((e) => e.what))];
+    for (const [act, expected] of [
+      [() => { repo.write('x.txt', 'x'); repo.git('add', '-A'); }, 'index'],
+      [() => { repo.git('commit', '-q', '-m', 'x'); }, 'refs'],
+      [() => { repo.git('worktree', 'add', '-q', '-b', 'wt', join(repo.path, '..', 'wt')); }, 'worktrees'],
+    ] as const) {
+      act();
+      await until(() => what().length > 0, 2000);
+      expect(what()).toEqual([expected]);
+      await quiet();
+    }
+    // Uno stage fatto da qui riguarda solo l'indice; un commit anche i riferimenti.
+    repo.write('y.txt', 'y');
+    for (const [operation, expected] of [[{ op: 'stage', paths: ['.'] }, 'index'], [{ op: 'commit', message: 'y', amend: false }, 'refs']] as const) {
+      await client.lines('/api/run', { ws: 'w12', repo: id, operation });
+      await until(() => what().length > 0, 2000);
+      expect(what()).toEqual([expected]);
+      await quiet();
+    }
+    await saveWorkspaces([ws]);
+  }, 20_000);
+
+  it('mentre si salva la configurazione non si perde ciò che cambia nei repository', async () => {
+    const repo = await makeRepo();
+    const list = workspace([repo], { id: 'w14' });
+    await client.put('/api/workspaces', [list]);
+    const id = ((await client.get('/api/repos?ws=w14')).body as RepoInfo[])[0]!.id;
+    const codes = async () => ((await client.get('/api/tickets?ws=w14&changed=')).body as { code: string | null }[]).map((t) => t.code).filter((code) => code !== null);
+    expect(await codes()).toEqual([]);
+    const { changed, quiet } = await listen('w14');
+    await quiet();
+    // Nessuno ha ancora richiesto l'elenco con la configurazione nuova.
+    await client.put('/api/workspaces', [{ ...list, name: 'altro nome' }]);
+    repo.git('branch', 'feature/S3-1-a');
+    await until(() => changed(id) > 0, 2000);
+    expect(await codes()).toEqual(['S3-1']);
+    await client.put('/api/workspaces', [ws]);
+  });
+
+  it('i ticket con "changed" comprendono ciò che il server ha visto cambiare, e senza rileggono tutto', async () => {
+    const repo = await makeRepo();
+    const other = await makeRepo();
+    await saveWorkspaces([workspace([repo, other], { id: 'w13' })]);
+    const repos = (await client.get('/api/repos?ws=w13')).body as RepoInfo[];
+    const read = async (query = '') => ((await client.get(`/api/tickets?ws=w13${query}`)).body as { code: string | null }[]).map((t) => t.code).filter((code) => code !== null);
+    expect(await read()).toEqual([]);
+    const { changed } = await listen('w13');
+    repo.git('branch', 'feature/S3-1-a');
+    const id = repos.find((r) => r.path === repo.path)!.id;
+    const theirs = repos.find((r) => r.path === other.path)!.id;
+    await until(() => changed(id) > 0, 2000);
+    // Chi chiede nomina un altro repository: quello cambiato lo sa il server.
+    expect(await read(`&changed=${theirs}`)).toEqual(['S3-1']);
+    expect(await read('&changed=')).toEqual(['S3-1']);
+    expect(await read()).toEqual(['S3-1']);
+    for (const bad of ['x', '../..', `${id},`, `${id} `]) expect((await client.get(`/api/tickets?ws=w13&changed=${encodeURIComponent(bad)}`)).status).toBe(400);
+    // Un repository che non c'è più non è un errore: l'elenco può essere cambiato nel frattempo.
+    expect((await client.get('/api/tickets?ws=w13&changed=0123456789abcdef')).status).toBe(200);
+    await saveWorkspaces([ws]);
+  });
+
   it('segue refs/remotes anche se non esisteva all\'avvio, e di nuovo dopo un push dal terminale', async () => {
     const repo = await makeRepo();
     expect(() => statSync(join(repo.path, '.git', 'refs', 'remotes'))).toThrow();

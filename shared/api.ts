@@ -72,4 +72,10 @@ export interface JobInfo {
   id: string; kind: Operation['op'] | `group-${GroupAction}`; repos: RepoId[]; started: number;
   targets?: GroupTarget[]; results?: GroupResult[]; ended?: number;
 }
-export type ServerEvent = { type: 'changed'; repo: RepoId } | { type: 'workspaces' } | { type: 'alive'; build?: string };
+/**
+ * Quanto è ampio un cambiamento. index: solo l'indice o un'operazione in sospeso di quel repository. refs: riferimenti, HEAD o
+ * configurazione, e quindi anche i ticket. worktrees: anche l'elenco dei worktree.
+ */
+export type ChangeKind = 'index' | 'refs' | 'worktrees';
+/** what assente: può essere cambiato tutto. */
+export type ServerEvent = { type: 'changed'; repo: RepoId; what?: ChangeKind } | { type: 'workspaces' } | { type: 'alive'; build?: string };
