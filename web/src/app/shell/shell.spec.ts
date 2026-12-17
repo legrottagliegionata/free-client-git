@@ -213,6 +213,26 @@ describe('Shell', () => {
       }
     });
 
+    it('con la finestra di un\'azione di gruppo aperta, o un\'azione in corso a finestra chiusa, non si ricarica', async () => {
+      api.saved = {};
+      for (const closed of [false, true]) {
+        api.build = 'vecchia';
+        const release = api.hold('result:a');
+        const page = await render(Shell, api);
+        await page.click(page.all('[data-action=fetch]')[0]!);
+        if (closed) await page.click(page.byText('[role=dialog] .dialog-foot button', 'Chiudi'));
+        expect(page.all('[role=dialog]').length).toBe(closed ? 0 : 1);
+        api.build = 'nuova';
+        api.emit({ type: 'alive', build: 'nuova' });
+        await page.settle();
+        expect([closed, reload.mock.calls.length, notice(page).length]).toEqual([closed, 0, 1]);
+        release();
+        await page.settle();
+        cleanup();
+        reload = vi.spyOn(PageVersion.prototype, 'reload').mockImplementation(() => {});
+      }
+    });
+
     it('un server che non dice la sua build non fa ricaricare', async () => {
       api.build = undefined;
       const page = await render(Shell, api);

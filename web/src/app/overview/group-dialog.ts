@@ -9,9 +9,11 @@ import { plural, titlesOf } from '../core/repos';
 import { Runs, targetKey, type FoundJob, type GroupRun } from '../core/runs';
 import { Store } from '../core/store';
 import { Badge } from '../ui/badge';
+import { Busy } from '../ui/busy';
 import { Empty } from '../ui/empty';
+import { Hint } from '../ui/hint';
 import { Icon, type IconName } from '../ui/icon';
-import { Busy } from './busy';
+import { remoteWords } from './remote-words';
 
 interface Words {
   name: string; icon: IconName; ready: string; none: string; direction: string;
@@ -66,12 +68,12 @@ interface Section { key: 'ready' | 'warned' | 'idle' | 'skipped'; title: string;
  */
 @Component({
   selector: 'app-group-panel',
-  imports: [Badge, Busy, Empty, Icon, NgTemplateOutlet],
+  imports: [Badge, Busy, Empty, Hint, Icon, NgTemplateOutlet],
   template: `
     <header class="dialog-head">
       <span class="sign"><app-icon [name]="words().icon" /></span>
       <div class="grow"><h1 id="group-title">{{ title() }}</h1><p role="status">{{ summary() }}</p></div>
-      <button type="button" class="button bare" aria-label="Chiudi la finestra" (click)="dialog.close()"><app-icon name="x" /></button>
+      <button type="button" class="button bare" aria-label="Chiudi la finestra" appHint="Chiudi" (click)="dialog.close()"><app-icon name="x" /></button>
     </header>
     @if (run(); as current) {
       <div class="progress" role="progressbar" aria-label="Avanzamento" aria-valuemin="0" [attr.aria-valuemax]="current.rows.length" [attr.aria-valuenow]="current.results().size"><span [style.width.%]="share()" [class.bad]="current.ended() && current.unsuccessful().length"></span></div>
@@ -91,8 +93,10 @@ interface Section { key: 'ready' | 'warned' | 'idle' | 'skipped'; title: string;
             <li class="result" [class.flat]="row.target.ref === null" [class.bad]="failed(result)" [attr.data-row]="key(row)">
               <app-icon class="sort" [name]="!result ? 'wait' : result.ok ? 'check' : result.code === 'cancelled' ? 'x' : 'warn'" [class.ok]="result?.ok" [class.bad]="failed(result)" />
               <ng-container [ngTemplateOutlet]="who" [ngTemplateOutletContext]="{ $implicit: row, brief: true }" />
-              <p class="outcome">@if (result) { {{ result.message }} } @else if (current.ended()) { {{ current.lost() ? 'Esito non arrivato' : 'Nessun esito: controlla il repository' }} } @else { <span class="muted">In attesa dell’esito{{ row.destination ? ', ' + words().direction.toLowerCase() + ' ' + row.destination : '' }}</span> }</p>
-              @if (result?.output; as output) { <details [open]="failed(result) && current.outcomes().failed === 1"><summary>Output di git</summary><pre tabindex="0">{{ output }}</pre></details> }
+              @let said = result ? remoteWords(result) : '';
+              @if (said) { <p class="said"><app-icon name="cloud" /><span class="unseen">Il remoto risponde: </span><span>{{ said }}</span></p> }
+              <p class="outcome" [class.muted]="said">@if (result) { {{ result.message }} } @else if (current.ended()) { {{ current.lost() ? 'Esito non arrivato' : 'Nessun esito: controlla il repository' }} } @else { <span class="muted">In attesa dell’esito{{ row.destination ? ', ' + words().direction.toLowerCase() + ' ' + row.destination : '' }}</span> }</p>
+              @if (result?.output; as output) { <details [open]="failed(result) && !said && current.outcomes().failed === 1"><summary>Output di git</summary><pre tabindex="0">{{ output }}</pre></details> }
             </li>
           }
         </ul>
@@ -111,7 +115,7 @@ interface Section { key: 'ready' | 'warned' | 'idle' | 'skipped'; title: string;
       <p class="muted grow">{{ footnote() }}</p>
       @if (run(); as current) {
         @if (!current.ended()) {
-          <button type="button" class="button" [appBusy]="current.cancelling()" (click)="runs.cancel(current)"><app-icon [name]="current.cancelling() ? 'wait' : 'x'" />Annulla</button>
+          <button type="button" class="button" [appBusy]="current.cancelling()" (click)="runs.cancel(current)"><app-icon name="x" />Annulla</button>
         } @else if (retriable().length) {
           <button type="button" class="button" (click)="retry(current)"><app-icon name="reload" />Riprova {{ retriable().length === 1 ? 'quello non riuscito' : 'i ' + retriable().length + ' non riusciti' }}</button>
         }
@@ -199,12 +203,14 @@ interface Section { key: 'ready' | 'warned' | 'idle' | 'skipped'; title: string;
     .to app-icon { margin-right: -2px; color: var(--faint); }
     .to .mono { color: var(--accent); }
     .commits { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .warning, .reason, .outcome, details { grid-column: 2 / -1; }
+    .warning, .reason, .said, .outcome, details { grid-column: 2 / -1; }
+    .said { display: flex; gap: 7px; padding-top: 4px; color: var(--bad); font-weight: 600; overflow-wrap: anywhere; white-space: pre-line; }
+    .said app-icon { margin-top: 2px; }
     .warning { display: flex; align-items: baseline; gap: 6px; padding-top: 3px; color: var(--mod); }
     .warning app-icon { width: 13px; height: 13px; transform: translateY(2px); }
     .reason, .outcome { padding-top: 2px; color: var(--muted); overflow-wrap: anywhere; }
     .skipped .name { font-weight: 500; }
-    .result.bad .outcome { color: var(--bad); }
+    .result.bad .outcome:not(.muted) { color: var(--bad); }
     .flat .outcome { grid-column: 3 / -1; padding: 0; }
     .flat details { grid-column: 3 / -1; }
     details { min-width: 0; margin-top: 4px; font-size: 12px; }
@@ -246,6 +252,7 @@ export class GroupPanel {
 
   protected readonly key = (row: GroupRow) => targetKey(row.target);
   protected readonly short = shortRef;
+  protected readonly remoteWords = remoteWords;
   protected readonly commits = (count: number) => plural(count, 'commit', 'commit');
   protected readonly failed = (result: GroupResult | undefined) => result !== undefined && !result.ok && result.code !== 'cancelled';
   protected readonly words = computed(() => WORDS[this.action()]);

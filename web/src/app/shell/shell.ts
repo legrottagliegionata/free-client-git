@@ -2,6 +2,7 @@ import { Dialog } from '@angular/cdk/dialog';
 import { Component, effect, inject, untracked, viewChild } from '@angular/core';
 import { Api } from '../core/api';
 import { PageVersion } from '../core/page-version';
+import { Runs } from '../core/runs';
 import { Store } from '../core/store';
 import { Overview } from '../overview/overview';
 import { Busy } from '../ui/busy';
@@ -104,6 +105,7 @@ export class Shell {
   protected readonly api = inject(Api);
   protected readonly store = inject(Store);
   protected readonly version = inject(PageVersion);
+  private readonly runs = inject(Runs);
   private readonly dialog = inject(Dialog);
   protected readonly sidebar = viewChild(Sidebar);
   private readonly search = viewChild(RepoSearch);
@@ -114,9 +116,10 @@ export class Shell {
     effect(() => {
       if (this.store.active() && this.api.folder() !== null) untracked(() => this.dialog.open(WorkspaceSetup, SETUP_DIALOG));
     });
+    // Un'azione di gruppo conta finché qualcuno non ne ha visto l'esito: ricaricando si perderebbe.
     effect(() => {
       const build = this.store.build();
-      if (build !== null) untracked(() => this.version.compare(build, this.dialog.openDialogs.length > 0 || isWriting()));
+      if (build !== null) untracked(() => this.version.compare(build, this.dialog.openDialogs.length > 0 || this.runs.mine().length > 0 || isWriting()));
     });
   }
 

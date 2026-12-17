@@ -92,3 +92,6 @@ export function branchText(s: RepoStatus | undefined): string | null {
 
 /** Il branch senza il prefisso fino alla prima barra (feature/, hotfix/), dove lo spazio è poco e il nome intero si legge altrove. */
 export const shortBranch = (branch: string): string => branch.slice(branch.indexOf('/') + 1) || branch;
+
+/** Il branch intero se entra in questo numero di caratteri, altrimenti senza il prefisso. */
+export const fitBranch = (branch: string, room: number): string => (branch.length > room ? shortBranch(branch) : branch);

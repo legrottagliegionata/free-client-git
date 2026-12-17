@@ -1,6 +1,6 @@
 import type { BranchInfo, GroupTarget, RepoId, RepoInfo, RepoStatus, Ticket, TicketBranch, Workspace } from '../../../../shared/api';
 import { integrationName, pullsAlone, pushOf, shortRef, stateOf, stateText, type PushKind, type StateLabel } from '../core/branch-state';
-import { titlesOf } from '../core/repos';
+import { shortBranch, titlesOf } from '../core/repos';
 
 /** Oltre questo numero i branch solo sul remoto di un ticket stanno in una riga sola. */
 const MANY_REMOTE = 3;
@@ -38,9 +38,10 @@ export interface TicketCard extends Actions {
 
 /** Il nome del branch senza il tipo (feature/) e senza il codice: "cache-in-transazione". */
 function titleOf(branch: string, code: string): string {
-  const own = branch.slice(branch.lastIndexOf('/') + 1);
+  const own = shortBranch(branch);
   const at = code === '' ? -1 : own.indexOf(code);
-  return (at < 0 ? own : own.slice(0, at) + own.slice(at + code.length)).replace(/^[-_.]+|[-_.]+$/g, '');
+  const parts = at < 0 ? [own] : [own.slice(0, at), own.slice(at + code.length)];
+  return parts.map((part) => part.replace(/^[-_./]+|[-_./]+$/g, '')).filter(Boolean).join('-');
 }
 
 /** Di più nomi, le parole con cui cominciano tutti; vuoto se non ne hanno in comune. */

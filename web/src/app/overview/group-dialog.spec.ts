@@ -80,6 +80,20 @@ describe('GroupDialog', () => {
     expect(textOf(box(page))).toContain('1 riuscito, 1 non riuscito');
   });
 
+  it('di un push rifiutato si legge prima il motivo scritto dal remoto, poi la frase generica; il resto è nell\'output', async () => {
+    const output = 'remote: Resolving deltas: 100% (3/3), done.\nremote: \nremote: Serve l\'approvazione di <b>due</b> colleghi   \nremote: Vedi S3-1\nerror: failed to push some refs';
+    api.outcomes.set('a', { ok: false, code: 'rejected', message: 'Il push è stato rifiutato: leggi l\'output di git', output });
+    api.outcomes.set('b', { ok: false, code: 'failed', message: 'L\'hook pre-push ha fermato il push', output: 'remote: scritto dall\'hook' });
+    const page = await open('push');
+    await page.click(confirm(page));
+    const said = row(page, 'a').querySelector('.said')!;
+    expect(textOf(said)).toBe('Il remoto risponde: Serve l\'approvazione di <b>due</b> colleghi Vedi S3-1');
+    expect(said.compareDocumentPosition(row(page, 'a').querySelector('.outcome')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect([row(page, 'a').querySelector('details')!.open, row(page, 'a').querySelector('pre')!.textContent]).toEqual([false, output]);
+    // Un hook locale può scrivere qualunque cosa: non si attribuisce al remoto.
+    expect(row(page, 'b').querySelector('.said')).toBeNull();
+  });
+
   it('a fine esecuzione "Riprova" riguarda solo le righe fallite', async () => {
     api.outcomes.set('b', { ok: false, code: 'failed', message: 'Non riuscito' });
     const page = await open('push');

@@ -3,26 +3,28 @@ import { plural } from '../core/repos';
 import { Store } from '../core/store';
 import { Runs, type FoundJob, type GroupRun } from '../core/runs';
 import { GroupDialog, jobName, runName } from '../overview/group-dialog';
+import { Busy } from '../ui/busy';
+import { Hint } from '../ui/hint';
 import { Icon, type IconName } from '../ui/icon';
 
 /** Riga in fondo: stato del server, lettura in corso, numeri del workspace, fetch automatico. */
 @Component({
   selector: 'app-status-bar',
-  imports: [Icon],
+  imports: [Busy, Hint, Icon],
   template: `
     <span><span class="dot" [class.off]="store.offline()" [class.busy]="store.refreshing() && !store.offline()"></span>{{ state() }}</span>
     <span>{{ count() }}</span>
     @for (run of background(); track run) {
       <span class="run">
         <button type="button" [class.bad]="troubled(run)" (click)="groups.reopen(run)"><app-icon class="small" [name]="iconOf(run)" />{{ nameOf(run) }}</button>
-        @if (run.ended()) { <button type="button" [attr.aria-label]="'Togli ' + nameOf(run)" (click)="runs.forget(run)"><app-icon class="small" name="x" /></button> }
-        @else { <button type="button" [attr.aria-label]="'Annulla ' + nameOf(run)" [attr.aria-busy]="run.cancelling() ? true : null" (click)="runs.cancel(run)"><app-icon class="small" name="x" /></button> }
+        @if (run.ended()) { <button type="button" [attr.aria-label]="'Togli ' + nameOf(run)" appHint="Togli" (click)="runs.forget(run)"><app-icon class="small" name="x" /></button> }
+        @else { <button type="button" [attr.aria-label]="'Annulla ' + nameOf(run)" appHint="Annulla" [appBusy]="run.cancelling()" (click)="runs.cancel(run)"><app-icon class="small" name="x" /></button> }
       </span>
     }
     @for (job of runs.others(); track job.info.id) {
       <span class="run">
         <button type="button" (click)="groups.openJob(job)"><app-icon class="small" name="wait" />{{ jobText(job) }}</button>
-        <button type="button" [attr.aria-label]="'Annulla ' + jobText(job)" (click)="runs.cancelJob(job.info.id)"><app-icon class="small" name="x" /></button>
+        <button type="button" [attr.aria-label]="'Annulla ' + jobText(job)" appHint="Annulla" (click)="runs.cancelJob(job.info.id)"><app-icon class="small" name="x" /></button>
       </span>
     }
     <span class="unseen" role="status">{{ finished() }}</span>

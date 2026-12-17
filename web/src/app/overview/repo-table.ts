@@ -2,13 +2,17 @@ import { Component, computed, ElementRef, inject, input, output, signal, viewChi
 import type { BranchInfo, RepoId, RepoInfo } from '../../../../shared/api';
 import { integrationName, shortRef, stateOfRepo, stateText } from '../core/branch-state';
 import { ago, Clock } from '../core/clock';
-import { branchText, titlesOf } from '../core/repos';
+import { branchText, fitBranch, titlesOf } from '../core/repos';
 import { Store } from '../core/store';
 import { moveFocus, VERTICAL } from '../shell/tab-keys';
 import { Badge } from '../ui/badge';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
 import { StateBadge } from './state-badge';
+
+/** Quanti caratteri di un branch entrano nella sua colonna, e sotto il nome quando la colonna non c'è. */
+const ROOM = 28;
+const ROOM_UNDER = 22;
 
 /** Una riga per cartella di lavoro: i repository e, rientrati, i loro worktree. */
 @Component({
@@ -29,11 +33,11 @@ import { StateBadge } from './state-badge';
             <td class="box"><label><input type="checkbox" [checked]="selected().has(row.repo.id)" [tabindex]="reachable() === row.repo.id ? 0 : -1" [attr.aria-label]="'Seleziona ' + row.full" (change)="toggle(row.repo.id)"></label></td>
             <th class="repo" scope="row">
               <span class="line"><app-icon [name]="row.title.worktree ? 'worktree' : 'repo'" /><span class="what"><span class="name">{{ row.name }}</span> @if (row.place) { <span class="place">{{ row.place }}</span> }</span></span>
-              <span class="under mono">{{ row.branch }}</span>
-              <button type="button" class="open" [tabindex]="reachable() === row.repo.id ? 0 : -1" [attr.aria-label]="'Apri ' + row.full" [appHint]="row.hint" (click)="store.openRepo(row.repo.id)"></button>
+              <span class="under mono">{{ row.under }}</span>
+              <button type="button" class="open" [tabindex]="reachable() === row.repo.id ? 0 : -1" [attr.aria-label]="row.label" [appHint]="row.hint" (click)="store.openRepo(row.repo.id)"></button>
             </th>
             @if (row.error !== undefined) { <td class="failed" colspan="7"><app-icon name="warn" />{{ row.error }}</td> } @else {
-              <td class="branch mono">@if (row.branch === null) { <span class="bone"></span> } @else { {{ row.branch }} }</td>
+              <td class="branch mono">@if (row.column === null) { <span class="bone"></span> } @else { {{ row.column }} }</td>
               <td class="state"><div>
                 @if (row.pending) { <app-badge tone="bad" icon="warn">{{ row.pending }}</app-badge> }
                 @if (row.state; as state) { @if (state.kind === 'aligned') { <span class="muted">{{ state.text }}</span> } @else { <app-state-badge [state]="state" /> } }
@@ -82,7 +86,6 @@ import { StateBadge } from './state-badge';
     .state > div { display: flex; align-items: center; gap: 6px; }
     .under { display: none; }
     .open { position: absolute; inset: 0; border: 0; background: none; }
-    .open:focus-visible { border-radius: var(--radius-small); outline-offset: -2px; }
     .failed { color: var(--bad); }
     .failed app-icon { margin-right: 6px; vertical-align: -3px; }
     @container overview (width < 1060px) {
@@ -126,9 +129,11 @@ export class RepoTable {
     const missing = !info || info.missing === null || info.state === 'new' ? '' : info.missing === 0 ? `tutto in ${integrationName(into)}` : `${info.missing} non in ${integrationName(into)}`;
     const fetched = !status?.hasRemote ? '' : status.lastFetch === null ? 'mai' : ago(status.lastFetch, this.clock.now());
     const branch = branchText(status);
+    const fit = (room: number) => (status?.error === undefined && status?.branch ? fitBranch(status.branch, room) : branch);
     return {
       // Sotto il suo repository basta il nome della cartella; da solo il worktree deve dire di chi è.
-      repo, title, full, name: repo.name, place: repo.main === null ? title.place : shown.has(repo.main) ? '' : `di ${title.name}`, error: status?.error, branch, state, pending: status?.pending ?? null, files: status?.files.length ?? 0,
+      repo, title, full, name: repo.name, place: repo.main === null ? title.place : shown.has(repo.main) ? '' : `di ${title.name}`, error: status?.error, state,
+      column: fit(ROOM), under: fit(ROOM_UNDER), label: [`Apri ${full}`, branch].filter(Boolean).join(', '), pending: status?.pending ?? null, files: status?.files.length ?? 0,
       // Stash e altri branch sono del repository intero: il worktree non li ripete.
       others: repo.main === null ? status?.otherAhead ?? 0 : 0, stash: repo.main === null ? status?.stash ?? 0 : 0,
       missing, waiting: counted && this.branches() === null && this.store.ticketsError() === null, fetched,

@@ -3,13 +3,13 @@ import { CdkMenu, CdkMenuItem, CdkMenuTrigger } from '@angular/cdk/menu';
 import { NgTemplateOutlet } from '@angular/common';
 import { afterNextRender, Component, ElementRef, inject, Injector, input, resource, signal, viewChild } from '@angular/core';
 import type { GroupAction, GroupTarget } from '../../../../shared/api';
-import { plural } from '../core/repos';
+import { fitBranch, plural } from '../core/repos';
 import { Store } from '../core/store';
 import { ask } from '../ui/confirm';
 import { Badge } from '../ui/badge';
+import { Busy } from '../ui/busy';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
-import { Busy } from './busy';
 import { GroupDialog } from './group-dialog';
 import { OverviewMemory } from './memory';
 import { StateBadge } from './state-badge';
@@ -17,6 +17,9 @@ import type { Actions, BranchRow, TicketCard } from './tickets-view';
 
 /** Oltre questo numero le tab non si aprono senza chiedere. */
 const MANY_TABS = 8;
+/** Quanti caratteri di un branch entrano nella sua colonna, larga e stretta. */
+const ROOM = 52;
+const ROOM_NARROW = 19;
 
 /** Commit del branch di integrazione che sembra aver portato il branch: il titolo arriva dopo l'hash. */
 @Component({
@@ -87,7 +90,7 @@ class FoundCommit {
       <li [attr.data-branch]="row.key">
         <app-icon [name]="row.worktree ? 'worktree' : 'repo'" />
         <span class="what"><span class="name">{{ row.name }}</span> @if (row.place) { <span class="place">{{ row.place }}</span> }</span>
-        <span class="mono branch">@if (!titled) { {{ row.branchName }} }</span>
+        <span class="mono branch">@if (!titled) { <span class="wide">{{ fit(row.branchName, room) }}</span><span class="narrow">{{ fit(row.branchName, roomNarrow) }}</span> }</span>
         <span><app-state-badge [state]="row.state" /></span>
         <span class="muted">{{ row.missing }}</span>
         <span class="muted">{{ row.late }}</span>
@@ -130,7 +133,7 @@ class FoundCommit {
       <div class="told" role="status">
         <app-icon name="check" /><span><span class="mono">{{ said.branchName }}</span> in {{ said.name }} è segnato concluso.</span>
         <button type="button" class="button quiet" #undo (click)="mark(said, false)"><app-icon name="undo" />Annulla</button>
-        <button type="button" class="button bare small" aria-label="Chiudi l’avviso" (click)="told.set(null)"><app-icon class="small" name="x" /></button>
+        <button type="button" class="button bare small" aria-label="Chiudi l’avviso" appHint="Chiudi l’avviso" (click)="told.set(null)"><app-icon class="small" name="x" /></button>
       </div>
     }
   `,
@@ -140,12 +143,11 @@ class FoundCommit {
     .head > :not(h2) { flex: none; }
     h2 { flex: 1 1 0; min-width: 0; height: 100%; }
     .toggle { display: flex; align-items: center; gap: 10px; width: 100%; height: 100%; padding: 0 0 0 12px; border: 0; background: none; text-align: left; white-space: nowrap; }
-    .toggle:focus-visible, .others:focus-visible { border-radius: var(--radius-card); outline-offset: -3px; }
+    .narrow { display: none; }
     .toggle > app-icon { color: var(--faint); }
     .code { flex: none; padding: 3px 8px; border-radius: var(--radius-small); background: var(--accent-bg); color: var(--accent); font-size: 12px; font-weight: 700; }
     .title { min-width: 0; overflow: hidden; font-size: 13.5px; font-weight: 640; text-overflow: ellipsis; }
     .count { flex: none; color: var(--muted); font-weight: 400; }
-    .button.small:not(.bare) { height: 28px; }
     .dots { width: 28px; padding: 0; }
     li, .others { --side: 14px; display: grid; grid-template-columns: 18px 232px minmax(150px, 1fr) 150px 132px 84px 24px; grid-template-rows: 36px; column-gap: 12px; align-items: center; padding: 0 var(--side); border-top: 1px solid var(--line2); }
     .grouped li { grid-template-columns: 18px 232px minmax(150px, 1fr) 150px 132px 56px 52px; }
@@ -158,7 +160,6 @@ class FoundCommit {
     .branch { color: var(--muted); }
     /* Tutta la riga apre il repository; gli altri pulsanti le stanno sopra. */
     .open { position: absolute; inset: 0; border: 0; background: none; }
-    .open:focus-visible { border-radius: var(--radius-small); outline-offset: -2px; }
     .tail { display: flex; align-items: center; justify-content: flex-end; gap: 6px; color: var(--faint); }
     .tail .button, .note .button { position: relative; }
     .note { display: flex; grid-column: 2 / -1; align-items: center; gap: 10px; min-width: 0; min-height: 26px; margin-top: -6px; padding-bottom: 5px; color: var(--muted); font-size: 12px; }
@@ -178,6 +179,7 @@ class FoundCommit {
       li { grid-template-columns: 18px minmax(120px, 1fr) minmax(90px, 1fr) 142px 118px 54px 18px; column-gap: 8px; }
       .grouped li { grid-template-columns: 18px minmax(120px, 1fr) minmax(90px, 1fr) 142px 118px 54px 44px; }
       .wide { display: none; }
+      .narrow { display: inline; }
       .head .quiet { width: 28px; padding: 0; }
       .note > span { white-space: normal; }
     }
@@ -195,6 +197,9 @@ export class TicketList {
   protected readonly told = signal<BranchRow | null>(null);
   protected readonly saving = signal<string | null>(null);
 
+  protected readonly fit = fitBranch;
+  protected readonly room = ROOM;
+  protected readonly roomNarrow = ROOM_NARROW;
   protected readonly repositories = (count: number) => plural(count, 'repository', 'repository');
   protected readonly branches = (count: number) => plural(count, 'branch', 'branch');
   protected isOpen(card: TicketCard): boolean { return this.store.open()[`ticket:${card.code}`] ?? !card.closed; }

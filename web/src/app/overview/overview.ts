@@ -1,8 +1,8 @@
 import { afterRenderEffect, Component, computed, DestroyRef, ElementRef, inject, viewChild } from '@angular/core';
-import type { GroupAction, GroupTarget, RepoId } from '../../../../shared/api';
+import type { GroupAction, GroupTarget, RepoId, RepoStatus } from '../../../../shared/api';
 import { pullsAlone, pushOf } from '../core/branch-state';
 import { ago, Clock } from '../core/clock';
-import { plural } from '../core/repos';
+import { plural, titlesOf } from '../core/repos';
 import { Store } from '../core/store';
 import type { OverviewView } from '../core/ui-state';
 import { Empty } from '../ui/empty';
@@ -17,6 +17,8 @@ import { TicketList } from './ticket-list';
 import { branchIndex, matches, ticketCards } from './tickets-view';
 
 const VIEWS: readonly Segment[] = [{ key: 'repos', label: 'Repository', icon: 'repo' }, { key: 'tickets', label: 'Ticket', icon: 'tag' }];
+/** Quanti repository nominare prima di dire solo quanti altri sono. */
+const NAMED = 4;
 const NAMES: Record<GroupAction, { label: string; icon: IconName }> = {
   fetch: { label: 'Fetch', icon: 'sync' }, pull: { label: 'Pull', icon: 'down' }, push: { label: 'Push', icon: 'up' },
 };
@@ -34,7 +36,7 @@ const NAMES: Record<GroupAction, { label: string; icon: IconName }> = {
       <span class="grow"></span>
       @if (chosen().size) {
         <p class="chosen"><span role="status">{{ chosenText() }}</span><button type="button" class="button bare small" aria-label="Deseleziona tutti" appHint="Deseleziona tutti" (click)="select(none)"><app-icon class="small" name="x" /></button></p>
-      } @else if (fetched(); as text) { <p class="fetched">{{ text }}</p> }
+      } @else if (fetched(); as text) { <p class="fetched" [appHint]="text.about"><span>{{ text.shown }}</span><span class="unseen">{{ text.about }}</span></p> }
       @for (action of actions(); track action.key) {
         <button type="button" class="button" [class.primary]="action.key === 'push'" [attr.data-action]="action.key" [disabled]="!store.loaded() || !store.repos().length" [attr.aria-label]="action.about" [appHint]="action.about" (click)="run(action.key)">
           <app-icon [name]="action.icon" />{{ action.label }}
@@ -144,12 +146,20 @@ export class Overview {
   /** I numeri prima di ↑ e ↓ valgono all'ultimo fetch: si dice quello più vecchio, perché è il repository meno aggiornato a ingannare. */
   protected readonly fetched = computed(() => {
     const all = [...this.store.status().values()].filter((s) => s.error === undefined && s.hasRemote);
-    if (!all.length) return '';
-    const never = this.store.repos().filter((r) => r.main === null && all.some((s) => s.id === r.id && s.lastFetch === null)).length;
-    if (never) return all.every((s) => s.lastFetch === null) ? 'Nessun fetch finora' : `Fetch mai fatto in ${plural(never, 'repository', 'repository')}`;
-    const dates = all.map((s) => s.lastFetch!);
-    const [oldest, newest] = [Math.min(...dates), Math.max(...dates)].map((at) => ago(at, this.clock.now()));
-    return oldest === newest ? `Ultimo fetch ${oldest}` : `Fetch più vecchio ${oldest}`;
+    if (!all.length) return null;
+    const titles = titlesOf(this.store.repos());
+    // Il fetch è del repository intero: i worktree riportano la stessa data.
+    const namesWhere = (test: (s: RepoStatus) => boolean) => {
+      const names = this.store.repos().filter((r) => r.main === null && all.some((s) => s.id === r.id && test(s))).map((r) => { const { name, place } = titles.get(r.id)!; return place ? `${name} (${place})` : name; });
+      return { count: names.length, list: names.slice(0, NAMED).join(', ') + (names.length > NAMED ? ` e altri ${names.length - NAMED}` : '') };
+    };
+    const never = namesWhere((s) => s.lastFetch === null);
+    if (never.count) return all.every((s) => s.lastFetch === null) ? { shown: 'Nessun fetch finora', about: 'Vale per tutti i repository' } : { shown: `Fetch mai fatto in ${plural(never.count, 'repository', 'repository')}`, about: `Mai fatto in ${never.list}` };
+    const when = (s: RepoStatus) => ago(s.lastFetch!, this.clock.now());
+    const dates = all.toSorted((a, b) => a.lastFetch! - b.lastFetch!);
+    const [oldest, newest] = [when(dates[0]!), when(dates.at(-1)!)];
+    if (oldest === newest) return { shown: `Ultimo fetch ${oldest}`, about: 'Vale per tutti i repository' };
+    return { shown: `Fetch più vecchio ${oldest}`, about: `Il più vecchio è di ${namesWhere((s) => when(s) === oldest).list}` };
   });
 
   // Quanti branch l'anteprima selezionerebbe da sola: null finché non si può dire.

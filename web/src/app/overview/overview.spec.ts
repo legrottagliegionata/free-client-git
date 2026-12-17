@@ -1,7 +1,9 @@
+import { getDebugNode } from '@angular/core';
 import type { RepoStatus } from '../../../../shared/api';
 import { ApiError } from '../core/api';
 import { branch, changes, FakeApi, groupRow, inRepo, onRemote, repo, SHA, status, ticket, workspace } from '../testing/fake-api';
 import { cleanup, render, textOf, type Page } from '../testing/render';
+import { Hint } from '../ui/hint';
 import { Overview } from './overview';
 
 const CACHE = 'feature/S3-704-cache-in-transazione';
@@ -61,16 +63,17 @@ describe('Panoramica', () => {
       for (const id of ['core', 'utils', 'jdbc', 'docs']) set(id, { lastFetch: Date.now() - 4 * 60_000 - 5_000 });
       const page = await open();
       expect(textOf(row(page, 'core'))).toContain('4 minuti fa');
-      expect(textOf(page.all('.fetched')[0])).toBe('Ultimo fetch 4 minuti fa');
+      const [shown, about] = ['.fetched > span:first-child', '.fetched > .unseen'];
+      expect([shown, about].map((s) => textOf(page.all(s)[0]))).toEqual(['Ultimo fetch 4 minuti fa', 'Vale per tutti i repository']);
       // Il numero più debole è quello che conta: basta un repository vecchio.
       set('core', { lastFetch: Date.now() - 3 * 86_400_000 - 5_000 });
       await page.store.refresh();
       await page.settle();
-      expect(textOf(page.all('.fetched')[0])).toBe('Fetch più vecchio 3 giorni fa');
+      expect([shown, about].map((s) => textOf(page.all(s)[0]))).toEqual(['Fetch più vecchio 3 giorni fa', 'Il più vecchio è di core']);
       set('core', { lastFetch: null });
       await page.store.refresh();
       await page.settle();
-      expect(textOf(page.all('.fetched')[0])).toBe('Fetch mai fatto in 1 repository');
+      expect([shown, about].map((s) => textOf(page.all(s)[0]))).toEqual(['Fetch mai fatto in 1 repository', 'Mai fatto in core']);
     });
 
     it('mostra branch, modifiche, stash e operazioni in sospeso; un worktree sta sotto il suo repository e un errore si legge', async () => {
@@ -85,6 +88,41 @@ describe('Panoramica', () => {
       // Lo stash è del repository intero: il worktree non lo ripete.
       expect(textOf(row(page, 'core-704'))).not.toContain('stash');
       expect(textOf(row(page, 'rotto'))).toContain('non esiste più');
+    });
+
+    it('un branch che non ci sta perde il prefisso, come nella barra laterale, ma resta intero nel nome accessibile', async () => {
+      const long = 'feature/S3-704/cache-in-transazione';
+      set('core', { branch: long });
+      set('utils', { branch: 'feature/S3-1' });
+      api.ticketsBy.set('w1', [ticket('S3-704', [inRepo('core', branch(long))])]);
+      const page = await open();
+      expect(['core', 'utils'].map((id) => textOf(row(page, id).querySelector('td.branch')))).toEqual(['S3-704/cache-in-transazione', 'feature/S3-1']);
+      expect(row(page, 'core').querySelector('button.open')!.getAttribute('aria-label')).toBe(`Apri core, ${long}`);
+      page.store.setView('tickets');
+      await page.settle();
+      const [line] = branches(page, 'S3-704');
+      expect([textOf(line!.querySelector('.branch .wide')), textOf(line!.querySelector('.branch .narrow'))]).toEqual([long, 'S3-704/cache-in-transazione']);
+      expect(line!.querySelector('button.open')!.getAttribute('aria-label')).toContain(long);
+      expect(textOf(card(page, 'S3-704').querySelector('.title'))).toBe('cache-in-transazione');
+    });
+
+    it('ogni pulsante di sola icona ha un suggerimento, anche nella finestra delle azioni', async () => {
+      api.ticketsBy.set('w1', [ticket('S3-650', [inRepo('core', branch('feature/S3-650-a', { state: 'ahead', ahead: 1 })), inRepo('docs', branch('feature/S3-650-b', { state: 'check', gone: true, missing: 1 }))])]);
+      api.groupRows = [groupRow('core', 'feature/S3-650-a')];
+      const page = await open();
+      const check = (least: number) => {
+        const bare = page.all('.button.bare, .button.dots');
+        expect(bare.length).toBeGreaterThanOrEqual(least);
+        expect(bare.filter((b) => !getDebugNode(b)!.injector.get(Hint, null)).map((b) => b.getAttribute('aria-label'))).toEqual([]);
+      };
+      await page.click(row(page, 'core').querySelector('input')!);
+      check(1);
+      page.store.setView('tickets');
+      await page.settle();
+      await page.click(page.byText('button', 'Segna concluso'));
+      check(3);
+      await page.click(toolbar(page, 'push'));
+      check(4);
     });
 
     it('i conteggi "non in" arrivano dopo, senza ricreare le righe', async () => {
