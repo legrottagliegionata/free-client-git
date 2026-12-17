@@ -6,7 +6,7 @@ Eseguita il 17 dicembre 2026 su un Mac con M4 Pro e 24 GB di memoria: macOS 27.2
 
 | Che cosa | Atteso | Risultato |
 |---|---|---|
-| Synergy3, prime righe con lo stato | 0,5 s | **0,53 s**, appena oltre |
+| Synergy3, prime righe con lo stato | 0,5 s | **0,53 s**, appena oltre; corretto dopo, vedi sotto |
 | Synergy3, stato di tutti i repository | 2 s | 0,87 s |
 | I repository veri non cambiano | nessuna differenza | nessuna differenza |
 | Scritture su copie, confrontate con git | tutte corrette | tutte corrette |
@@ -27,7 +27,9 @@ Solo letture, attraverso il server, con la configurazione in una cartella tempor
 | Ticket, letture successive | 0,30 s | 0,23 s | 0,10 s |
 | Grafo del repository più grande | 0,05 s | 0,07 s | 0,06 s |
 
-**Prime righe di Synergy3.** Nelle diverse prove la mediana è stata tra 0,53 e 0,65 s. Quasi tutto il tempo serve a comporre l'elenco, e circa 0,2 s vanno nel chiedere i worktree a un repository per volta. In una prova, chiedendoli insieme, la prima riga è arrivata in 0,35-0,45 s: la modifica non è stata fatta in questa verifica.
+**Prime righe di Synergy3.** Nelle diverse prove la mediana è stata tra 0,53 e 0,65 s. Quasi tutto il tempo serve a comporre l'elenco, e circa 0,2 s vanno nel chiedere i worktree a un repository per volta. In una prova, chiedendoli insieme, la prima riga è arrivata in 0,35-0,45 s.
+
+*Dopo la verifica* la modifica è stata fatta. Misurata su 35 repository finti con 14 worktree, la prima riga passa da 0,41 a 0,22 s e l'elenco da 0,37 a 0,18 s. Su Synergy3 la misura non è stata ripetuta.
 
 **Ticket di Synergy2.** Il tempo va in due controlli, ripetuti per ognuno dei 180 branch: quali commit sono già nel branch di integrazione con un altro hash, e quali merge portano contenuto proprio. Il secondo avviava un processo per ogni merge di ogni branch: ora ne guarda più d'uno per volta, e ogni merge una volta sola. I processi scendono da 841 a 313 e il primo calcolo da circa 4 a circa 3 s. I risultati sono identici a prima nei tre workspace e in 8 storie casuali piene di merge. Con il Mac molto carico si sono visti ancora 6 s. Il calcolo si ripete, per un repository, quando si sposta il suo branch di integrazione.
 
@@ -37,7 +39,7 @@ Solo letture, attraverso il server, con la configurazione in una cartella tempor
 
 Prima e dopo ogni gruppo di letture sono state calcolate le impronte di indice, HEAD, riferimenti, `packed-refs`, configurazione e stash, leggendo i file senza usare git: 2.303 file di 96 repository e 15 worktree. Tra la prima e l'ultima, in 33 minuti, non c'è nessuna differenza e non è rimasto nessun file temporaneo o di blocco.
 
-Una precisazione: per controllare i merge git crea per un istante una cartella temporanea dentro `.git/objects`, e poi la toglie. Se il processo venisse chiuso di forza proprio allora, la cartella resterebbe lì: non fa danni, e git la elimina con la pulizia periodica.
+Una precisazione: durante questa verifica, per controllare i merge, git creava per un istante una cartella temporanea dentro `.git/objects`. *Dopo la verifica* è stato corretto: quella cartella sta tra i dati di GitWorkspaces e si toglie subito, oppure al prossimo avvio se il server è stato chiuso di forza. Su un repository di prova, dopo ognuna delle letture, sotto `.git` non cambia la data di nessun file e di nessuna cartella.
 
 ## Scritture su copie
 
@@ -64,5 +66,5 @@ Con la sola tastiera: ricerca, apertura di un repository, stage di un file e di 
 - **Safari e Firefox**: solo Chrome.
 - **Lettori di schermo**: controllati nomi e ordine del fuoco, non l'ascolto con VoiceOver o altri.
 - **Node 22.22.3**, la versione minima: i test hanno usato Node 26; con Node 24 è stata provata solo la lettura di un workspace. Una versione più vecchia del minimo viene rifiutata con un messaggio chiaro.
-- **git 2.35**, la versione minima: usato solo git 2.54. Il controllo dei merge usa `--remerge-diff`, che risulta introdotto dopo, con la 2.36. Con un git a cui è stata tolta quell'opzione, un branch concluso che contiene un merge pulito di develop risulta ancora da integrare: un errore prudente, ma da decidere se alzare la versione minima.
+- **git 2.36**, la versione minima: usato solo git 2.54. Il minimo era 2.35, ma il controllo dei merge usa `--remerge-diff`, che secondo le note di rilascio di git arriva con la 2.36.0. Una versione più vecchia viene rifiutata all'avvio con un messaggio chiaro.
 - **Remoti veri**: fetch, pull e push attraverso la rete, con le credenziali dell'utente.

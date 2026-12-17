@@ -1,6 +1,6 @@
 // Schermate dell'interfaccia con i repository finti della demo: node scripts/shots.mjs <folder> [scene…]
 // Prima serve "pnpm build". Usa Chrome o Edge senza finestra, con profilo e cartella personale temporanei: quelli dell'utente non si toccano.
-// Nessuna attesa è senza limite, quindi finisce sempre.
+// Nessuna attesa è senza limite, e neanche una scena intera: finisce sempre.
 // Di ogni schermata controlla anche la console e il contrasto dei testi: un problema fa uscire con 1. Per aggiungerne una basta una voce in SCENES.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,6 +12,7 @@ const WAIT_MS = 15_000;
 const ANSWER_MS = 30_000;
 const START_MS = 60_000;
 const STOP_MS = 5_000;
+const SCENE_MS = 90_000;
 const LARGE = { width: 1440, height: 900 };
 const SMALL = { width: 1024, height: 700 };
 const TABS = ['piattaforma-ui', 'portal in clienti', 'piattaforma-jdbc', 'fw-lingue', 'portal in piattaforma', 'modulo-traduzioni'];
@@ -22,10 +23,18 @@ const ready = async (page) => {
   // I numeri degli altri workspace arrivano dopo e spostano ciò che sta alla loro destra.
   await page.until(() => !document.querySelector('#ws-gestionale') || document.querySelector('#ws-gestionale app-badge'));
 };
+/** Della tab tagliata dal bordo il pulsante è nascosto finché non si fa posto: prima le altre. Se un clic non ne chiude una, ci si ferma. */
+const closeTabs = async (page) => {
+  const count = () => page.evaluate(() => document.querySelectorAll('button[aria-label^="Chiudi "]').length);
+  for (let left = await count(); left > 0; left = await count()) {
+    await page.click('.tab:not(.cut) > button[aria-label^="Chiudi "]');
+    await page.until((n) => document.querySelectorAll('button[aria-label^="Chiudi "]').length < n, left);
+  }
+};
 /** Le tab salvate dalla scena precedente si chiudono: ogni scena parte uguale. */
 const home = async (page) => {
   await ready(page);
-  while (await page.has('button[aria-label^="Chiudi "]')) await page.click('button[aria-label^="Chiudi "]');
+  await closeTabs(page);
   await page.click('#tab-overview');
   await page.until(() => document.querySelector('app-overview') && !document.querySelector('app-overview .bone, app-overview .unknown'));
 };
@@ -80,7 +89,7 @@ const repository = async (page, name, workspace) => {
     await page.click(`.menu button[aria-label^="${workspace[0].toUpperCase()}${workspace.slice(1)}"]`);
   }
   if (workspace) await ready(page);
-  while (await page.has('button[aria-label^="Chiudi "]')) await page.click('button[aria-label^="Chiudi "]');
+  await closeTabs(page);
   await page.click(row(name));
   await page.until(() => document.querySelector('app-graph .row, app-graph app-empty'));
 };
@@ -333,6 +342,24 @@ const SCENES = [
   { name: 'many-tabs-small', size: SMALL, run: async (page) => { await home(page); for (const name of TABS) await page.click(row(name)); await page.click('[role=tab][aria-label^="piattaforma-jdbc"]'); await settled(page); } },
   { name: 'settings-light', run: async (page) => { await main(page); await page.click('button[aria-label="Impostazioni del workspace"]'); await page.until(() => document.querySelector('.dialog')); } },
   { name: 'settings-dark', dark: true, run: async (page) => { await main(page); await page.click('button[aria-label="Impostazioni del workspace"]'); await page.until(() => document.querySelector('.dialog')); } },
+  // In fondo all'elenco: i repository che stanno altrove, uno da salvare e uno rifiutato.
+  ...[false, true].map((dark) => ({ name: dark ? 'settings-elsewhere-dark-small' : 'settings-elsewhere', dark, size: dark ? SMALL : undefined, run: async (page, { projects }) => {
+    await main(page);
+    await page.click('button[aria-label="Impostazioni del workspace"]');
+    await page.until(() => document.querySelector('.dialog .repos'));
+    for (const path of [`${projects}/gestionale/gestionale-1`, 'progetti/altro']) {
+      await page.type('input[name=repository]', path);
+      await page.press('Enter', 13);
+      await page.until((bad) => document.querySelector(bad ? '.repositories > .error' : '.added li'), path === 'progetti/altro');
+    }
+    await page.evaluate(() => document.querySelector('.added').scrollIntoView({ block: 'center' }));
+  }, after: async (page) => { await page.click('.dialog-foot .button:not(.primary, .quiet)'); await page.click('.dialog .strip .button'); } })),
+  { name: 'settings-remove', run: async (page) => {
+    await main(page);
+    await page.click('button[aria-label="Impostazioni del workspace"]');
+    await page.click('.dialog-foot .remove');
+    await page.until(() => document.querySelector('app-confirm'));
+  } },
   { name: 'settings-errors-small', size: SMALL, run: async (page) => {
     await main(page);
     await page.click('button[aria-label="Impostazioni del workspace"]');
@@ -341,7 +368,7 @@ const SCENES = [
     await page.click('input[name=autoFetch]');
     await page.click('.dialog-foot .primary');
     await page.until(() => document.querySelectorAll('.dialog .error').length === 2);
-    await page.click('.dialog-foot .button:not(.primary)');
+    await page.click('.dialog-foot .button:not(.primary, .quiet)');
   } },
   { name: 'settings-saving', run: async (page) => {
     await main(page);
@@ -659,7 +686,7 @@ try {
     const server = servers.get(kind);
     const page = await openPage(browser, scene);
     await page.goto(scene.guest ? server.origin : await server.address());
-    await scene.run(page, server);
+    await within(SCENE_MS, `scena ${scene.name}`, scene.run(page, server));
     if (scene.check) page.problems.push(...await scene.check(page));
     await page.save(join(folder, `${scene.name}.png`));
     await scene.after?.(page);

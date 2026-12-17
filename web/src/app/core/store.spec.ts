@@ -364,6 +364,36 @@ describe('Store', () => {
     expect(api.count('repos:w1')).toBe(lists + 2);
   });
 
+  it('un worktree tolto e rifatto nella stessa cartella mentre se ne legge lo stato non resta come errore', async () => {
+    const wt = repo('wt', { main: 'a' });
+    const gone = { error: 'Il repository non fa più parte del workspace' };
+    const lines = (over: object) => [status('a'), status('b'), status('c'), status('wt', over)];
+    api.reposBy.get('w1')!.push(wt);
+    api.statusBy.set('w1', lines({}));
+    const store = await started(api);
+    await settle(5_000);
+    // Rifatto prima che si rilegga l'elenco: lì c'è, uguale a prima, e nessun altro avviso arriverà.
+    for (const change of [() => api.emit({ type: 'changed', repo: 'wt' }), () => void store.refresh()]) {
+      api.statusBy.set('w1', lines(gone));
+      const release = api.hold('repos:w1');
+      change();
+      await settle(200);
+      // "Aggiorna" chiede prima l'elenco: lo si lascia passare, e si trattiene il successivo.
+      release();
+      api.statusBy.set('w1', lines({ branch: 'feature/rifatto' }));
+      await settle(3_000);
+      expect([store.status().get('wt')?.error, store.status().get('wt')?.branch]).toEqual([undefined, 'feature/rifatto']);
+    }
+    // Rifatto più tardi: lo dice il repository principale.
+    api.statusBy.set('w1', lines(gone));
+    api.emit({ type: 'changed', repo: 'wt' });
+    await settle(3_000);
+    api.statusBy.set('w1', lines({ branch: 'feature/di-nuovo' }));
+    api.emit({ type: 'changed', repo: 'a', what: 'worktrees' });
+    await settle(3_000);
+    expect(store.status().get('wt')?.branch).toBe('feature/di-nuovo');
+  });
+
   it('la tab di una cartella cancellata resta, e si sa quale era; se la cartella torna, torna anche lei', async () => {
     const store = await started(api);
     store.openRepos(['b', 'c']);
@@ -493,6 +523,27 @@ describe('Store', () => {
     expect(store.offline()).toBe(false);
     await settle(300);
     expect(store.status().get('a')?.ahead).toBe(9);
+  });
+
+  it('un server che non torna entro 30 secondi non tornerà da solo: lo si dice, finché non torna davvero', async () => {
+    const store = await started(api);
+    api.down = true;
+    api.drop();
+    await settle(1_000);
+    expect([store.offline(), store.unreachable()]).toEqual([true, false]);
+    await settle(28_000);
+    expect(store.unreachable()).toBe(false);
+    await settle(2_000);
+    expect(store.unreachable()).toBe(true);
+    api.down = false;
+    await settle(31_000);
+    expect([store.offline(), store.unreachable()]).toEqual([false, false]);
+    // Un'interruzione breve non lascia un conto alla rovescia.
+    api.drop();
+    await settle(5_000);
+    expect(store.offline()).toBe(false);
+    await pass(40_000);
+    expect(store.unreachable()).toBe(false);
   });
 
   it('un flusso di eventi muto per troppo tempo vale come disconnesso', async () => {
@@ -719,10 +770,15 @@ describe('Store', () => {
       expect(api.ticketReads.map((ids) => ids?.toSorted())).toEqual([['a'], ['b', 'c']]);
     });
 
-    it('"Aggiorna" e il ritorno alla finestra rileggono tutto; dopo una lettura parziale anche il tempo, ma non più di una volta al minuto', async () => {
+    it('"Aggiorna" rilegge tutto, e così il ritorno alla finestra dopo un minuto; dopo una lettura parziale anche il tempo, ma non più di una volta al minuto', async () => {
       await store.refresh();
       await settle(5_000);
       expect(api.ticketReads.splice(0)).toEqual([null]);
+      // Tornando alla finestra solo se l'ultima lettura completa ha più di un minuto: chi va e viene non la rifà ogni volta.
+      for (let n = 0; n < 5; n++) { await pass(8_000); window.dispatchEvent(new Event('focus')); }
+      await settle(5_000);
+      expect(api.ticketReads.splice(0)).toEqual([]);
+      await pass(25_000);
       window.dispatchEvent(new Event('focus'));
       await settle(5_000);
       expect(api.ticketReads.splice(0)).toEqual([null]);

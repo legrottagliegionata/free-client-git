@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { TestBed } from '@angular/core/testing';
 import { startServer } from '../../../../server/http/server';
 import type { GroupAction } from '../../../../shared/api';
@@ -5,7 +6,8 @@ import { cleanupFixtures, makeRepo, type TestRepo } from '../../../../test/fixtu
 import { branchIndex } from '../overview/tickets-view';
 import { workspace } from '../testing/fake-api';
 import { Api } from './api';
-import { pullsAlone, pushOf, shortRef } from './branch-state';
+import { pullsAlone, pushOf, shortRef, stateOf, stateOfRepo } from './branch-state';
+import { marksOf } from './repos';
 
 type Server = Awaited<ReturnType<typeof startServer>>;
 
@@ -84,6 +86,27 @@ describe('i conteggi e l\'anteprima vera del server', () => {
     // Il branch di integrazione non è tra i ticket: l'anteprima lo mostra, ma mai selezionato.
     expect(said.get(branch)).toBe('confirm');
   });
+
+  it.each(['develop', 'trunk'])('con integrazione in %s un branch aperto ha gli stessi numeri e lo stesso stato del suo ticket', async (branch) => {
+    const repo = await everyState(branch);
+    // Come i worktree degli agenti: nati dal branch di integrazione remoto, che per questo seguono.
+    repo.git('worktree', 'add', '-q', '-b', 'T-1-agente', join(repo.path, '..', 'agente'), `origin/${branch}`);
+    repo.git('-C', join(repo.path, '..', 'agente'), 'commit', '-q', '--allow-empty', '-m', 'agente');
+    const names = repo.git('for-each-ref', '--format=%(refname:short)', 'refs/heads/T-1-*').split('\n').filter((name) => name && name !== 'T-1-agente');
+    for (const [n, name] of names.entries()) repo.git('worktree', 'add', '-q', join(repo.path, '..', `aperto-${n}`), name);
+    const { list, status } = await read([repo], { integration: { [repo.path]: `refs/remotes/origin/${branch}` } });
+    const infos = new Map((await api.tickets('w1')).flatMap((t) => t.groups.flatMap((g) => g.branches)).filter((b) => !b.remoteOnly).map((b) => [shortRef(b.branch.ref), b.branch]));
+    const open = list.filter((r) => r.main !== null).map((r) => status.get(r.id)!);
+    expect(open.length).toBe(names.length + 1);
+    const label = (state: { kind: string; up?: number; down?: number; text: string } | null) => state && [state.kind, state.text, state.up, state.down];
+    for (const s of open) {
+      const info = infos.get(s.branch!)!;
+      expect([s.branch, s.upstream, s.ahead, s.behind]).toEqual([s.branch, info.upstream && info.upstream.replace('refs/remotes/', ''), info.ahead, info.behind]);
+      expect([s.branch, label(stateOfRepo(s, info))]).toEqual([s.branch, label(stateOf(info, false))]);
+      expect([s.branch, marksOf(list.find((r) => r.id === s.id)!, s).filter((m) => m.kind === 'push' || m.kind === 'pull').map((m) => m.text)]).toEqual([s.branch, [info.ahead, info.behind].filter(Boolean).map(String)]);
+    }
+    expect(infos.get('T-1-agente')).toMatchObject({ state: 'unpublished', upstream: null });
+  }, 30_000);
 
   it('push senza branch di integrazione', async () => {
     const repo = await makeRepo({ remote: true, branch: 'trunk' });

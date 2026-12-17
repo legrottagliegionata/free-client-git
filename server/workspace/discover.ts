@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { RepoId, RepoInfo, Workspace } from '../../shared/api';
-import { git } from '../git/run';
+import type { FoundRepo, RepoId, RepoInfo, Workspace } from '../../shared/api';
+import { git, GitError } from '../git/run';
 import { DEFAULT_TICKET_PATTERN } from './config';
 
 const MAX_DEPTH = 6;
@@ -31,13 +31,9 @@ async function exists(path: string): Promise<boolean> {
   try { await stat(path); return true; } catch { return false; }
 }
 
-// -z (git 2.36) rende sicuri i percorsi con a capo; i record sono separati da una riga vuota in entrambe le forme.
+// Con -z sono sicuri anche i percorsi con un a capo; tra un worktree e l'altro c'è una riga vuota.
 export async function worktreeList(cwd: string): Promise<string[]> {
-  try {
-    return (await git(cwd, ['worktree', 'list', '--porcelain', '-z'])).split('\0');
-  } catch {
-    return (await git(cwd, ['worktree', 'list', '--porcelain'])).split('\n');
-  }
+  return (await git(cwd, ['worktree', 'list', '--porcelain', '-z'])).split('\0');
 }
 
 interface Linked { path: string }
@@ -105,11 +101,14 @@ export async function discover(ws: Workspace): Promise<RepoInfo[]> {
   const add = (c: Candidate) => { if (!candidates.has(c.id)) candidates.set(c.id, c); };
   const inspected = (await Promise.all(onDisk.map(inspect))).filter((c): c is Candidate => c !== null);
   for (const c of inspected) add(c);
-  for (const main of inspected.filter((c) => c.isMain)) {
-    let linked: Linked[] = [];
-    try { linked = await linkedWorktrees(main.path); } catch { /* il principale resta elencato anche se git non risponde */ }
-    for (const wt of linked) add({ path: wt.path, id: await repoId(wt.path), mainId: main.id, isMain: false });
-  }
+  // Insieme, perché è ciò per cui si aspetta di più all'avvio; si aggiungono poi nell'ordine dei repository, non in quello delle risposte.
+  const mains = inspected.filter((c) => c.isMain);
+  const worktrees = await Promise.all(mains.map(async (main): Promise<Candidate[]> => {
+    // Il principale resta elencato anche se git non risponde.
+    const linked = await linkedWorktrees(main.path).catch(() => []);
+    return Promise.all(linked.map(async ({ path }) => ({ path, id: await repoId(path), mainId: main.id, isMain: false })));
+  }));
+  for (const found of worktrees.flat()) add(found);
 
   const excluded = new Set(await Promise.all(ws.excluded.map(repoId)));
   const kept = [...candidates.values()].filter((c) => !excluded.has(c.id) && !(c.mainId && excluded.has(c.mainId)));
@@ -135,6 +134,16 @@ export async function discover(ws: Workspace): Promise<RepoInfo[]> {
     main: c.mainId && present.has(c.mainId) ? c.mainId : null,
     favorite: favorites.has(c.id),
   }));
+}
+
+/** Il repository in una cartella indicata dall'utente. Se non ce n'è uno, l'errore dice perché. */
+export async function repositoryAt(path: unknown): Promise<FoundRepo> {
+  const refuse = (message: string) => new GitError('invalid', message);
+  if (typeof path !== 'string' || !isAbsolute(path)) throw refuse('Scrivi il percorso completo della cartella');
+  const folder = resolve(path);
+  if (!await exists(folder)) throw refuse('Questa cartella non esiste');
+  if (!await exists(join(folder, '.git')) || !await inspect(folder)) throw refuse('Questa cartella non è un repository git: indica quella che contiene .git');
+  return { id: await repoId(folder), path: folder, name: basename(folder) };
 }
 
 function proposal(root: string): Workspace {

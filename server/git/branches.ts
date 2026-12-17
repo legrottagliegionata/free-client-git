@@ -3,9 +3,10 @@ import { basename, dirname, join } from 'node:path';
 import type { BranchInfo, BranchState, RepoStatus, Workspace } from '../../shared/api';
 import { PROTECTED_NAMES } from '../../shared/protected';
 import { configDir, writeFileAtomic } from '../workspace/config';
-import { real, repoPaths, worktreeList } from '../workspace/discover';
+import { real, repoId, repoPaths, worktreeList } from '../workspace/discover';
 import { readRefs } from './read';
 import { git } from './run';
+import { withScratch } from './scratch';
 
 const MAX_CACHE_ENTRIES = 5000;
 // Cambia quando cambia il significato dei numeri conservati.
@@ -122,18 +123,19 @@ export class MissingCache {
   private dirty = false;
   /** Merge già guardati durante questa lettura: vero se portano contenuto proprio. Non si salvano. */
   readonly merges = new Map<string, Promise<boolean | null>>();
-  private constructor(private entries: Map<string, CacheEntry>) {}
+  private constructor(private entries: Map<string, CacheEntry>, private readonly file: string) {}
 
   static async load(): Promise<MissingCache> {
     const entries = new Map<string, CacheEntry>();
+    const file = join(configDir(), 'missing.json');
     try {
-      const parsed = JSON.parse(await readFile(join(configDir(), 'missing.json'), 'utf8')) as { version?: number; entries?: Record<string, CacheEntry> };
-      if (parsed.version !== CACHE_VERSION) return new MissingCache(entries);
+      const parsed = JSON.parse(await readFile(file, 'utf8')) as { version?: number; entries?: Record<string, CacheEntry> };
+      if (parsed.version !== CACHE_VERSION) return new MissingCache(entries, file);
       for (const [key, e] of Object.entries(parsed.entries ?? {})) {
         if (e && typeof e.m === 'number' && typeof e.u === 'number' && (e.l === null || typeof e.l === 'string')) entries.set(key, e);
       }
     } catch { /* assente o corrotto: si ricostruisce */ }
-    return new MissingCache(entries);
+    return new MissingCache(entries, file);
   }
 
   get(key: string): CacheEntry | undefined {
@@ -158,7 +160,7 @@ export class MissingCache {
       for (const [key] of oldest) this.entries.delete(key);
     }
     try {
-      await writeFileAtomic(join(configDir(), 'missing.json'), JSON.stringify({ version: CACHE_VERSION, entries: Object.fromEntries(this.entries) }));
+      await writeFileAtomic(this.file, JSON.stringify({ version: CACHE_VERSION, entries: Object.fromEntries(this.entries) }));
       this.dirty = false;
     } catch { /* è solo una cache: non deve far fallire la lettura */ }
   }
@@ -193,8 +195,9 @@ async function countAgainst(path: string, integrationSha: string, targets: Targe
   return counts;
 }
 
-async function checkedOut(path: string): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
+/** Dov'è aperto ogni branch: la cartella e il suo id. */
+async function checkedOut(path: string): Promise<Map<string, Pick<BranchInfo, 'worktree' | 'worktreeId'>>> {
+  const map = new Map<string, Pick<BranchInfo, 'worktree' | 'worktreeId'>>();
   try {
     const records: string[][] = [[]];
     for (const line of await worktreeList(path)) {
@@ -204,21 +207,21 @@ async function checkedOut(path: string): Promise<Map<string, string>> {
     for (const record of records) {
       const dir = record.find((l) => l.startsWith('worktree '))?.slice('worktree '.length);
       const ref = record.find((l) => l.startsWith('branch '))?.slice('branch '.length);
-      if (dir && ref) map.set(ref, dir);
+      if (dir && ref) map.set(ref, { worktree: dir, worktreeId: await repoId(dir) });
     }
   } catch { /* senza elenco dei worktree il branch risulta libero */ }
   return map;
 }
 
 /** Quali di questi merge portano contenuto proprio. Di quelli che git non riesce a rifare non dice nulla. */
-async function readMerges(path: string, merges: string[]): Promise<Map<string, boolean>> {
+async function readMerges(path: string, commonDir: string, merges: string[]): Promise<Map<string, boolean>> {
   let out: string;
   try {
-    out = await git(path, ['show', '--stdin', '--remerge-diff', '--no-ext-diff', '--no-textconv', '--format=%x00%H'], { input: `${merges.join('\n')}\n` });
+    out = await withScratch(path, commonDir, merges[0]!, (options) => git(path, [...options, 'show', '--stdin', '--remerge-diff', '--no-ext-diff', '--no-textconv', '--format=%x00%H'], { input: `${merges.join('\n')}\n` }));
   } catch {
     if (merges.length === 1) return new Map();
     // Uno che non si riesce a rifare non deve rendere incerti gli altri.
-    return new Map((await Promise.all(merges.map((m) => readMerges(path, [m])))).flatMap((found) => [...found]));
+    return new Map((await Promise.all(merges.map((m) => readMerges(path, commonDir, [m])))).flatMap((found) => [...found]));
   }
   // Nel contenuto di un file può esserci un carattere nullo: ogni parte comincia dove segue uno degli hash chiesti.
   const found = new Map<string, boolean>();
@@ -230,12 +233,12 @@ async function readMerges(path: string, merges: string[]): Promise<Map<string, b
 }
 
 /** content: nullo se non si è potuto sapere. Un merge si guarda una volta sola, anche se è in più branch. */
-async function checkMerges(path: string, merges: string[], cache: MissingCache): Promise<{ merge: string; content: boolean | null }[]> {
+async function checkMerges(path: string, commonDir: string | null, merges: string[], cache: MissingCache): Promise<{ merge: string; content: boolean | null }[]> {
   const key = (merge: string) => `${path}\0${merge}`;
   const unread = merges.filter((m) => !cache.merges.has(key(m)));
   for (let n = 0; n < unread.length; n += MERGES_PER_PROCESS) {
     const some = unread.slice(n, n + MERGES_PER_PROCESS);
-    const read = readMerges(path, some);
+    const read = commonDir === null ? Promise.resolve(new Map<string, boolean>()) : readMerges(path, commonDir, some);
     for (const m of some) cache.merges.set(key(m), read.then((found) => found.get(m) ?? null));
   }
   return Promise.all(merges.map(async (merge) => ({ merge, content: await cache.merges.get(key(merge))! })));
@@ -245,7 +248,7 @@ async function checkMerges(path: string, merges: string[], cache: MissingCache):
  * Commit del branch non in integrazione e l'ultimo di essi. Come git cherry, riconosce i commit con hash diverso; ai merge non
  * guarda, e quindi un merge che porta contenuto proprio (risoluzioni, modifiche) conta come lavoro mancante.
  */
-async function missingOf(path: string, integrationSha: string, sha: string, ahead: number, cache: MissingCache): Promise<{ key: string; entry: CacheEntry }> {
+async function missingOf(path: string, commonDir: string | null, integrationSha: string, sha: string, ahead: number, cache: MissingCache): Promise<{ key: string; entry: CacheEntry }> {
   const key = `${integrationSha}:${sha}`;
   if (ahead === 0) return { key, entry: { m: 0, l: null, u: 0 } };
   const cached = cache.get(key);
@@ -254,7 +257,7 @@ async function missingOf(path: string, integrationSha: string, sha: string, ahea
   const own = (await git(path, ['rev-list', '--cherry-mark', '--right-only', '--parents', `${integrationSha}...${sha}`])).split('\n').filter(Boolean)
     .map((line) => { const [commit, ...parents] = line.slice(1).split(' '); return { commit: commit!, merge: parents.length > 1, same: line.startsWith('=') }; });
   const plus = own.filter((c) => !c.merge && !c.same).map((c) => c.commit);
-  const merges = await checkMerges(path, own.filter((c) => c.merge).map((c) => c.commit), cache);
+  const merges = await checkMerges(path, commonDir, own.filter((c) => c.merge).map((c) => c.commit), cache);
   // Se il controllo non riesce non si conclude che il merge sia vuoto, e il risultato non si conserva.
   const uncertain = merges.some((m) => m.content === null);
   const withContent = merges.filter((m) => m.content !== false).map((m) => m.merge);
@@ -308,7 +311,7 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache,
   const marked = (ref: string, sha: string) => doneMarks.some((d) => d[ref] === sha);
 
   const branches = await Promise.all(locals.map(async (l): Promise<BranchInfo> => {
-    const base = { ref: l.ref, sha: l.sha, worktree: worktrees.get(l.ref) ?? null, hint: null };
+    const base = { ref: l.ref, sha: l.sha, worktree: null, ...worktrees.get(l.ref), hint: null };
     if (l.ref === counterpart) {
       // Senza un upstream remoto valido si confronta con l'integrazione: un commit non inviato non è "inviato".
       const c = hasValidUpstream(l) ? { ahead: l.ahead, behind: l.behind } : countsOf(l.ref);
@@ -323,7 +326,7 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache,
     let found: { key: string; entry: CacheEntry } | null = null;
     if (integration !== null) {
       const c = countsOf(l.ref);
-      found = await missingOf(path, integrationSha, l.sha, c.ahead, cache);
+      found = await missingOf(path, common, integrationSha, l.sha, c.ahead, cache);
       missing = found.entry.m;
       late = c.behind;
     }
@@ -362,7 +365,7 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache,
       let late: number | null = null;
       if (integration !== null) {
         const c = remoteCounts.get(r.ref)!;
-        missing = (await missingOf(path, integrationSha, r.sha, c.ahead, cache)).entry.m;
+        missing = (await missingOf(path, common, integrationSha, r.sha, c.ahead, cache)).entry.m;
         late = c.behind;
       }
       return {

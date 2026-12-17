@@ -1,5 +1,6 @@
 import { DialogRef } from '@angular/cdk/dialog';
 import { Subject } from 'rxjs';
+import { ApiError } from '../core/api';
 import { FakeApi, repo, workspace } from '../testing/fake-api';
 import { cleanup, render, textOf, type Page } from '../testing/render';
 import { WorkspaceSettings } from './workspace-settings';
@@ -154,6 +155,91 @@ describe('WorkspaceSettings', () => {
     await page.click(page.byText('button', 'Aggiungi cartella'));
     await save(page);
     expect(api.list[0]!.roots).toEqual(['/progetti/w1', '/progetti/altra']);
+  });
+
+  describe('repository che stanno altrove', () => {
+    const add = async (page: Page<WorkspaceSettings>, path: string) => { await page.type('input[name=repository]', path); await page.click(page.byText('button', 'Aggiungi repository')); };
+    const added = (page: Page<WorkspaceSettings>) => page.all('.added li').map(textOf);
+
+    it('si aggiungono con il percorso, o scegliendo la cartella, e si salvano con gli altri', async () => {
+      api.found.set('/altrove/docs', { id: 'docs', path: '/altrove/docs', name: 'docs' });
+      api.found.set('/altrove/cli', { id: 'cli', path: '/altrove/cli', name: 'cli' });
+      const page = await open();
+      await add(page, '/altrove/docs');
+      expect(added(page).some((row) => row.includes('/altrove/docs'))).toBe(true);
+      expect((page.all('input[name=repository]')[0] as HTMLInputElement).value).toBe('');
+      api.folders = ['/altrove/cli'];
+      await page.click(page.all('.repositories app-choose-folder button')[0]!);
+      await save(page);
+      expect(api.list[0]!.extra).toEqual(['/altrove/x', '/altrove/docs', '/altrove/cli']);
+      expect(api.list[0]!.roots).toEqual(['/progetti/w1']);
+    });
+
+    it('uno aggiunto per sbaglio si toglie; uno che adesso non si trova si vede, e si può togliere', async () => {
+      api.found.set('/altrove/docs', { id: 'docs', path: '/altrove/docs', name: 'docs' });
+      const page = await open();
+      await add(page, '/altrove/docs');
+      expect(added(page)).toEqual([expect.stringMatching(/\/altrove\/x.*non si trova/), expect.stringContaining('/altrove/docs')]);
+      await page.click(page.byText('button', 'Togli il repository /altrove/docs'));
+      await page.click(page.byText('button', 'Togli il repository /altrove/x'));
+      await save(page);
+      expect(api.list[0]!.extra).toEqual([]);
+    });
+
+    it('se non è un repository, o c\'è già, lo si dice e non si aggiunge nulla', async () => {
+      api.found.set('/collegamento', { id: 'a', path: '/collegamento', name: 'a' });
+      const page = await open();
+      for (const [path, words] of [['relativo', 'percorso completo'], ['/una/cartella', 'non è un repository git'], ['/collegamento', 'a è già in questo workspace']]) {
+        await add(page, path!);
+        expect([path, textOf(page.all('.repositories > .error')[0])]).toEqual([path, expect.stringContaining(words!)]);
+        expect((page.all('input[name=repository]')[0] as HTMLInputElement).value).toBe(path);
+      }
+      await save(page);
+      expect(api.count('saveWorkspaces')).toBe(0);
+    });
+
+    it('uno escluso si riprende invece di aggiungerlo', async () => {
+      api.list[0]!.excluded = ['/progetti/w1/c'];
+      api.reposBy.set('w1', [repo('a'), repo('b')]);
+      api.found.set('/progetti/w1/c', { id: 'c', path: '/progetti/w1/c', name: 'c' });
+      const page = await open();
+      await add(page, '/progetti/w1/c');
+      await save(page);
+      expect([api.list[0]!.excluded, api.list[0]!.extra]).toEqual([[], ['/altrove/x']]);
+    });
+  });
+
+  describe('eliminare il workspace', () => {
+    const question = (page: Page<WorkspaceSettings>) => page.all('[role=dialog]')[0];
+    const remove = (page: Page<WorkspaceSettings>) => page.click(page.byText('.dialog-foot button', 'Elimina workspace'));
+
+    it('chiede conferma dicendo che i repository restano, e poi toglie solo lui', async () => {
+      const page = await open();
+      page.store.openRepo('a');
+      await remove(page);
+      expect(textOf(question(page))).toContain('Synergy3');
+      expect(textOf(question(page))).toContain('I repository non si toccano');
+      expect(api.count('saveWorkspaces')).toBe(0);
+      await page.click(page.byText('[role=dialog] button', 'Annulla'));
+      expect([api.list.map((w) => w.id), close.mock.calls.length]).toEqual([['w1', 'w2'], 0]);
+      await remove(page);
+      await page.click(page.byText('[role=dialog] button', 'Elimina workspace'));
+      expect(api.list.map((w) => w.id)).toEqual(['w2']);
+      expect(page.store.active()?.id).toBe('w2');
+      expect(close).toHaveBeenCalled();
+      // Il salvataggio delle tab ancora in attesa non lo fa ricomparire.
+      await vi.waitFor(() => expect(api.uiChanges.length).toBeGreaterThan(0));
+      expect(api.uiChanges.flatMap((change) => Object.keys(change.workspaces ?? {}))).not.toContain('w1');
+    });
+
+    it('se non si riesce a salvare lo dice, e il workspace resta', async () => {
+      const page = await open();
+      api.errors.set('saveWorkspaces', new ApiError('Disco pieno', 500));
+      await remove(page);
+      await page.click(page.byText('[role=dialog] button', 'Elimina workspace'));
+      expect(textOf(page.all('[role=alert]')[0])).toContain('Disco pieno');
+      expect([page.store.active()?.id, close.mock.calls.length]).toEqual(['w1', 0]);
+    });
   });
 
   it('mentre salva il pulsante lo dice, tiene il fuoco e non salva due volte', async () => {

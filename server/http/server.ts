@@ -6,7 +6,7 @@ import type { ServerEvent } from '../../shared/api';
 import type { FolderChooser } from '../desktop';
 import { GitError } from '../git/run';
 import { createPresence } from '../lifetime';
-import { ConfigError } from '../workspace/config';
+import { ConfigError, openDataFolder, outside, type DataFolder } from '../workspace/config';
 import { allowedHosts, createAuth, loadToken, originAllowed } from './auth';
 import { createRoutes, HttpError, type Call, type InstanceOptions, type Route, type Stream } from './routes';
 
@@ -127,7 +127,15 @@ async function listFiles(webDir: string): Promise<Map<string, string>> {
   return files;
 }
 
-export async function startServer(o: ServerOptions): Promise<RunningServer> {
+export function startServer(o: ServerOptions): Promise<RunningServer> {
+  const data = openDataFolder();
+  // Chi ferma il server da una richiesta deve poter scrivere anche dopo che è chiuso.
+  const { instance: given } = o;
+  const instance = given && { ...given, opened: outside(() => given.opened()), stop: outside(() => given.stop()) };
+  return data.run(() => open({ ...o, instance }, data));
+}
+
+async function open(o: ServerOptions, data: DataFolder): Promise<RunningServer> {
   const auth = createAuth(await loadToken());
   const files = await listFiles(o.webDir);
   const clients = new Set<Stream>();
@@ -205,7 +213,7 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
   }
 
   const server = createServer((req, res) => {
-    handle(req, res).catch((error: unknown) => {
+    data.run(() => handle(req, res)).catch((error: unknown) => {
       if (res.headersSent) { res.destroy(); return; }
       if (error instanceof HttpError) {
         sendJson(res, error.status, error.code ? { error: error.message, code: error.code } : { error: error.message });
@@ -228,6 +236,7 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
     });
   } catch (error) {
     await closeRoutes(); // altrimenti i fetch automatici continuerebbero senza server
+    await data.close();
     throw error;
   }
   // Un errore dopo l'avvio non deve far cadere il processo.
@@ -247,6 +256,7 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
         server.close(() => ok());
         server.closeAllConnections();
       });
+      await data.close();
     },
   };
 }

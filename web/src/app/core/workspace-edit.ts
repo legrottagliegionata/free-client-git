@@ -5,6 +5,7 @@ export interface WorkspaceEdit {
   name?: string;
   roots?: string[];
   excluded?: string[];
+  extra?: string[];
   order?: string[];
   ticketPattern?: string;
   autoFetchMinutes?: number | null;
@@ -13,7 +14,7 @@ export interface WorkspaceEdit {
 export type EditField = keyof WorkspaceEdit;
 
 export const FIELD_NAMES: Record<EditField, string> = {
-  name: 'nome', roots: 'cartelle', excluded: 'repository esclusi', order: 'ordine', ticketPattern: 'espressione dei ticket',
+  name: 'nome', roots: 'cartelle', excluded: 'repository esclusi', extra: 'repository aggiunti', order: 'ordine', ticketPattern: 'espressione dei ticket',
   autoFetchMinutes: 'fetch periodico', integration: 'branch di integrazione',
 };
 

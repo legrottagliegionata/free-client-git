@@ -65,6 +65,8 @@ describe('Api con il server vero', () => {
     ws.extra = [core.path, jdbc.path];
     expect(await api.saveWorkspaces([ws])).toEqual([ws]);
     expect(await api.workspaces()).toEqual([ws]);
+    expect(await api.repository(core.path)).toMatchObject({ path: core.path, name: 'work' });
+    await expect(api.repository('/')).rejects.toMatchObject({ status: 400, code: 'invalid' });
     expect(await api.ui()).toEqual({});
     await api.saveUi({ active: 'w1', workspaces: { w1: { tabs: ['a'] } } });
     await api.saveUi({ workspaces: { w2: { tabs: ['b'] } } }, true);

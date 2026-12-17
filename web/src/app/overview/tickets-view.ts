@@ -1,5 +1,5 @@
 import type { BranchInfo, GroupTarget, RepoId, RepoInfo, RepoStatus, Ticket, TicketBranch, Workspace } from '../../../../shared/api';
-import { integrationName, missingText, pullsAlone, pushOf, shortRef, stateOf, stateText, type PushKind, type StateLabel } from '../core/branch-state';
+import { integrationName, isOpenIn, missingText, pullsAlone, type PushKind, pushOf, shortRef, type StateLabel, stateOf, stateText } from '../core/branch-state';
 import { shortBranch, titlesOf } from '../core/repos';
 
 /** Oltre questo numero i branch solo sul remoto di un ticket stanno in una riga sola. */
@@ -97,7 +97,7 @@ export function ticketCards(tickets: readonly Ticket[], { repos, status, done }:
     const marked = undecided && Object.values(done).some((marks) => marks[read.ref] === read.sha);
     const branch: BranchInfo = undecided ? { ...read, state: marked ? 'done' : 'check' } : read;
     const state = stateOf(branch, remoteOnly);
-    const linked = remoteOnly ? undefined : folders.get(id)?.find((r) => r.main !== null && (r.path === branch.worktree || status.get(r.id)?.branch === branchName));
+    const linked = remoteOnly ? undefined : folders.get(id)?.find((r) => r.main !== null && (isOpenIn(branch, r) || status.get(r.id)?.branch === branchName));
     const { name, place } = titles.get(id)!;
     const into = integrationName(integration);
     const missing = missingText(branch, integration);

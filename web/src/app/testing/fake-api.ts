@@ -1,6 +1,6 @@
 import { signal } from '@angular/core';
 import type {
-  BranchInfo, CommitDetail, DiffView, GroupAction, GroupLine, GroupResult, GroupRow, GroupTarget, JobInfo, JobLine, LogPage, Operation, Outcome as End, Replaced, RepoInfo, RepoStatus, ServerEvent, Ticket, TicketBranch, Workspace,
+  BranchInfo, CommitDetail, DiffView, FoundRepo, GroupAction, GroupLine, GroupResult, GroupRow, GroupTarget, JobInfo, JobLine, LogPage, Operation, Outcome as End, Replaced, RepoInfo, RepoStatus, ServerEvent, Ticket, TicketBranch, Workspace,
 } from '../../../../shared/api';
 import { mergeDrafts } from '../../../../server/workspace/drafts';
 import { ApiError, type Api, type LogQuery, type UiChange } from '../core/api';
@@ -57,6 +57,8 @@ export class FakeApi implements Shape {
   readonly folder = signal<string | null>(null);
   list: Workspace[] = [];
   proposals: Workspace[] = [];
+  /** Repository che si riconoscono, per percorso. */
+  found = new Map<string, FoundRepo>();
   saved: Record<string, unknown> = {};
   reposBy = new Map<string, RepoInfo[]>();
   statusBy = new Map<string, RepoStatus[]>();
@@ -168,6 +170,12 @@ export class FakeApi implements Shape {
     // Il server avvisa tutte le finestre, compresa quella che ha salvato.
     this.emit({ type: 'workspaces' });
     return structuredClone(list);
+  }
+  async repository(path: string) {
+    await this.enter('repository');
+    const repo = this.found.get(path);
+    if (!repo) throw new ApiError('Questa cartella non è un repository git', 400, 'invalid');
+    return repo;
   }
   async propose(_folder: string, signal?: AbortSignal) { await this.enter('propose', signal); return structuredClone(this.proposals); }
   async repos(ws: string, signal?: AbortSignal) { await this.enter(`repos:${ws}`, signal); this.known(ws); return structuredClone(this.reposBy.get(ws) ?? []); }

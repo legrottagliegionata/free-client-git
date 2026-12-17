@@ -2,11 +2,17 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Workspace } from '../shared/api';
+import { git } from '../server/git/run';
 import { configDir, loadWorkspaces, saveWorkspaces } from '../server/workspace/config';
 import { discover, propose } from '../server/workspace/discover';
 import { cleanupFixtures, makeRepo } from './fixtures';
+
+vi.mock('../server/git/run', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../server/git/run')>();
+  return { ...original, git: vi.fn(original.git) };
+});
 
 let base: string;
 let counter = 0;
@@ -85,6 +91,29 @@ describe('scoperta', () => {
     const wt = found.find((r) => r.path === outside)!;
     expect(wt.main).toBe(main.id);
     expect(main.main).toBeNull();
+  });
+
+  it('chiede i worktree di più repository insieme, e l\'elenco non dipende da chi risponde prima', async () => {
+    const names = ['a', 'b', 'c', 'd', 'e'];
+    for (const name of names) {
+      initAt(name);
+      execFileSync('git', ['-C', join(dir, name), '-c', 'user.name=Prova', '-c', 'user.email=prova@example.com', 'commit', '-q', '--allow-empty', '-m', 'x']);
+      execFileSync('git', ['-C', join(dir, name), 'worktree', 'add', '-q', '-b', `di-${name}`, join(base, `fuori-${counter}-${name}`)]);
+    }
+    const ws = workspace({ roots: [dir] });
+    const expected = await discover(ws);
+    expect(expected.map((r) => r.name)).toEqual(names.flatMap((name) => [name, `fuori-${counter}-${name}`]));
+    const original = vi.mocked(git).getMockImplementation()!;
+    let [now, most] = [0, 0];
+    vi.mocked(git).mockImplementation((async (cwd: string, args: string[], opts?: never) => {
+      if (args[0] !== 'worktree') return original(cwd, args, opts);
+      most = Math.max(most, ++now);
+      // Il primo risponde per ultimo.
+      await new Promise((ok) => setTimeout(ok, 20 * (names.length - names.indexOf(cwd.at(-1)!))));
+      try { return await original(cwd, args, opts); } finally { now--; }
+    }) as typeof git);
+    try { expect(await discover(ws)).toEqual(expected); } finally { vi.mocked(git).mockImplementation(original); }
+    expect(most).toBe(names.length);
   });
 
   it('non elenca due volte un worktree trovato sia su disco sia da git', async () => {

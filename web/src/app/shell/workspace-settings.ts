@@ -1,14 +1,15 @@
 import { LiveAnnouncer } from '@angular/cdk/a11y';
 import { hasModifierKey } from '@angular/cdk/keycodes';
-import { DialogRef } from '@angular/cdk/dialog';
+import { Dialog, DialogRef } from '@angular/cdk/dialog';
 import { CdkDrag, CdkDragHandle, CdkDropList, moveItemInArray, type CdkDragDrop } from '@angular/cdk/drag-drop';
 import { afterNextRender, Component, computed, ElementRef, inject, Injector, signal } from '@angular/core';
-import type { RepoInfo, Workspace } from '../../../../shared/api';
+import type { FoundRepo, RepoInfo, Workspace } from '../../../../shared/api';
 import { Api, ApiError } from '../core/api';
 import { placesOf } from '../core/repos';
 import { Store } from '../core/store';
 import { Badge } from '../ui/badge';
 import { Busy } from '../ui/busy';
+import { ask } from '../ui/confirm';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
 import { ChooseFolder } from './choose-folder';
@@ -22,7 +23,7 @@ const REMOTES = 'refs/remotes/';
 const MAX_MINUTES = 1440;
 const DEFAULT_MINUTES = 15;
 
-type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${string}`;
+type Problem = 'name' | 'roots' | 'extra' | 'ticketPattern' | 'minutes' | `integration:${string}`;
 
 /**
  * Impostazioni del workspace attivo. Si tiene solo ciò che l'utente ha cambiato e al salvataggio lo si riporta
@@ -72,7 +73,7 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
         @if (problems().get('roots'); as text) { <p class="error" role="status">{{ text }}</p> }
       </fieldset>
 
-      <fieldset>
+      <fieldset class="repositories">
         <legend>Repository <app-badge>{{ units().length }}</app-badge></legend>
         <p class="muted">L’ordine vale per la barra laterale e per i ticket: metti prima i repository da cui gli altri dipendono. Il branch di integrazione si scrive solo se quello automatico non va bene.</p>
         @if (units().length) {
@@ -96,6 +97,21 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
             </ul>
           </div>
         }
+        <h2>Repository che stanno altrove</h2>
+        <div class="card added">
+          <ul>
+            @for (item of elsewhere(); track item.path) {
+              <li><app-icon name="repo" /><span class="path">{{ item.path }}</span> <span class="muted">{{ item.note }}</span> <button type="button" class="button quiet" [attr.aria-label]="'Togli il repository ' + item.path" (click)="removeRepository(item.path)">Togli</button></li>
+            }
+          </ul>
+          <div class="add">
+            <input class="field" name="repository" aria-label="Percorso di un repository da aggiungere" placeholder="Percorso completo di un repository" autocomplete="off" spellcheck="false" [attr.aria-invalid]="problems().has('extra') ? true : null"
+              #repository (input)="note('extra', null)" (keydown.enter)="$event.preventDefault(); addRepository(repository)">
+            <app-choose-folder (chosen)="repository.value = $event; addRepository(repository)" (failed)="note('extra', $event)" />
+            <button type="button" class="button" (click)="addRepository(repository)"><app-icon name="plus" />Aggiungi repository</button>
+          </div>
+        </div>
+        @if (problems().get('extra'); as text) { <p class="error" role="status">{{ text }}</p> }
         @if (value('excluded').length) {
           <h2>Esclusi</h2>
           <ul class="card">
@@ -135,6 +151,7 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
         <button type="button" class="button" (click)="dialog.close()">Scarta le modifiche</button></div>
     }
     <div class="dialog-foot">
+      <button type="button" class="button quiet remove" [appBusy]="removing()" (click)="remove()"><app-icon name="trash" />Elimina workspace</button>
       <button type="button" class="button" (click)="cancel()">Annulla</button>
       <button type="button" class="button primary" [appBusy]="busy()" (click)="save()"><app-icon name="check" />Salva</button>
     </div>
@@ -172,11 +189,13 @@ type Problem = 'name' | 'roots' | 'ticketPattern' | 'minutes' | `integration:${s
     .check { display: flex; align-items: center; gap: 8px; }
     .check:first-child { font-weight: 620; }
     .check .field { width: 76px; }
+    .remove { height: 32px; margin: 0 auto 0 -8px; color: var(--bad); }
     .strip { padding: 9px 20px; border-width: 1px 0 0; font-size: inherit; }
   `,
 })
 export class WorkspaceSettings {
   protected readonly dialog = inject(DialogRef);
+  private readonly dialogs = inject(Dialog);
   private readonly store = inject(Store);
   private readonly api = inject(Api);
   private readonly announcer = inject(LiveAnnouncer);
@@ -208,6 +227,7 @@ export class WorkspaceSettings {
   protected readonly failure = signal<string | null>(null);
   protected readonly leaving = signal(false);
   protected readonly busy = signal(false);
+  protected readonly removing = signal(false);
   protected readonly defaultMinutes = DEFAULT_MINUTES;
   protected readonly maxMinutes = MAX_MINUTES;
 
@@ -246,6 +266,32 @@ export class WorkspaceSettings {
     try { await this.api.propose(root); } catch (error) { problem(error instanceof Error ? error.message : String(error)); return; }
     problem(null);
     if (!this.value('roots').includes(root)) this.set('roots', [...this.value('roots'), root]);
+    field.value = '';
+  }
+
+  // --- Repository che non stanno nelle cartelle
+
+  /** Quelli aggiunti uno a uno che non si vedono tra gli altri: ancora da salvare, oppure spariti dal disco. */
+  protected readonly elsewhere = computed(() => {
+    const shown = new Set([...this.repos().map((r) => r.path), ...this.value('excluded')]);
+    return this.value('extra').filter((path) => !shown.has(path)).map((path) => ({ path, note: this.base().extra.includes(path) ? 'adesso non si trova' : 'da salvare' }));
+  });
+  protected removeRepository(path: string): void { this.set('extra', this.value('extra').filter((p) => p !== path)); }
+
+  protected async addRepository(field: HTMLInputElement): Promise<void> {
+    const path = field.value.trim();
+    if (!path) return;
+    const problem = (text: string | null) => this.note('extra', text);
+    if (!isAbsolutePath(path)) { problem('Scrivi il percorso completo della cartella, senza abbreviazioni come ~.'); return; }
+    let found: FoundRepo;
+    try { found = await this.api.repository(path); } catch (error) { problem(error instanceof Error ? error.message : String(error)); return; }
+    // Per id: lo stesso repository si può raggiungere con più percorsi.
+    const known = this.store.repos().find((r) => r.id === found.id);
+    if (known && !this.value('excluded').includes(known.path)) { problem(`${known.name} è già in questo workspace.`); return; }
+    problem(null);
+    const excluded = known?.path ?? found.path;
+    if (this.value('excluded').includes(excluded)) this.include(excluded);
+    else if (!this.value('extra').includes(found.path)) this.set('extra', [...this.value('extra'), found.path]);
     field.value = '';
   }
 
@@ -300,6 +346,24 @@ export class WorkspaceSettings {
   }
 
   protected problem(repo: RepoInfo): string | undefined { return this.problems().get(`integration:${repo.path}`); }
+
+  // --- Eliminazione
+
+  protected async remove(): Promise<void> {
+    if (this.busy() || this.removing()) return;
+    const { id, name } = this.base();
+    const sure = await ask(this.dialogs, {
+      heading: `Eliminare il workspace ${name}?`, action: 'Elimina workspace',
+      text: 'I repository non si toccano: cartelle, file e branch restano dove sono. Si perdono le impostazioni di questo workspace, le sue tab aperte e i branch segnati come conclusi.',
+    });
+    if (!sure) return;
+    this.removing.set(true);
+    this.failure.set(null);
+    try {
+      await this.store.updateWorkspaces((fresh) => fresh.filter((w) => w.id !== id));
+      this.dialog.close();
+    } catch (error) { this.failure.set(error instanceof Error ? error.message : String(error)); } finally { this.removing.set(false); }
+  }
 
   // --- Salvataggio
 
@@ -358,7 +422,7 @@ export class WorkspaceSettings {
   private async check(): Promise<Map<Problem, string>> {
     const problems = new Map<Problem, string>();
     if (!this.value('name').trim()) problems.set('name', 'Il nome serve a riconoscere il workspace.');
-    if (!this.value('roots').length && !this.base().extra.length) problems.set('roots', 'Serve almeno una cartella.');
+    if (!this.value('roots').length && !this.value('extra').length) problems.set('roots', 'Serve almeno una cartella, o un repository.');
     try { new RegExp(this.value('ticketPattern')); } catch { problems.set('ticketPattern', 'L’espressione non è valida.'); }
     const minutes = this.value('autoFetchMinutes');
     if (minutes !== null && !(Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_MINUTES)) {

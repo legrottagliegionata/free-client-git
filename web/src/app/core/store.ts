@@ -14,6 +14,8 @@ const CHANGED_MS = 150;
 const RELOAD_MS = 50;
 const FIRST_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 30_000;
+// Un riavvio dura pochi secondi: dopo questi il server è stato chiuso, e tocca all'utente riaprirlo.
+const UNREACHABLE_MS = 30_000;
 // Il server manda "alive" ogni 20 s: dopo due mancati la connessione è persa anche se nessuno l'ha chiusa.
 const SILENCE_MS = 45_000;
 // Oltre questa età si rileggono l'elenco dei repository, che nessun evento segnala, e lo stato dei workspace non attivi.
@@ -72,6 +74,8 @@ export class Store {
   readonly failure = signal<string | null>(null);
   /** Errore da mostrare senza interrompere il lavoro. */
   readonly notice = signal<string | null>(null);
+  /** Il server manca da troppo per aspettare che torni da solo. */
+  readonly unreachable = signal(false);
   readonly offline = signal(false);
   /** Lettura del workspace attivo in corso. */
   readonly refreshing = signal(false);
@@ -124,7 +128,7 @@ export class Store {
   private foregroundAt = 0;
 
   constructor() {
-    inject(DestroyRef).onDestroy(() => { this.life.abort(); this.round?.abort(); this.leaveTickets(); clearTimeout(this.ticketTimer); this.wake(); });
+    inject(DestroyRef).onDestroy(() => { this.life.abort(); this.round?.abort(); this.leaveTickets(); clearTimeout(this.ticketTimer); clearTimeout(this.lostTimer); this.wake(); });
   }
 
   async start(): Promise<void> {
@@ -323,6 +327,9 @@ export class Store {
       if (old && !same(grouping(old), grouping(ws))) this.touchTickets(ws.id, []);
     }
     const known = new Set(list.map((w) => w.id));
+    // Di un workspace eliminato si perde anche lo stato dell'interfaccia, compreso quello ancora da salvare.
+    for (const id of this.unsaved) if (!known.has(id)) this.unsaved.delete(id);
+    this.ui.update((ui) => ([...ui.workspaces.keys()].every((id) => known.has(id)) ? ui : { ...ui, workspaces: new Map([...ui.workspaces].filter(([id]) => known.has(id))) }));
     this.data.update((data) => new Map([...data].filter(([id]) => known.has(id))));
     for (const id of this.stale.keys()) if (!known.has(id)) this.stale.delete(id);
   }
@@ -477,9 +484,8 @@ export class Store {
         if (signal.aborted) return;
         state.again = false;
         await this.readList(ws, signal);
-        const { repos, status } = this.data().get(ws) ?? NO_DATA;
         // Se uno è già stato tolto l'elenco si rilegge subito: altrimenti resterebbe come errore.
-        await this.readSome(ws, (repos ?? []).filter((r) => !status.has(r.id)).map((r) => r.id));
+        await this.readSome(ws, this.unsure(ws));
       } while (state.again);
     } catch (error) {
       if (!signal.aborted && ws === this.selected()) this.report(error);
@@ -553,7 +559,7 @@ export class Store {
       if (what.status || repos?.some((r) => !status.has(r.id))) {
         const failing = await this.readStatus(ws, undefined, signal);
         this.readAt.set(ws, Date.now());
-        if (failing) await this.readList(ws, signal);
+        if (failing) { await this.readList(ws, signal); await this.readSome(ws, this.unsure(ws)); }
       }
       this.stale.delete(ws);
     } catch (error) {
@@ -604,12 +610,23 @@ export class Store {
     return failing;
   }
 
+  /**
+   * Chi è nell'elenco ma non ha uno stato, o dà errore: un worktree tolto e rifatto subito nella stessa cartella è di nuovo lì, e nessun
+   * avviso lo dirà. Un errore che resta non fa girare a vuoto, perché conta solo quando comincia.
+   */
+  private unsure(ws: string): RepoId[] {
+    const { repos, status } = this.data().get(ws) ?? NO_DATA;
+    return (repos ?? []).filter((r) => (status.get(r.id) ?? { error: '' }).error !== undefined).map((r) => r.id);
+  }
+
   /** In una richiesta sola: ciò che un repository e i suoi worktree hanno in comune il server lo legge una volta per richiesta. */
   private async readSome(ws: string, full: readonly RepoId[], shared: readonly RepoId[] = []): Promise<void> {
     if (!full.length && !shared.length) return;
     const { signal } = this.life;
     try {
-      if (await this.readStatus(ws, full, signal, shared)) await this.readList(ws, signal);
+      if (!await this.readStatus(ws, full, signal, shared)) return;
+      await this.readList(ws, signal);
+      await this.readSome(ws, this.unsure(ws));
     } catch (error) {
       if (signal.aborted) return;
       // Repository sparito: l'elenco è cambiato.
@@ -690,16 +707,25 @@ export class Store {
       if (this.life.signal.aborted || this.api.expired()) return;
       this.missed = true;
       if (connection.signal.reason === HIDDEN) continue;
-      this.offline.set(true);
+      this.lost();
       await pause(delay);
       delay = Math.min(delay * 2, MAX_RETRY_MS);
     }
   }
 
   /** La connessione è tornata: gli eventi persi nel frattempo no, quindi si rilegge tutto. */
+  private lost(): void {
+    if (this.offline()) return;
+    this.offline.set(true);
+    this.lostTimer = setTimeout(() => this.unreachable.set(true), UNREACHABLE_MS);
+  }
+  private lostTimer: ReturnType<typeof setTimeout> | undefined;
+
   private catchUp(): void {
     this.missed = false;
     this.offline.set(false);
+    this.unreachable.set(false);
+    clearTimeout(this.lostTimer);
     if (this.outage) { this.outage = false; this.notice.set(null); }
     for (const { id } of this.workspaces()) { this.mark(id, { repos: true, status: true }); this.touchTickets(id, null); }
     this.reload();
@@ -775,7 +801,7 @@ export class Store {
       const status = id === this.selected() || this.old(this.readAt, id);
       const repos = this.old(this.listedAt, id);
       if (status || repos) this.mark(id, { repos, status });
-      this.touchTickets(id, null);
+      if (Date.now() - (this.wholeTicketsAt.get(id) ?? 0) >= WHOLE_TICKETS_MS) this.touchTickets(id, null);
     }
     void this.restart();
   }

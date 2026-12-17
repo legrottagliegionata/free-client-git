@@ -97,6 +97,7 @@ describe('i pulsanti della tab e l\'anteprima di gruppo del server vero', () => 
     const { status, info, row } = await look(name);
     const pull = pullState(status, info);
     const there = (await row('pull'))!;
+    if (name.startsWith('nato-da-develop')) expect([status.upstream, status.ahead, status.behind, pull.why !== null]).toEqual([null, 0, 0, true]);
     if (there.selected) expect([pull.why, pull.count, status.upstream]).toEqual([null, there.commits, there.destination]);
     // Con un altro nome il gruppo avvisa e non seleziona; la tab mostra da dove arrivano i commit, e di un branch che segue develop non ne propone.
     else if (there.warning === null) expect(pull.why !== null || pull.count === 0 || status.ahead > 0).toBe(true);
