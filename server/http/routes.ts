@@ -8,7 +8,7 @@ import { workMark } from '../git/marks';
 import { gitIdentity, readCommit, readDiff, readLog, readLogState, readRefs, readTrunk } from '../git/read';
 import { readOutgoing } from '../git/sync';
 import { perform, type Priority } from '../git/queue';
-import { GitError } from '../git/run';
+import { GitError, stopNow } from '../git/run';
 import { insideRepo, parseOperation, type Context } from '../git/write';
 import { watchRepos, type Watching } from '../watch';
 import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../workspace/autofetch';
@@ -519,7 +519,12 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       method: 'POST', path: '/api/cancel',
       async handler({ body }) {
         const job = isRecord(body) && typeof body.job === 'string' ? jobs.get(body.job) : undefined;
-        job?.controller.abort();
+        if (job) {
+          job.info.stopping ??= Date.now();
+          job.controller.abort();
+          // Su richiesta esplicita, dopo che si è visto che un hook ci mette troppo.
+          if ((body as { force?: unknown }).force === true) stopNow(job.controller.signal);
+        }
         return { cancelled: job !== undefined };
       },
     },

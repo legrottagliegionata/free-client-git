@@ -670,6 +670,43 @@ describe('lavorare nella tab di un repository', () => {
       expect(said('app-changes')).toContain('Commit interrotto');
     });
 
+    it('se un hook ci mette a finire lo si dice, e dopo 3 secondi si può fermare subito, sapendo che cosa comporta', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      try {
+        files(S('a.ts'));
+        api.hold('end:commit');
+        api.stubborn.add('commit');
+        const cancel = vi.spyOn(api, 'cancel');
+        await open();
+        await write('feat: uno');
+        await page.click(commitButton());
+        await until(() => expect(page.byText('app-changes button', 'Interrompi')).toBeTruthy());
+        const stop = () => page.all('app-changes app-job-output button').find((b) => b.textContent!.includes('Ferma subito'));
+        await page.click(page.byText('app-changes button', 'Interrompi'));
+        await until(() => expect(said('app-changes')).toContain('Interruzione in corso: l’hook sta finendo'));
+        expect(stop()).toBeUndefined();
+        vi.advanceTimersByTime(4_000);
+        await page.settle();
+        await page.click(stop()!);
+        expect(cancel.mock.calls).toEqual([['op-1']]);
+        expect(textOf(dialog())).toMatch(/modifiche non in stage.*git stash list/);
+        await page.click(page.byText('[role=dialog] button', 'Ferma subito'));
+        await until(() => expect(said('app-changes')).toContain('Commit interrotto'));
+        expect(cancel.mock.calls).toEqual([['op-1'], ['op-1', true]]);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('se un\'interruzione ha perso per strada delle modifiche si leggono quali, e dove cercarle', async () => {
+      files(S('a.ts'));
+      api.ends.set('commit', { ok: false, code: 'cancelled', files: ['b.ts'], message: 'Operazione annullata. Attenzione, una modifica non in stage non è più nella cartella: forse un hook l\'aveva messa da parte. Cercala con git stash list prima di fare altro' });
+      await open();
+      await write('feat: uno');
+      await page.click(commitButton());
+      await idle();
+      expect(said('app-changes')).toMatch(/Commit interrotto.*non è più nella cartella.*git stash list.*b\.ts/);
+      expect(page.all('app-changes app-job-output .bad').length).toBe(1);
+    });
+
     it('di un commit già sul remoto si dice, prima, che servirà un push forzato', async () => {
       await openChanges();
       await page.click(amend());

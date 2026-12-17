@@ -80,7 +80,8 @@ function failure(about: About, { code, message, files = [] }: Outcome, output: s
     }
     case 'auth': return commit ? { title: 'La firma del commit non è riuscita', text, openOutput: true, next: STILL_HERE } : { title: `${name}: accesso rifiutato`, text, retry: true };
     case 'rejected': return { title: `${name} rifiutato`, text: text.replace(': leggi l\'output di git', ''), fetch: /fetch/.test(message) };
-    case 'cancelled': return { tone: 'doubt', title: `${name} ${name === 'Correzione' ? 'interrotta' : 'interrotto'}`, text: commit ? 'Non è stato creato nessun commit. Il messaggio è ancora qui.' : text === 'Operazione annullata.' ? '' : text };
+    case 'cancelled': if (files.length) return { title: `${name} ${name === 'Correzione' ? 'interrotta' : 'interrotto'}`, text: text.replace(/^Operazione annullata\. /, ''), files, next: commit ? STILL_HERE : '' };
+      return { tone: 'doubt', title: `${name} ${name === 'Correzione' ? 'interrotta' : 'interrotto'}`, text: commit ? 'Non è stato creato nessun commit. Il messaggio è ancora qui.' : text === 'Operazione annullata.' ? '' : text };
     case 'stale': if (files.length) return { title: `File non ${about.kind === 'stage' ? (files.length === 1 ? 'messo in stage' : 'messi in stage') : files.length === 1 ? 'tolto dallo stage' : 'tolti dallo stage'}`, text, files };
       return about.kind === 'hunk' ? { title: 'Blocco non applicato: il file è cambiato nel frattempo', next: 'Le differenze sono già quelle nuove: ricontrolla il blocco e riprova.' } : { title: 'Nel frattempo qualcosa è cambiato', text };
     case 'protected': return { title: 'Push forzato non permesso', text };
@@ -101,7 +102,7 @@ export function describeRun(about: About, outcome: Outcome | null, output: strin
   if (outcome.ok) return { ...said, tone: outcome.check ? 'doubt' : 'ok', title: outcome.message, openOutput: outcome.check === true && output !== '', next: outcome.check ? 'È riuscito, ma leggi com’è andata.' : '' };
   const remote = remoteWords({ ok: false, code: outcome.code, output });
   // Né riuscito né fallito: lo sa solo il remoto.
-  if (outcome.check) return { ...said, tone: 'doubt', title: `${nameOf(about)}: esito da controllare`, text: sentence(outcome.message), fetch: true, remote };
+  if (outcome.check) return { ...said, tone: 'doubt', title: `${nameOf(about)}: esito da controllare`, text: sentence(outcome.message), files: outcome.files ?? [], fetch: true, remote };
   const found = { ...said, ...failure(about, outcome, output), remote };
   return { ...found, retry: found.retry && !FROM_BUTTON.has(about.kind), openOutput: found.openOutput && output !== '' && remote === '' };
 }

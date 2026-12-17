@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { git, GitError, SilentError } from '../server/git/run';
-import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
+import { git, GitError, SilentError, stopNow, stopTimes } from '../server/git/run';
+import { cleanupFixtures, makeRepo, waitFor, type TestRepo } from './fixtures';
 
 const touched = ['GIT_DIR', 'GIT_SSH_COMMAND', 'GIT_TRACE2_REDACT', 'SSH_AUTH_SOCK'];
 const before: Record<string, string | undefined> = {};
@@ -88,6 +88,8 @@ describe('esecutore git', () => {
     writeFileSync(hook, `#!/bin/sh\nsleep 60 &\necho $! > '${pidFile}'\nwait\n`);
     chmodSync(hook, 0o755);
     repo.write('f', '1'); repo.git('add', 'f');
+    // Un processo in background di una shell ignora SIGINT.
+    Object.assign(stopTimes, { ask: 500, insist: 300 });
 
     const controller = new AbortController();
     const result = git(repo.path, ['commit', '-m', 'x'], { mode: 'write', signal: controller.signal }).catch((e) => e);
@@ -150,7 +152,60 @@ describe('esecutore git', () => {
     expect(repo.git('log', '-1', '--format=%s').trim()).toBe('tardivo');
   });
 
+  describe('un\'interruzione lascia agli hook il tempo di rimettere a posto', () => {
+    const times = { ...stopTimes };
+    afterEach(() => { Object.assign(stopTimes, times); });
+    /** Come lint-staged: mette da parte ciò che non è in stage, e lo rimette alla fine o se lo si interrompe. */
+    const lint = (signals: string, back: string) => {
+      const file = join(repo.path, 'altro.txt');
+      const hook = join(repo.path, '.git/hooks/pre-commit');
+      mkdirSync(join(repo.path, '.git/hooks'), { recursive: true });
+      writeFileSync(hook, `#!/bin/sh\nback() { ${back}; mv '${file}.via' '${file}'; echo rimesso; exit 1; }\ntrap ${signals}\nmv '${file}' '${file}.via'\necho pronto\n${waitFor(join(repo.path, '.git', 'mai'))}\n`);
+      chmodSync(hook, 0o755);
+      repo.write('f', '1');
+      repo.git('add', 'f');
+      repo.write('altro.txt', 'ore di lavoro\n');
+      return file;
+    };
+    const interrupted = async (options: { force?: number } = {}) => {
+      const controller = new AbortController();
+      let output = '';
+      let asked = 0;
+      const error = await git(repo.path, ['commit', '-m', 'x'], {
+        mode: 'write', signal: controller.signal,
+        onOutput: (text) => { output += text; if (!asked && output.includes('pronto')) { asked = Date.now(); controller.abort(); if (options.force !== undefined) setTimeout(() => stopNow(controller.signal), options.force); } },
+      }).catch((e: unknown) => e as GitError);
+      return { error: error as GitError, output, ms: Date.now() - asked };
+    };
+
+    it.each([['SIGINT', 'back INT'], ['SIGTERM', "'' INT; trap back TERM"]])('chi rimette tutto al segnale %s ci riesce, e il risultato arriva solo dopo', async (_name, signals) => {
+      stopTimes.ask = 700;
+      const file = lint(signals, 'sleep 0.4');
+      const { error, output } = await interrupted();
+      expect([error.code, existsSync(file) && readFileSync(file, 'utf8')]).toEqual(['cancelled', 'ore di lavoro\n']);
+      expect(output).toContain('rimesso');
+    });
+
+    it('a chi è lento non si toglie il tempo: si aspetta tutto il gruppo, non solo git', async () => {
+      const file = lint('back INT', 'sleep 3.5');
+      const { error, ms } = await interrupted();
+      expect([error.code, existsSync(file), ms > 3_400, ms < 8_000]).toEqual(['cancelled', true, true, true]);
+    });
+
+    it('chi ignora i segnali si ferma comunque, dopo il tempo concesso; subito se lo si chiede', async () => {
+      Object.assign(stopTimes, { ask: 600, insist: 300 });
+      const file = lint("'' INT TERM", ':');
+      const { error, ms } = await interrupted();
+      expect([error.code, existsSync(file), ms >= 900, ms < 3_000]).toEqual(['cancelled', false, true, true]);
+      Object.assign(stopTimes, times);
+      rmSync(`${file}.via`);
+      lint("'' INT TERM", ':');
+      expect((await interrupted({ force: 300 })).ms).toBeLessThan(2_000);
+    });
+  });
+
   it('dopo un annullamento non lascia vivi gli hook che ignorano SIGTERM', async () => {
+    Object.assign(stopTimes, { ask: 500, insist: 300 });
     const pidFile = join(repo.path, '..', 'ostinato.pid');
     const hook = join(repo.path, '.git/hooks/pre-commit');
     mkdirSync(join(repo.path, '.git/hooks'), { recursive: true });

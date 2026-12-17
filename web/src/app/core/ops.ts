@@ -32,6 +32,8 @@ export class OpRun {
   readonly ended = signal(false);
   readonly slow = signal(false);
   readonly cancelling = signal(false);
+  /** Quando si è chiesto di interromperla. */
+  readonly stopping = signal<number | null>(null);
   /** Perché non si è riusciti a interromperla. */
   readonly problem = signal<string | null>(null);
   /** La risposta si è interrotta, o era di una pagina ricaricata: l'esito si chiede al server. */
@@ -155,17 +157,25 @@ export class Ops {
   cancel(run: OpRun): void {
     if (run.ended()) return;
     run.cancelling.set(true);
+    run.stopping.set(Date.now());
     run.problem.set(null);
     const job = run.job();
     if (job !== null) void this.stop(run, job);
   }
 
-  private async stop(run: OpRun, job: string): Promise<void> {
+  /** Non aspetta più che gli hook finiscano. */
+  stopNow(run: OpRun): void {
+    const job = run.job();
+    if (job !== null && !run.ended()) void this.stop(run, job, true);
+  }
+
+  private async stop(run: OpRun, job: string, force = false): Promise<void> {
     try {
-      if ((await this.api.cancel(job)).cancelled || run.ended()) return;
+      if ((await (force ? this.api.cancel(job, true) : this.api.cancel(job))).cancelled || run.ended()) return;
       run.problem.set('Per il server non c’è più nulla da interrompere: l’operazione è appena finita, o non la conosce più.');
     } catch (error) { run.problem.set(`Non è stato possibile interrompere: ${error instanceof Error ? error.message : String(error)}.`); }
     run.cancelling.set(false);
+    run.stopping.set(null);
   }
 
   // --- Operazioni di cui si è persa la risposta
@@ -217,6 +227,7 @@ export class Ops {
   }
 
   private update(run: OpRun, info: JobInfo | undefined): void {
+    if (info?.stopping !== undefined && run.stopping() === null) { run.cancelling.set(true); run.stopping.set(info.stopping); }
     if (info?.output) { const text = new TerminalText(); text.add(info.output); run.output.set(text.read()); }
     if (!info || info.ended !== undefined) void this.finish(run, info?.outcome ?? null);
   }

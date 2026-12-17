@@ -107,7 +107,7 @@ async function slowRepo(stubborn = false): Promise<string> {
   await git('config', 'user.name', 'Prova');
   await git('config', 'user.email', 'prova@example.com');
   await git('config', 'commit.gpgsign', 'false');
-  script(join(repo, '.git', 'hooks', 'pre-commit'), `${stubborn ? 'trap "" TERM; ' : ''}echo $$ > "${repo}.hook"; ${waitFor(`${repo}.basta`)}`);
+  script(join(repo, '.git', 'hooks', 'pre-commit'), `${stubborn ? 'trap "" INT TERM; ' : ''}echo $$ > "${repo}.hook"; ${waitFor(`${repo}.basta`)}`);
   writeFileSync(join(repo, 'a.txt'), 'a');
   await git('add', '-A');
   mkdirSync(home);
@@ -362,16 +362,22 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
     for (const group of slow.keys()) expect(inGroup(group)).toEqual([]);
     expect(run.err()).toBe('');
     await commit;
-  }, 20_000);
+  }, 30_000);
 
-  it('Annulla ferma git e anche un hook che non vuole fermarsi', async () => {
+  it('"Ferma subito" ferma git e anche un hook che non vuole fermarsi, senza aspettare', async () => {
     const repo = await slowRepo(true);
     start(['--port', String(await freePort())]);
     const url = await openedUrl(0);
     const { token, reply } = await slowCommit(url, repo);
     const headers = { 'x-gitworkspaces-token': token, 'content-type': 'application/json' };
     const jobs = await (await fetch(`${new URL(url).origin}/api/jobs?ws=w1`, { headers })).json() as { id: string }[];
-    await fetch(`${new URL(url).origin}/api/cancel`, { method: 'POST', headers, body: JSON.stringify({ job: jobs[0]!.id }) });
+    const cancel = (force: boolean) => fetch(`${new URL(url).origin}/api/cancel`, { method: 'POST', headers, body: JSON.stringify({ job: jobs[0]!.id, ...(force ? { force } : {}) }) });
+    await cancel(false);
+    await pause(1_000);
+    expect([...slow.keys()].every((group) => inGroup(group).length > 0)).toBe(true);
+    // Chi ricarica la finestra sa che si sta già fermando.
+    expect(await (await fetch(`${new URL(url).origin}/api/jobs?ws=w1`, { headers })).json()).toEqual([expect.objectContaining({ stopping: expect.any(Number) })]);
+    await cancel(true);
     expect(await reply).toContain('"code":"cancelled"');
     for (const group of slow.keys()) expect(inGroup(group)).toEqual([]);
   }, 20_000);
@@ -390,9 +396,11 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
     run.child.kill('SIGUSR2');
     expect(await run.code).not.toBe(0);
     expect(run.err()).toContain('caduta');
-    await until(() => inGroup(group).length === 0, 2_000).catch(() => {});
-    expect(inGroup(group)).toEqual([]);
-  }, 20_000);
+    // Anche senza il server l'hook ha il tempo di rimettere a posto ciò che ha spostato.
+    await pause(1_000);
+    expect(inGroup(group).length).toBeGreaterThan(0);
+    await until(() => inGroup(group).length === 0, 20_000);
+  }, 40_000);
 
   it('dopo un aggiornamento la versione nuova prende il posto di quella attiva, sulla stessa porta e con lo stesso token', async () => {
     const old = start(['--port', String(await freePort())]);

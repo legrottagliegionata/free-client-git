@@ -230,10 +230,14 @@ export class FakeApi implements Shape {
     yield { type: 'end', ...await working };
   }
   async jobs(ws: string) { await this.enter(`jobs:${ws}`); return structuredClone(this.jobList); }
-  async cancel(job: string) {
+  /** Operazioni che si fermano solo di forza, come quelle con un hook che sta finendo. */
+  stubborn = new Set<Operation['op']>();
+  async cancel(job: string, force = false) {
     await this.enter('cancel');
-    const cancelled = this.jobList.some((j) => j.id === job && j.ended === undefined);
-    if (cancelled) this.cancels.get(job)?.();
+    const found = this.jobList.find((j) => j.id === job && j.ended === undefined);
+    const cancelled = found !== undefined;
+    if (found) found.stopping ??= Date.now();
+    if (cancelled && (force || !this.stubborn.has(found.kind as Operation['op']))) this.cancels.get(job)?.();
     return { cancelled };
   }
   async groupPreview(ws: string, action: GroupAction, targets: GroupTarget[], signal?: AbortSignal) {

@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { DiffView, JobLine, Operation, RepoStatus, Workspace } from '../shared/api';
+import { stopTimes } from '../server/git/run';
 import { startServer } from '../server/http/server';
 import { repoId } from '../server/workspace/discover';
 import { saveWorkspaces } from '../server/workspace/config';
 import { api, type Api } from './api';
-import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
+import { cleanupFixtures, makeRepo, waitFor, type TestRepo } from './fixtures';
 
 const IS_WINDOWS = process.platform === 'win32';
 type Running = Awaited<ReturnType<typeof startServer>>;
@@ -840,7 +841,7 @@ describe('commit, esiti veri', () => {
 
   it.skipIf(IS_WINDOWS).each([false, true])('cancel durante un hook finale: il commit esiste, quindi l\'esito è positivo (amend: %s)', async (amend) => {
     const repo = await fresh();
-    hook(repo, 'post-commit', 'echo finale >&2; sleep 5');
+    hook(repo, 'post-commit', 'echo finale >&2; sleep 3');
     repo.write('a.txt', 'a\n');
     repo.git('add', 'a.txt');
     if (amend) { repo.git('-c', 'core.hooksPath=/nonexistent', 'commit', '-q', '-m', 'vecchio'); repo.write('b.txt', 'b\n'); repo.git('add', 'b.txt'); }
@@ -903,7 +904,7 @@ describe('commit, di chi è davvero', () => {
     repo.git('checkout', '-q', 'main');
     repo.commit('principale', { 'p.txt': 'p\n' });
     repo.git('merge', '--no-commit', '--no-ff', 'altro');
-    hook(repo, 'post-commit', 'echo finale >&2; sleep 5');
+    hook(repo, 'post-commit', 'echo finale >&2; sleep 3');
     let job = '';
     const end = last(await run(repo, { op: 'commit', message: 'concludi', amend: false }, (line) => {
       if (line.type === 'start') job = line.job;
@@ -990,7 +991,7 @@ describe('commit, esito dedotto da ciò che è rimasto in stage', () => {
     repo.git('add', 'a.txt');
     if (amend) { repo.git('commit', '-q', '-m', 'vecchio'); repo.write('b.txt', 'b\n'); repo.git('add', 'b.txt'); }
     hook(repo, name, body);
-    hook(repo, 'post-commit', 'echo finale >&2; sleep 5');
+    hook(repo, 'post-commit', 'echo finale >&2; sleep 3');
     let job = '';
     const end = last(await run(repo, { op: 'commit', message: 'originale', amend }, (line) => {
       if (line.type === 'start') job = line.job;
@@ -1004,7 +1005,7 @@ describe('commit, esito dedotto da ciò che è rimasto in stage', () => {
 
   it.skipIf(IS_WINDOWS)('un commit arrivato sopra il nostro durante il post-commit non cambia l\'esito', async () => {
     const repo = await fresh();
-    hook(repo, 'post-commit', `${hookCommit}; echo finale >&2; sleep 5`);
+    hook(repo, 'post-commit', `${hookCommit}; echo finale >&2; sleep 3`);
     repo.write('a.txt', 'a\n');
     repo.git('add', 'a.txt');
     let job = '';
@@ -1095,7 +1096,7 @@ describe('commit, esito dedotto da ciò che è rimasto in stage', () => {
     ['il messaggio', 'git config log.date non-valida', { ok: true }, /non è stato possibile controllare il messaggio/],
   ] as const)('se il controllo non riesce non si afferma nulla su %s', async (_what, body, outcome, text) => {
     const repo = await fresh();
-    hook(repo, 'post-commit', `${body}; echo finale >&2; sleep 5`);
+    hook(repo, 'post-commit', `${body}; echo finale >&2; sleep 3`);
     repo.write('a.txt', 'a\n');
     repo.git('add', 'a.txt');
     let job = '';
@@ -1110,7 +1111,7 @@ describe('commit, esito dedotto da ciò che è rimasto in stage', () => {
   it.skipIf(IS_WINDOWS)('un messaggio con accenti e i18n.logOutputEncoding=ISO-8859-1 è riconosciuto come il nostro', async () => {
     const repo = await fresh();
     repo.git('config', 'i18n.logOutputEncoding', 'ISO-8859-1');
-    hook(repo, 'post-commit', 'echo finale >&2; sleep 5');
+    hook(repo, 'post-commit', 'echo finale >&2; sleep 3');
     repo.write('a.txt', 'a\n');
     repo.git('add', 'a.txt');
     let job = '';
@@ -1207,6 +1208,28 @@ describe.skipIf(IS_WINDOWS)('hook, annullamento e coda', () => {
     expect(existsSync(join(repo.path, '.git', 'index.lock'))).toBe(false);
     await until(() => server.jobs() === 0);
   });
+
+  it('se l\'hook interrotto non rimette le modifiche che aveva messo da parte lo si dice, con i nomi e dove cercarle', async () => {
+    const times = { ...stopTimes };
+    let job = '';
+    Object.assign(stopTimes, { ask: 500, insist: 200 });
+    try {
+      for (const restores of [true, false]) {
+        const repo = await fresh();
+        repo.commit('base', { 'a.txt': 'a\n', 'perché.txt': 'b\n' });
+        repo.write('a.txt', 'in stage\n');
+        repo.git('add', 'a.txt');
+        repo.write('a.txt', 'in stage, e altro\n');
+        repo.write('perché.txt', 'ore di lavoro\n');
+        hook(repo, 'pre-commit', `${restores ? 'trap "git reset -q --hard; git stash pop -q --index; exit 1" INT' : 'trap "" INT TERM'}\ngit stash push -q --keep-index\necho avviato >&2\n${waitFor(join(repo.path, '.git', 'mai'))}`);
+        const lines = await run(repo, { op: 'commit', message: 'x', amend: false }, (line) => { if (line.type === 'start') job = line.job; if (line.type === 'output' && line.text.includes('avviato')) void client.post('/api/cancel', { job }); });
+        const end = last(lines);
+        expect([end.ok, end.code, end.files]).toEqual([false, 'cancelled', restores ? undefined : ['a.txt', 'perché.txt']]);
+        if (restores) expect([end.message, readFileSync(join(repo.path, 'perché.txt'), 'utf8')]).toEqual(['Operazione annullata', 'ore di lavoro\n']);
+        else expect(end.message).toMatch(/non sono più nella cartella.*git stash list/);
+      }
+    } finally { Object.assign(stopTimes, times); }
+  }, 20_000);
 
   it('un\'operazione annullata mentre è in coda non parte mai, e quella fallita non blocca la successiva', async () => {
     const repo = await fresh();

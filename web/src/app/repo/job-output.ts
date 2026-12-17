@@ -1,12 +1,18 @@
+import { Dialog } from '@angular/cdk/dialog';
 import { afterRenderEffect, Component, computed, DestroyRef, effect, ElementRef, inject, input, output, signal, untracked, viewChild } from '@angular/core';
 import { Ops, type OpRun } from '../core/ops';
 import { Busy } from '../ui/busy';
+import { ask } from '../ui/confirm';
 import { Hint } from '../ui/hint';
 import { Icon, type IconName } from '../ui/icon';
 import { describeRun, runningText } from './op-words';
 
 /** Quanto resta un successo prima di andarsene da solo. */
 const SUCCESS_MS = 5_000;
+/** Da quando un'interruzione dura abbastanza da volerla forzare. */
+const LATE_MS = 3_000;
+/** Operazioni in cui git esegue gli hook del repository. */
+const WITH_HOOKS = new Set(['commit', 'push', 'forcePush', 'pull', 'switch', 'createBranch']);
 const ICONS: Record<'ok' | 'bad' | 'doubt', IconName> = { ok: 'check', bad: 'warn', doubt: 'info' };
 
 /**
@@ -41,7 +47,8 @@ const ICONS: Record<'ok' | 'bad' | 'doubt', IconName> = { ok: 'check', bad: 'war
         <div class="doing"><span class="ring" aria-hidden="true"></span><p class="title" role="status">{{ doing() }}</p><span class="since" aria-hidden="true">{{ since() }}</span></div>
         <div class="controls">
         @if (run().output()) { <button type="button" class="link" [attr.aria-expanded]="open()" (click)="run().open.set(!open())">Output<app-icon class="small" [name]="open() ? 'expand' : 'right'" /></button> }
-        <button type="button" class="button small" [appBusy]="run().cancelling()" (click)="ops.cancel(run())"><app-icon class="small" name="x" />Interrompi</button></div>
+        @if (late()) { <button type="button" class="button small" (click)="stopNow()">Ferma subito</button> }
+        @else { <button type="button" class="button small" [appBusy]="run().cancelling()" (click)="ops.cancel(run())"><app-icon class="small" name="x" />Interrompi</button> }</div>
       </div>
       @if (run().problem(); as text) { <p class="problem" role="alert">{{ text }}</p> }
     }
@@ -89,13 +96,20 @@ export class JobOutput {
   /** Si vuole riprovare. Che cosa mandare lo decide chi lo mostra, da ciò che c'è adesso: la richiesta di prima può essere vecchia. */
   readonly again = output<OpRun>();
   protected readonly ops = inject(Ops);
+  private readonly dialog = inject(Dialog);
   protected readonly icons = ICONS;
   /** Lo si sta leggendo: non se ne va. */
   protected readonly held = signal(false);
   private readonly text = viewChild<ElementRef<HTMLElement>>('text');
   private readonly about = computed(() => { const run = this.run(); return { operation: run.operation, kind: run.kind, job: run.job() }; });
   protected readonly said = computed(() => { const run = this.run(); return run.ended() ? describeRun(this.about(), run.outcome(), run.output()) : null; });
-  protected readonly doing = computed(() => `${runningText(this.about())}${this.run().cancelling() ? ': interruzione…' : this.run().kind === 'mergetool' ? '' : ' in corso'}`);
+  protected readonly doing = computed(() => {
+    const { kind, cancelling } = this.run();
+    if (cancelling()) return WITH_HOOKS.has(kind) ? 'Interruzione in corso: l’hook sta finendo' : `${runningText(this.about())}: interruzione…`;
+    return `${runningText(this.about())}${kind === 'mergetool' ? '' : ' in corso'}`;
+  });
+  /** L'interruzione dura: si può non aspettare più. */
+  protected readonly late = computed(() => { const at = this.run().stopping(); return at !== null && this.now() - at >= LATE_MS; });
   /** Durante un commit gli hook raccontano che cosa fanno; per il resto l'output serve solo se qualcosa non va. */
   protected readonly open = computed(() => this.run().open() ?? (this.said()?.openOutput ?? this.run().kind === 'commit'));
   private readonly now = signal(Date.now());
@@ -118,6 +132,14 @@ export class JobOutput {
     } });
   }
 
+  protected async stopNow(): Promise<void> {
+    const run = this.run();
+    if (await ask(this.dialog, {
+      heading: 'Fermare subito?',
+      text: 'Alcuni hook, come lint-staged, mettono da parte le modifiche non in stage e le rimettono alla fine. Fermandolo adesso potrebbero non tornare nella cartella: in quel caso si cercano con git stash list. Tra pochi secondi si ferma comunque.',
+      action: 'Ferma subito',
+    })) this.ops.stopNow(run);
+  }
   protected scrolled(): void { const { scrollTop, scrollHeight, clientHeight } = this.text()!.nativeElement; this.following = scrollTop + clientHeight >= scrollHeight - 8; }
   protected close(): void { this.ops.dismiss(this.run()); }
   protected fetch(): void { const { ws, repo, place } = this.run(); this.ops.start(ws, repo, { op: 'fetch' }, place); }

@@ -1,7 +1,7 @@
 import { isAbsolute, posix } from 'node:path';
 import type { Operation, RepoInfo, Seen, SeenFile, Workspace } from '../../shared/api';
 import { createBranchOperation, mergetoolOperation, switchOperation } from './branch-ops';
-import { commitOperation, hunkOperation, invalid, pathspecOperation } from './commit';
+import { commitOperation, hunkOperation, invalid, keepingWork, pathspecOperation } from './commit';
 import { fetchOperation, pullOperation, pushOperation } from './sync';
 
 export interface Context {
@@ -134,11 +134,11 @@ export async function execute(ctx: Context, operation: Operation): Promise<strin
     case 'stage':
     case 'unstage': return pathspecOperation(ctx, operation);
     case 'hunk': return hunkOperation(ctx, operation);
-    case 'commit': return commitOperation(ctx, operation);
+    case 'commit': return keepingWork(ctx.repo, () => commitOperation(ctx, operation));
     case 'fetch': return fetchOperation(ctx);
     case 'pull': return pullOperation(ctx);
     case 'push':
-    case 'forcePush': return pushOperation(ctx, operation);
+    case 'forcePush': return keepingWork(ctx.repo, () => pushOperation(ctx, operation));
     case 'createBranch': return createBranchOperation(ctx, operation);
     case 'switch': return switchOperation(ctx, operation);
     case 'mergetool': return mergetoolOperation(ctx);

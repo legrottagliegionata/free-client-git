@@ -102,7 +102,8 @@ export class Api {
 
   run(ws: string, repo: RepoId, operation: Operation): AsyncIterable<JobLine> { return this.lines('POST', '/api/run', { body: { ws, repo, operation } }); }
   jobs(ws: string): Promise<JobInfo[]> { return this.json('GET', '/api/jobs', { query: { ws } }); }
-  cancel(job: string): Promise<{ cancelled: boolean }> { return this.json('POST', '/api/cancel', { body: { job } }); }
+  /** force: senza più aspettare gli hook che stanno finendo. */
+  cancel(job: string, force = false): Promise<{ cancelled: boolean }> { return this.json('POST', '/api/cancel', { body: force ? { job, force } : { job } }); }
   groupPreview(ws: string, action: GroupAction, targets: GroupTarget[], signal?: AbortSignal): Promise<GroupRow[]> {
     return this.json('POST', '/api/group/preview', { body: { ws, action, targets }, signal });
   }

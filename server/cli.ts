@@ -30,6 +30,8 @@ const MANIFEST = new URL('../package.json', import.meta.url);
 const ICON_IMAGE = fileURLToPath(new URL('../assets/icon.icns', import.meta.url));
 const MIN_NODE = [22, 22, 3];
 const TRIM_MS = 10 * 60_000;
+/** Una chiusura più lunga di così si spiega. */
+const LATE_MS = 1_000;
 
 const UNKNOWN = 'Comando non riconosciuto.';
 const LATER = 'C\'è un\'operazione in corso, quindi resta attiva la versione precedente: l\'aggiornamento vale dal prossimo avvio.';
@@ -86,7 +88,8 @@ function closeOnSignal(close: () => Promise<void>): void {
     process.on(signal, () => {
       if (asked) process.exit(130);
       asked = true;
-      void close();
+      const late = setTimeout(() => console.log('Interrompo le operazioni in corso: gli hook hanno qualche secondo per rimettere a posto ciò che hanno spostato. Ctrl+C di nuovo per non aspettare.'), LATE_MS);
+      void close().finally(() => clearTimeout(late));
     });
   }
 }

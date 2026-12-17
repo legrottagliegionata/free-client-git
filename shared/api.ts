@@ -113,6 +113,7 @@ export interface JobInfo {
   id: string; kind: Operation['op'] | `group-${GroupAction}`; repos: RepoId[]; started: number;
   targets?: GroupTarget[]; results?: GroupResult[]; ended?: number;
   output?: string; outcome?: Outcome;
+  stopping?: number;                             // quando se ne è chiesta l'interruzione: un hook può avere ancora qualcosa da rimettere a posto
 }
 /**
  * Che cosa può essere cambiato in un repository o in un worktree.

@@ -268,7 +268,7 @@ describe.each(['vero', 'finto'])('comportamenti condivisi: server %s', (kind) =>
     await running;
     expect(lines[1]).toMatchObject({ target: rows[0]!.target, ok: false, code: 'cancelled' });
     // Finita, resta nell'elenco con gli stessi esiti: chi ha ricaricato la pagina li trova lì. Annullarla non ha più effetto.
-    expect(await subject.jobs('c1')).toEqual([{ ...known, results: [lines[1]], ended: expect.any(Number) }]);
+    expect(await subject.jobs('c1')).toEqual([{ ...known, results: [lines[1]], ended: expect.any(Number), stopping: expect.any(Number) }]);
     expect(await subject.cancel(job)).toEqual({ cancelled: false });
   });
 
@@ -295,7 +295,7 @@ describe.each(['vero', 'finto'])('comportamenti condivisi: server %s', (kind) =>
     await running;
     const { type, ...outcome } = lines.at(-1) as Extract<JobLine, { type: 'end' }>;
     expect([type, outcome]).toEqual(['end', { ok: false, code: 'cancelled', message: 'Operazione annullata' }]);
-    expect(await found()).toEqual({ id: job, kind: 'commit', repos: [id], started: expect.any(Number), ended: expect.any(Number), output: expect.stringContaining('controllo i file'), outcome });
+    expect(await found()).toEqual({ id: job, kind: 'commit', repos: [id], started: expect.any(Number), ended: expect.any(Number), stopping: expect.any(Number), output: expect.stringContaining('controllo i file'), outcome });
   }, 20_000);
 
   it('due finestre che scrivono bozze a turno non se le cancellano', async () => {

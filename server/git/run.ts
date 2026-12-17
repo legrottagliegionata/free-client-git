@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import type { ErrorCode } from '../../shared/api';
 
@@ -135,22 +136,41 @@ function classify(stderr: string): ErrorCode {
   return 'failed';
 }
 
-function killTree(pid: number, force: boolean): void {
+/** Un segnale a git e a tutto ciò che ha avviato. */
+function signalTree(pid: number, signal: 'SIGINT' | 'SIGTERM' | 'SIGKILL'): void {
   try {
     if (IS_WINDOWS) spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' }).on('error', () => {});
-    else process.kill(-pid, force ? 'SIGKILL' : 'SIGTERM');
+    else process.kill(-pid, signal);
   } catch { /* il gruppo è già terminato */ }
 }
+function treeAlive(pid: number): boolean {
+  try { process.kill(-pid, 0); return true; } catch { return false; }
+}
 
-const alive = new Set<number>();
-const LAST_WORDS_MS = 150;
-// Git sta in un gruppo di processi a parte, che non finisce con il server: se il server cade o esce senza aspettare, lo ferma qui.
-// Prima con le buone, perché git tolga i suoi file di blocco. Solo un server chiuso di forza non può farlo.
+/**
+ * Un'interruzione comincia come un Ctrl+C nel terminale: git esce subito, ma gli hook che hanno messo da parte le modifiche non in stage
+ * hanno il tempo di rimetterle (ask); poi SIGTERM, e dopo altro tempo (insist) si chiude di forza. In millisecondi.
+ */
+export const stopTimes = { ask: 10_000, insist: 2_000 };
+const STOP_CHECK_MS = 50;
+/** Come chiudere di forza i comandi che si stanno interrompendo con un segnale. */
+const stopping = new Map<AbortSignal, Set<() => void>>();
+/** Non aspetta più gli hook dei comandi già interrotti con questo segnale. */
+export function stopNow(signal: AbortSignal): void { for (const kill of stopping.get(signal) ?? []) kill(); }
+
+/** I gruppi di processi in corso; vero se possono avere degli hook. */
+const alive = new Map<number, boolean>();
+// Git sta in un gruppo di processi a parte, che non finisce con il server. Se il server cade o esce senza aspettare, chi può avere degli
+// hook riceve lo stesso trattamento da un piccolo processo a sé: qui non si può più aspettare. Solo un server chiuso di forza non può farlo.
+const REAPER = `const [ask, insist, ...pids] = process.argv.slice(1).map(Number); const start = Date.now(); let step = 0;
+const send = (s) => { for (const p of pids) try { process.kill(-p, s); } catch {} };
+setInterval(() => { const ms = Date.now() - start; const left = pids.some((p) => { try { process.kill(-p, 0); return true; } catch { return false; } });
+  if (!left || ms > ask + insist + 2000) process.exit(); if (step === 0 && ms > ask) { step = 1; send('SIGTERM'); } if (ms > ask + insist) send('SIGKILL'); }, 100);`;
 process.on('exit', () => {
-  if (alive.size === 0) return;
-  for (const pid of alive) killTree(pid, false);
-  if (!IS_WINDOWS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LAST_WORDS_MS);
-  for (const pid of alive) killTree(pid, true);
+  const gentle: number[] = [];
+  for (const [pid, hooks] of alive) { signalTree(pid, hooks ? 'SIGINT' : 'SIGKILL'); if (hooks) gentle.push(pid); }
+  if (!gentle.length || IS_WINDOWS) return;
+  try { spawn(process.execPath, ['-e', REAPER, ...[stopTimes.ask, stopTimes.insist, ...gentle].map(String)], { detached: true, stdio: 'ignore', cwd: tmpdir() }).unref(); } catch { for (const pid of gentle) signalTree(pid, 'SIGKILL'); }
 });
 
 export function git(cwd: string, args: string[], opts: GitOptions & { raw: true }): Promise<Buffer>;
@@ -175,7 +195,8 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         windowsHide: true,
       });
       const pid = child.pid;
-      if (pid !== undefined) alive.add(pid);
+      const hooks = mode === 'write';
+      if (pid !== undefined) alive.set(pid, hooks);
       const out = new StringDecoder('utf8');
       const err = new StringDecoder('utf8');
       let stdout = '';
@@ -190,6 +211,9 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       let silence: NodeJS.Timeout | undefined;
       let escalation: NodeJS.Timeout | undefined;
       let grace: NodeJS.Timeout | undefined;
+      /** Interrotto, si aspetta che finisca tutto il gruppo. */
+      let waiting: NodeJS.Timeout | undefined;
+      const kill = () => signalTree(pid!, 'SIGKILL');
 
       const emit = (text: string) => {
         if (!text) return;
@@ -204,6 +228,8 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         clearTimeout(silence);
         clearTimeout(escalation);
         clearTimeout(grace);
+        clearInterval(waiting);
+        if (opts.signal) { const kills = stopping.get(opts.signal); kills?.delete(kill); if (!kills?.size) stopping.delete(opts.signal); }
         opts.signal?.removeEventListener('abort', onAbort);
         child.stdout!.destroy();
         child.stderr!.destroy();
@@ -221,8 +247,21 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       const interrupt = (error: GitError) => {
         if (interrupted || exited || pid === undefined) return;
         interrupted = error;
-        killTree(pid, IS_WINDOWS);
-        escalation = setTimeout(() => killTree(pid, true), KILL_GRACE_MS);
+        if (!hooks || IS_WINDOWS) {
+          signalTree(pid, 'SIGTERM');
+          escalation = setTimeout(kill, KILL_GRACE_MS);
+          return;
+        }
+        if (opts.signal) stopping.set(opts.signal, (stopping.get(opts.signal) ?? new Set()).add(kill));
+        signalTree(pid, 'SIGINT');
+        const asked = Date.now();
+        let insisted = false;
+        waiting = setInterval(() => {
+          if (!treeAlive(pid)) { if (exited) settle(); return; }
+          const ms = Date.now() - asked;
+          if (ms > stopTimes.ask && !insisted) { insisted = true; signalTree(pid, 'SIGTERM'); }
+          if (ms > stopTimes.ask + stopTimes.insist) kill();
+        }, STOP_CHECK_MS);
       };
 
       opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -243,7 +282,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         if (opts.raw) {
           chunks.push(chunk);
           received += chunk.length;
-          if (enough() && pid !== undefined) killTree(pid, true);
+          if (enough() && pid !== undefined) kill();
         }
         const text = out.write(chunk);
         stdout += text;
@@ -258,11 +297,12 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       });
       child.on('exit', (code) => {
         exited = { code };
-        // Dopo un'interruzione gli hook rimasti nel gruppo vanno chiusi subito, anche se ignorano SIGTERM.
-        if (interrupted && pid !== undefined) killTree(pid, true);
+        if (waiting) return;
+        // Di una lettura interrotta non resta nulla da aspettare.
+        if (interrupted) kill();
         grace = setTimeout(settle, OUTPUT_GRACE_MS);
       });
-      child.on('close', settle);
+      child.on('close', () => { if (!waiting) settle(); });
 
       if (opts.input !== undefined) {
         child.stdin!.on('error', () => {}); // git può chiudere l'input prima di leggerlo tutto

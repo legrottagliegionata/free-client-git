@@ -274,6 +274,26 @@ async function requireUnchanged(repo: RepoInfo, seen: Seen): Promise<void> {
   if (now.staged !== seen.staged) throw stale('Ciò che è in stage è cambiato');
 }
 
+/**
+ * Hook come lint-staged mettono da parte le modifiche non in stage e alla fine le rimettono. Se un'interruzione non gliene ha dato modo
+ * l'utente deve saperlo subito, finché si ritrovano.
+ */
+export async function keepingWork<T>(repo: RepoInfo, work: () => Promise<T>): Promise<T> {
+  const unstaged = async () => new Map((await readFiles(repo.path)).files.filter((f) => f.worktree !== '.').map((f) => [f.path, f.mark!.split(' ')[0]!]));
+  const before = await unstaged().catch(() => new Map<string, string>());
+  try { return await work(); } catch (error) {
+    if (!(error instanceof GitError) || error.code !== 'cancelled' || !before.size) throw error;
+    const after = await unstaged().catch(() => before);
+    const lost: string[] = [];
+    // Un file uguale a prima c'è ancora, anche se adesso è in stage.
+    for (const [file, mark] of before) if (!after.has(file) && !await sameWork(repo.path, file, mark)) lost.push(file);
+    if (!lost.length) throw error;
+    const what = lost.length === 1 ? 'una modifica non in stage non è più nella cartella: forse un hook l\'aveva messa da parte. Cercala'
+      : `${lost.length} modifiche non in stage non sono più nella cartella: forse un hook le aveva messe da parte. Cercale`;
+    throw Object.assign(new GitError('cancelled', `${error.message}. Attenzione, ${what} con git stash list prima di fare altro`, error.stderr, error.stdout), { files: lost, uncertain: error.uncertain });
+  }
+}
+
 /** Percorsi cambiati tra un commit (null: nessuno) e l'indice, o un altro commit. */
 async function changedPaths(path: string, from: string | null, to: string | null): Promise<string[]> {
   const base = from ?? (await git(path, ['hash-object', '-t', 'tree', '--stdin'], { input: '' })).trim();
