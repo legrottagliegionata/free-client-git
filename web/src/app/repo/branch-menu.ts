@@ -1,7 +1,7 @@
 import { CdkConnectedOverlay, CdkOverlayOrigin } from '@angular/cdk/overlay';
 import { afterNextRender, Component, computed, ElementRef, inject, Injector, input, signal, viewChild } from '@angular/core';
 import type { RepoStatus } from '../../../../shared/api';
-import { shortRef, stateOf, stateText, type StateLabel } from '../core/branch-state';
+import { isOpenIn, shortRef, type StateLabel, stateOf, stateText } from '../core/branch-state';
 import { Ops } from '../core/ops';
 import { Store } from '../core/store';
 import { StateBadge } from '../overview/state-badge';
@@ -111,7 +111,7 @@ export class BranchMenu {
     const options = locals.map((ref): Option => {
       const [name, info] = [refName(ref), infos.get(ref)];
       const current = name === status.branch;
-      const there = !current && info?.worktree ? { path: info.worktree, repo: this.store.repos().find((r) => r.path === info.worktree)?.id ?? null } : null;
+      const there = !current && info?.worktree ? { path: info.worktree, repo: this.store.repos().find((r) => isOpenIn(info, r))?.id ?? null } : null;
       // Del branch di integrazione allineato non c'è nulla da dire: "inviato" farebbe pensare a commit da integrare.
       const state = !info || (name === trunk && info.state === 'pushed') ? null : stateOf(info, false);
       return { ref, name, current, state, elsewhere: there, icon: there ? 'worktree' : 'branch', about: [name, state && `${stateText(state)}: ${state.meaning}`, there && `Aperto in ${there.path}`].filter(Boolean).join('\n') };

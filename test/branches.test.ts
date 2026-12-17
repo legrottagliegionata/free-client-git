@@ -6,6 +6,7 @@ import { completeStatus, integrationRef, isProtected, readBranches } from '../se
 import { git } from '../server/git/run';
 import { removeLeftovers } from '../server/git/scratch';
 import { configDir } from '../server/workspace/config';
+import { repoId } from '../server/workspace/discover';
 import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
 
 vi.mock('../server/git/run', async (importOriginal) => {
@@ -571,6 +572,18 @@ describe('letture durante modifiche', () => {
       rmSync(dir, { recursive: true });
       await removeLeftovers();
     });
+  });
+
+  it('di un branch aperto in un worktree dice anche l\'id della cartella, che non dipende dal percorso con cui la si raggiunge', async () => {
+    const r = await develop();
+    const path = join(r.path, '..', 'wt');
+    r.git('worktree', 'add', '-q', '-b', 'feature/w', path);
+    const link = join(r.path, '..', 'collegamento');
+    symlinkSync(path, link);
+    expect(await branch(r, 'feature/w')).toMatchObject({ worktree: path, worktreeId: await repoId(link) });
+    expect((await branch(r, 'develop')).worktreeId).toBe(await repoId(r.path));
+    r.git('branch', 'feature/chiuso');
+    expect(await branch(r, 'feature/chiuso')).not.toHaveProperty('worktreeId');
   });
 
   it('per l\'hint conta il merge più recente', async () => {

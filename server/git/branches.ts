@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { BranchInfo, BranchState, RepoStatus, Workspace } from '../../shared/api';
 import { configDir, writeFileAtomic } from '../workspace/config';
-import { real, repoPaths, worktreeList } from '../workspace/discover';
+import { real, repoId, repoPaths, worktreeList } from '../workspace/discover';
 import { readRefs } from './read';
 import { git } from './run';
 import { withScratch } from './scratch';
@@ -194,8 +194,9 @@ async function countAgainst(path: string, integrationSha: string, targets: Targe
   return counts;
 }
 
-async function checkedOut(path: string): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
+/** Dov'è aperto ogni branch: la cartella e il suo id. */
+async function checkedOut(path: string): Promise<Map<string, Pick<BranchInfo, 'worktree' | 'worktreeId'>>> {
+  const map = new Map<string, Pick<BranchInfo, 'worktree' | 'worktreeId'>>();
   try {
     const records: string[][] = [[]];
     for (const line of await worktreeList(path)) {
@@ -205,7 +206,7 @@ async function checkedOut(path: string): Promise<Map<string, string>> {
     for (const record of records) {
       const dir = record.find((l) => l.startsWith('worktree '))?.slice('worktree '.length);
       const ref = record.find((l) => l.startsWith('branch '))?.slice('branch '.length);
-      if (dir && ref) map.set(ref, dir);
+      if (dir && ref) map.set(ref, { worktree: dir, worktreeId: await repoId(dir) });
     }
   } catch { /* senza elenco dei worktree il branch risulta libero */ }
   return map;
@@ -309,7 +310,7 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache,
   const marked = (ref: string, sha: string) => doneMarks.some((d) => d[ref] === sha);
 
   const branches = await Promise.all(locals.map(async (l): Promise<BranchInfo> => {
-    const base = { ref: l.ref, sha: l.sha, worktree: worktrees.get(l.ref) ?? null, hint: null };
+    const base = { ref: l.ref, sha: l.sha, worktree: null, ...worktrees.get(l.ref), hint: null };
     if (l.ref === counterpart) {
       // Senza un upstream remoto valido si confronta con l'integrazione: un commit non inviato non è "inviato".
       const c = hasValidUpstream(l) ? { ahead: l.ahead, behind: l.behind } : countsOf(l.ref);

@@ -34,6 +34,7 @@ export interface BranchInfo {
   worktree: string | null;                       // percorso in cui è aperto
 }
 export interface TicketBranch { repo: RepoId; remoteOnly: boolean; branch: BranchInfo }
+  worktreeId?: RepoId;                           // la stessa cartella come id: due percorsi diversi possono portare lì
 export interface Ticket { code: string | null; closed: boolean; groups: { name: string; branches: TicketBranch[] }[] }
 export interface Commit { sha: string; parents: string[]; author: string; date: number; refs: string[]; subject: string }
 /** Una pagina del grafo. version: impronta di branch, tag e HEAD; se non cambia, non cambia nemmeno il grafo. */

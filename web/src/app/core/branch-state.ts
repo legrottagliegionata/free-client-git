@@ -1,4 +1,4 @@
-import type { BranchInfo, BranchState, RepoStatus } from '../../../../shared/api';
+import type { BranchInfo, BranchState, RepoInfo, RepoStatus } from '../../../../shared/api';
 import type { Tone } from '../ui/badge';
 import type { IconName } from '../ui/icon';
 
@@ -59,6 +59,9 @@ export function stateOfRepo(status: RepoStatus, info: BranchInfo | undefined): S
   if (status.upstream === null) return { kind: 'local', tone: 'neutral', icon: 'branch', text: 'solo locale', meaning: 'Non segue un branch remoto' };
   return { kind: 'aligned', tone: 'neutral', icon: 'check', text: 'allineato', meaning: 'Allineato al remoto' };
 }
+
+/** La cartella in cui un branch è aperto; per id, perché il workspace può raggiungerla con un altro percorso. */
+export const isOpenIn = ({ worktree, worktreeId }: BranchInfo, repo: RepoInfo): boolean => (worktreeId === undefined ? worktree === repo.path : worktreeId === repo.id);
 
 /** Lo stato in una frase, per i nomi accessibili. */
 export function stateText({ text, up, down }: StateLabel): string {

@@ -967,6 +967,14 @@ describe('lavorare nella tab di un repository', () => {
       expect([asked(), page.store.activeTab()]).toEqual([[], 'core']);
     });
 
+    it('lo riconosce anche se il percorso passa da un collegamento', async () => {
+      api.branchList = [branch('feature/x', { sha: sha(5) }), branch('develop', { worktree: '/private/altrove/core', worktreeId: 'core' })];
+      api.reposBy.set('w1', [repo('a'), repo('b'), repo('core', { main: 'a', path: '/altrove/core' })]);
+      await open();
+      await menu();
+      expect(options().find((o) => o.startsWith('develop'))).toContain('Apri quella tab');
+    });
+
     it('se il worktree non è nel workspace si dice dov\'è, e non parte nulla', async () => {
       await open();
       await menu();
