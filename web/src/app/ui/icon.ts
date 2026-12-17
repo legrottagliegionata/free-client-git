@@ -23,6 +23,8 @@ const PATHS = {
   plus: 'M12 5v14M5 12h14',
   x: 'M6 6l12 12M18 6 6 18',
   check: 'm5 12 5 5 9-10',
+  open: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6',
+  expand: 'm7 10 5 5 5-5',
   left: 'm14 7-5 5 5 5',
   right: 'm10 7 5 5-5 5',
   dots: 'M5 12h.01M12 12h.01M19 12h.01',

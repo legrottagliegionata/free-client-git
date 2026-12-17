@@ -509,6 +509,76 @@ describe('Store', () => {
     expect(store.tickets()).toEqual([ticket]);
   });
 
+  it('un worktree nuovo compare subito, quando cambia il suo repository principale', async () => {
+    const store = await started(api);
+    await settle(5_000);
+    api.reposBy.set('w1', [repo('a'), repo('a-wt', { main: 'a' }), repo('b'), repo('c')]);
+    api.statusBy.set('w1', [status('a'), status('a-wt', { branch: 'feature/x' }), status('b'), status('c')]);
+    api.emit({ type: 'changed', repo: 'a' });
+    await settle(200);
+    expect(store.repos().map((r) => r.id)).toEqual(['a', 'a-wt', 'b', 'c']);
+    expect(store.status().get('a-wt')?.branch).toBe('feature/x');
+  });
+
+  it('molti cambiamenti di fila non fanno rileggere l\'elenco ogni volta, e l\'ultimo non si perde', async () => {
+    const store = await started(api);
+    await settle(5_000);
+    const lists = api.count('repos:w1');
+    for (let n = 0; n < 10; n++) { api.emit({ type: 'changed', repo: 'a' }); await settle(200); }
+    api.reposBy.get('w1')!.push(repo('nuovo'));
+    api.emit({ type: 'changed', repo: 'a' });
+    await settle(5_000);
+    expect(api.count('repos:w1') - lists).toBeLessThanOrEqual(3);
+    expect(store.repos().map((r) => r.id)).toContain('nuovo');
+  });
+
+  it('i ticket si rileggono solo se qualcuno li guarda e qualcosa è cambiato; finché non arrivano restano quelli di prima', async () => {
+    const [one, two] = [{ code: 'S3-1', closed: false, groups: [] }, { code: 'S3-2', closed: false, groups: [] }];
+    api.ticketsBy.set('w1', [one, two]);
+    const store = await started(api);
+    api.emit({ type: 'changed', repo: 'a' });
+    await settle(5_000);
+    expect(api.count('tickets:w1')).toBe(0);
+    const stop = store.followTickets();
+    await settle(10);
+    expect(api.count('tickets:w1')).toBe(1);
+    const [first, second] = store.tickets()!;
+    await settle(40_000);
+    expect(api.count('tickets:w1')).toBe(1);
+
+    const release = api.hold('tickets:w1');
+    api.ticketsBy.set('w1', [one, { ...two, closed: true }]);
+    for (let n = 0; n < 5; n++) { api.emit({ type: 'changed', repo: 'a' }); await settle(200); }
+    await settle(1_000);
+    expect(store.tickets()).toEqual([first, second]);
+    release();
+    await settle(5_000);
+    // Uno per i primi cambiamenti, uno per quelli arrivati durante la lettura.
+    expect(api.count('tickets:w1')).toBeLessThanOrEqual(3);
+    expect(store.tickets()![0]).toBe(first);
+    expect(store.tickets()![1]!.closed).toBe(true);
+    stop();
+    const reads = api.count('tickets:w1');
+    api.emit({ type: 'changed', repo: 'a' });
+    await settle(5_000);
+    expect(api.count('tickets:w1')).toBe(reads);
+  });
+
+  it('una lettura dei ticket non riuscita non si ripete da sola all\'infinito', async () => {
+    api.errors.set('tickets:w1', new ApiError('L\'espressione dei ticket non è valida', 400, 'invalid'));
+    const store = await started(api);
+    store.followTickets();
+    await settle(10_000);
+    expect(api.count('tickets:w1')).toBe(1);
+    expect(store.ticketsError()).toBe('L\'espressione dei ticket non è valida');
+    api.errors.clear();
+    api.list[0]!.ticketPattern = 'S3-\\d+';
+    api.emit({ type: 'workspaces' });
+    await settle(5_000);
+    expect(store.ticketsError()).toBeNull();
+    expect(store.tickets()).toEqual([]);
+  });
+
   it('riordinare i workspace non cambia quello che si ritrova al nuovo avvio, anche se non lo si era mai scelto', async () => {
     const store = await started(api);
     await store.moveWorkspace('w1', null);

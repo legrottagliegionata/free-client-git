@@ -21,6 +21,23 @@ const home = async (page) => {
   await ready(page);
   while (await page.has('button[aria-label^="Chiudi "]')) await page.click('button[aria-label^="Chiudi "]');
   await page.click('#tab-overview');
+  await page.until(() => document.querySelector('app-overview') && !document.querySelector('app-overview .bone, app-overview .unknown'));
+};
+/** La panoramica in una delle due viste; 1 per repository, 2 per ticket. */
+const overview = (view) => async (page) => {
+  await main(page);
+  await page.click('#tab-overview');
+  await page.click(`app-segments label:nth-of-type(${view})`);
+  await page.until((n) => document.querySelector(n === 1 ? 'app-repo-table' : 'app-ticket-list') && !document.querySelector('app-overview .bone'), view);
+};
+const select = async (page) => {
+  await overview(1)(page);
+  for (const name of ['piattaforma-ui', 'piattaforma-jdbc', 'piattaforma-utils', 'piattaforma-dao', 'modulo-acquisti']) await page.click(`input[aria-label="Seleziona ${name}"]`);
+};
+const preview = async (page) => {
+  await overview(2)(page);
+  await page.click('[data-action=push]');
+  await page.until(() => document.querySelector('.dialog [data-row]'));
 };
 const main = async (page) => {
   await home(page);
@@ -41,7 +58,7 @@ async function extraWorkspaces(names) {
   await fetch('/api/workspaces', { method: 'PUT', headers, body: JSON.stringify([...list, ...more]) });
 }
 
-/** Eseguite in ordine. server: 'demo' (predefinito) o 'first-run'; guest: senza sessione; hover: il puntatore resta dov'è; hold e block: richieste senza risposta o rifiutate; stop: il server si ferma a pagina aperta. */
+/** Eseguite in ordine. server: 'demo' (predefinito) o 'first-run'; guest: senza sessione; hover: il puntatore resta dov'è; fresh: repository appena creati, perché la scena li cambia; hold e block: richieste senza risposta o rifiutate; stop: il server si ferma a pagina aperta. */
 const SCENES = [
   { name: 'main-light', run: async (page) => { await main(page); await page.click('#tab-overview'); } },
   { name: 'main-dark', dark: true, run: async (page) => { await main(page); await page.click('#tab-overview'); } },
@@ -52,6 +69,25 @@ const SCENES = [
   { name: 'filter', run: async (page) => { await main(page); await page.click('.filters button:nth-child(2)'); }, after: (page) => page.click('.filters button:nth-child(2)') },
   { name: 'row-hover', hover: true, run: async (page) => { await main(page); await page.hover(row('piattaforma-jdbc')); await page.until(() => document.querySelector('.hint')); } },
   { name: 'keyboard', dark: true, run: async (page) => { await main(page); await page.type('input[type=search]', ''); await page.press('ArrowDown'); await page.press('ArrowDown'); await page.until(() => document.querySelector('.hint')); } },
+  { name: 'overview-tickets', run: overview(2) },
+  { name: 'overview-tickets-dark', dark: true, run: overview(2) },
+  { name: 'overview-container', run: async (page) => {
+    await overview(2)(page);
+    await page.click('[data-ticket="PIA-600"] .others');
+    await page.evaluate(() => document.querySelector('[data-ticket="PIA-600"]').scrollIntoView({ block: 'start' }));
+  }, after: (page) => page.click('[data-ticket="PIA-600"] .others') },
+  { name: 'overview-end', run: async (page) => { await overview(2)(page); await page.evaluate(() => { const scroller = document.querySelector('app-overview .scroll'); scroller.scrollTop = scroller.scrollHeight; }); } },
+  { name: 'overview-repositories', run: overview(1) },
+  { name: 'overview-repositories-dark', dark: true, run: overview(1) },
+  { name: 'selection', run: select },
+  { name: 'selection-dark', dark: true, run: select },
+  { name: 'overview-small', size: SMALL, run: overview(2) },
+  { name: 'overview-small-repositories', size: SMALL, run: async (page) => { await select(page); } },
+  { name: 'overview-loading', hold: '*/api/tickets*', run: async (page) => { await ready(page); await page.click('#tab-overview'); await page.click('app-segments label:nth-of-type(2)'); await page.until(() => document.querySelector('app-overview .waiting')); } },
+  { name: 'push-preview', run: preview },
+  { name: 'push-preview-dark', dark: true, run: preview },
+  { name: 'push-preview-small', size: SMALL, run: preview },
+  { name: 'pull-preview', run: async (page) => { await overview(2)(page); await page.click('[data-action=pull]'); await page.until(() => document.querySelector('.dialog .fold')); await page.click('.dialog .fold'); } },
   { name: 'loading', hold: '*/api/repos*', run: (page) => page.until(() => document.querySelector('#repositories .bone')) },
   { name: 'start-failed', block: '*/api/workspaces*', run: (page) => page.until(() => document.querySelector('.message .button')) },
   { name: 'many-tabs-small', size: SMALL, run: async (page) => { await home(page); for (const name of TABS) await page.click(row(name)); await page.click('[role=tab][aria-label^="piattaforma-jdbc"]'); } },
@@ -74,6 +110,21 @@ const SCENES = [
     await page.click('button[aria-label^="Altri workspace"]');
     await page.until(() => document.querySelector('.menu'));
   }, after: (page) => page.evaluate(extraWorkspaces, []) },
+  { name: 'fetch-running', run: async (page) => { await overview(2)(page); await page.click('[data-action=fetch]'); await page.until(() => document.querySelectorAll('.dialog .ok').length > 15); } },
+  { name: 'push-running', fresh: true, run: async (page) => { await preview(page); await page.click('.dialog-foot .primary'); await page.until(() => document.querySelectorAll('.dialog .ok').length > 3 && document.querySelector('.dialog .result.bad')); } },
+  { name: 'push-results', fresh: true, run: async (page) => {
+    await preview(page);
+    await page.click('.dialog-foot .primary');
+    await page.until(() => document.querySelector('.dialog .result.bad') && document.querySelector('.dialog-foot .primary'));
+  } },
+  // La finestra si chiude, il push continua e si vede nella barra in basso.
+  { name: 'push-background', fresh: true, run: async (page) => {
+    await preview(page);
+    await page.click('.dialog-foot .primary');
+    await page.until(() => document.querySelectorAll('.dialog .ok').length > 3);
+    await page.click('.dialog button[aria-label="Chiudi la finestra"]');
+    await page.until(() => document.querySelector('app-status-bar .run'));
+  } },
   { name: 'first-run', server: 'first-run', run: (page) => page.until(() => document.querySelector('input[name=folder]')) },
   { name: 'first-run-proposals', server: 'first-run', run: proposals },
   { name: 'first-run-proposals-dark', server: 'first-run', dark: true, run: proposals },
@@ -274,6 +325,7 @@ try {
   browser = await startBrowser();
   for (const scene of scenes) {
     const kind = scene.server ?? 'demo';
+    if (scene.fresh && servers.has(kind)) { await servers.get(kind).stop(); servers.delete(kind); }
     if (!servers.has(kind)) servers.set(kind, await startDemo(...(kind === 'demo' ? [] : [`--${kind}`])));
     const server = servers.get(kind);
     const page = await openPage(browser, scene);

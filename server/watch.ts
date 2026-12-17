@@ -1,4 +1,4 @@
-import { watch, type FSWatcher } from 'node:fs';
+import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import type { RepoId, RepoInfo } from '../shared/api';
 import { repoPaths } from './workspace/discover';
@@ -8,7 +8,7 @@ const IGNORED_DIRS = new Set(['objects', 'logs']);
 
 const REF_FOLDERS = new Set(['heads', 'remotes']);
 
-type Kind = 'gitdir' | 'refs';
+type Kind = 'gitdir' | 'refs' | 'worktrees';
 
 // Un nome di branch può essere "logs/y": le cartelle da ignorare valgono solo nella cartella git, non dentro refs.
 function ignored(kind: Kind, name: string | Buffer | null): boolean {
@@ -16,11 +16,11 @@ function ignored(kind: Kind, name: string | Buffer | null): boolean {
   const text = name.toString();
   if (text.endsWith('.lock')) return true;
   const first = text.split(/[\\/]/)[0]!;
-  return kind === 'gitdir' ? IGNORED_DIRS.has(first) : !REF_FOLDERS.has(first);
+  return kind === 'gitdir' ? IGNORED_DIRS.has(first) : kind === 'refs' && !REF_FOLDERS.has(first);
 }
 
 /**
- * Segue la cartella git di ogni repository e di ogni worktree (senza scendere), e i riferimenti in refs/heads e refs/remotes.
+ * Segue la cartella git di ogni repository e di ogni worktree (senza scendere), l'elenco dei worktree, e i riferimenti in refs/heads e refs/remotes.
  * Le modifiche ravvicinate dello stesso repository diventano una notifica sola.
  * `ready` si risolve quando gli osservatori sono attivi.
  */
@@ -69,6 +69,9 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId) => void): {
       for (const id of byCommon.get(f.commonDir) ?? []) {
         add(f.commonDir, 'gitdir', id);
         add(join(f.commonDir, 'refs'), 'refs', id);
+        // C'è solo se ci sono worktree: il primo si vede dalla cartella git, gli altri da qui.
+        const worktrees = join(f.commonDir, 'worktrees');
+        if (existsSync(worktrees)) add(worktrees, 'worktrees', id);
       }
     }
     if (closed) return;

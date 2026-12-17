@@ -1,7 +1,9 @@
 import { Component, computed, inject } from '@angular/core';
 import { plural } from '../core/repos';
 import { Store } from '../core/store';
-import { Icon } from '../ui/icon';
+import { Runs, type FoundJob, type GroupRun } from '../core/runs';
+import { GroupDialog, jobName, runName } from '../overview/group-dialog';
+import { Icon, type IconName } from '../ui/icon';
 
 /** Riga in fondo: stato del server, lettura in corso, numeri del workspace, fetch automatico. */
 @Component({
@@ -10,12 +12,31 @@ import { Icon } from '../ui/icon';
   template: `
     <span><span class="dot" [class.off]="store.offline()" [class.busy]="store.refreshing() && !store.offline()"></span>{{ state() }}</span>
     <span>{{ count() }}</span>
+    @for (run of background(); track run) {
+      <span class="run">
+        <button type="button" [class.bad]="troubled(run)" (click)="groups.reopen(run)"><app-icon class="small" [name]="iconOf(run)" />{{ nameOf(run) }}</button>
+        @if (run.ended()) { <button type="button" [attr.aria-label]="'Togli ' + nameOf(run)" (click)="runs.forget(run)"><app-icon class="small" name="x" /></button> }
+        @else { <button type="button" [attr.aria-label]="'Annulla ' + nameOf(run)" [attr.aria-busy]="run.cancelling() ? true : null" (click)="runs.cancel(run)"><app-icon class="small" name="x" /></button> }
+      </span>
+    }
+    @for (job of runs.others(); track job.info.id) {
+      <span class="run">
+        <button type="button" (click)="groups.openJob(job)"><app-icon class="small" name="wait" />{{ jobText(job) }}</button>
+        <button type="button" [attr.aria-label]="'Annulla ' + jobText(job)" (click)="runs.cancelJob(job.info.id)"><app-icon class="small" name="x" /></button>
+      </span>
+    }
+    <span class="unseen" role="status">{{ finished() }}</span>
     <span class="grow"></span>
     <span><app-icon class="small" name="sync" />{{ fetching() }}</span>
   `,
   styles: `
     :host { display: flex; flex: none; align-items: center; gap: 16px; height: 26px; padding: 0 12px; border-top: 1px solid var(--line); background: var(--chrome); color: var(--muted); font-size: 11.5px; white-space: nowrap; }
     span { display: flex; align-items: center; gap: 6px; }
+    .run { gap: 0; }
+    .run button { display: flex; align-items: center; gap: 6px; height: 20px; padding: 0 6px; border: 0; border-radius: 5px; background: none; color: var(--accent); font-weight: 600; }
+    .run button:hover { background: var(--hover); }
+    .run button + button { padding: 0 4px; color: var(--muted); }
+    .run .bad { color: var(--bad); }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ready); }
     .dot.busy { background: var(--accent); }
     .dot.off { background: var(--bad); }
@@ -23,6 +44,16 @@ import { Icon } from '../ui/icon';
 })
 export class StatusBar {
   protected readonly store = inject(Store);
+  protected readonly runs = inject(Runs);
+  protected readonly groups = inject(GroupDialog);
+  protected readonly nameOf = runName;
+  protected readonly jobText = (job: FoundJob) => jobName(job);
+  /** Le azioni di gruppo che nessuna finestra sta mostrando: in corso, o finite e non ancora guardate. */
+  protected readonly background = computed(() => this.runs.mine().filter((run) => !run.shown()));
+  /** Letto ad alta voce quando finisce un'azione la cui finestra è chiusa. */
+  protected readonly finished = computed(() => this.background().filter((run) => run.ended()).map(runName).join(', '));
+  protected troubled(run: GroupRun): boolean { return run.ended() && (run.refused() !== null || run.unsuccessful().length > 0); }
+  protected iconOf(run: GroupRun): IconName { return !run.ended() ? 'wait' : this.troubled(run) ? 'warn' : 'check'; }
   protected readonly state = computed(() => (this.store.offline() ? 'Non collegato' : this.store.refreshing() ? 'Lettura in corso' : 'Pronto'));
   protected readonly count = computed(() => {
     if (!this.store.loaded()) return '';

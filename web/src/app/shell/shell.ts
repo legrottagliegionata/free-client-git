@@ -2,6 +2,7 @@ import { Dialog } from '@angular/cdk/dialog';
 import { Component, effect, inject, untracked, viewChild } from '@angular/core';
 import { Api } from '../core/api';
 import { Store } from '../core/store';
+import { Overview } from '../overview/overview';
 import { Empty } from '../ui/empty';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
@@ -17,7 +18,7 @@ import { WorkspaceTabs } from './workspace-tabs';
 
 @Component({
   selector: 'app-root',
-  imports: [Empty, Hint, Icon, RepoSearch, RepoTabs, Sidebar, StatusBar, TabIntro, WorkspaceSetup, WorkspaceTabs],
+  imports: [Empty, Hint, Icon, Overview, RepoSearch, RepoTabs, Sidebar, StatusBar, TabIntro, WorkspaceSetup, WorkspaceTabs],
   template: `
     @if (api.expired()) {
       <main class="message">
@@ -53,7 +54,7 @@ import { WorkspaceTabs } from './workspace-tabs';
         @if (store.sidebar()) { <app-sidebar /> }
         <main>
           <app-repo-tabs />
-          <section id="tab-panel" role="tabpanel" tabindex="0" [attr.aria-labelledby]="'tab-' + store.activeTab()"><app-tab-intro /></section>
+          <section id="tab-panel" role="tabpanel" tabindex="0" [attr.aria-labelledby]="'tab-' + store.activeTab()">@if (store.activeTab() === 'overview') { <app-overview /> } @else { <app-tab-intro /> }</section>
         </main>
       </div>
     }

@@ -1,8 +1,10 @@
+import { chmodSync } from 'node:fs';
+import { join } from 'node:path';
 import { TestBed } from '@angular/core/testing';
 import type { GroupLine, GroupResult, JobLine, ServerEvent, Workspace } from '../../../../shared/api';
 import { startServer } from '../../../../server/http/server';
 import { cleanupFixtures, makeRepo, type TestRepo } from '../../../../test/fixtures';
-import { FakeApi, repo as fakeRepo, workspace } from '../testing/fake-api';
+import { FakeApi, groupRow, repo as fakeRepo, workspace } from '../testing/fake-api';
 import { Api, ApiError } from './api';
 
 type Server = Awaited<ReturnType<typeof startServer>>;
@@ -205,6 +207,41 @@ describe.each(['vero', 'finto'])('comportamenti condivisi: server %s', (kind) =>
     };
     expect(await read('refs/remotes/origin/inesistente')).toBe('refs/remotes/origin/develop');
     expect(await read('refs/remotes/origin/develop')).toBe('refs/remotes/origin/develop');
+  });
+
+  it('un\'azione di gruppo con un repository o un branch che non vale è rifiutata tutta', async () => {
+    const good = { repo: id, ref: null, sha: null };
+    expect(await failure(subject.groupPreview('c1', 'push', [good, { ...good, repo: '0123456789abcdef' }]))).toEqual({ status: 400, code: 'invalid' });
+    expect(await failure(subject.groupPreview('c1', 'push', [{ ...good, ref: 'refs/remotes/origin/x' }]))).toEqual({ status: 400, code: 'invalid' });
+    expect(await failure(collect(subject.groupRun('c1', 'push', [])))).toEqual({ status: 400, code: 'invalid' });
+    const sha = 'a'.repeat(40);
+    expect(await failure(collect(subject.groupRun('c1', 'push', [{ repo: id, ref: 'refs/heads/develop', sha }])))).toEqual({ status: 400, code: 'invalid' });
+  });
+
+  it('l\'anteprima rimanda i bersagli completi, gli esiti li ripetono uguali; un lavoro in corso si ritrova e si annulla', async () => {
+    if (subject instanceof FakeApi) {
+      subject.groupRows = [groupRow(id, 'feature/C1-1')];
+      subject.hold(`result:${id}`);
+    } else {
+      core.git('switch', '-c', 'feature/C1-1', 'develop');
+      core.git('push', '-u', 'origin', 'HEAD');
+      core.commit('C1-1 da inviare');
+      // Un hook lento tiene in corso il push finché non si annulla.
+      core.write('.git/hooks/pre-push', '#!/bin/sh\nsleep 30\n');
+      core.git('config', 'core.hooksPath', '.git/hooks');
+      chmodSync(join(core.path, '.git/hooks/pre-push'), 0o755);
+    }
+    const rows = await subject.groupPreview('c1', 'push', [{ repo: id, ref: 'refs/heads/feature/C1-1', sha: null }]);
+    expect(rows).toEqual([{ target: { repo: id, ref: 'refs/heads/feature/C1-1', sha: expect.any(String), destination: 'origin/feature/C1-1', warning: null }, commits: 1, selected: true, skip: null, warning: null, destination: 'origin/feature/C1-1' }]);
+    const lines: GroupLine[] = [];
+    const running = (async () => { for await (const line of subject.groupRun('c1', 'push', [rows[0]!.target])) lines.push(line); })();
+    await vi.waitFor(() => expect(lines).toEqual([{ type: 'start', job: expect.any(String) }]));
+    const { job } = lines[0] as { job: string };
+    expect(await subject.jobs('c1')).toEqual([{ id: job, kind: 'group-push', repos: [id], started: expect.any(Number) }]);
+    expect(await subject.cancel(job)).toEqual({ cancelled: true });
+    await running;
+    expect(lines[1]).toMatchObject({ target: rows[0]!.target, ok: false, code: 'cancelled' });
+    expect(await subject.jobs('c1')).toEqual([]);
   });
 
   it('lo stato dell\'interfaccia si unisce un workspace alla volta', async () => {
