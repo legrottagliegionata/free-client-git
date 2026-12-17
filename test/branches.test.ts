@@ -405,7 +405,7 @@ describe('letture durante modifiche', () => {
     const original = vi.mocked(git).getMockImplementation()!;
     let moved = false;
     vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) => {
-      if (args[0] === 'cherry' && !moved) { moved = true; r.commit('si muove durante git cherry'); }
+      if (args.includes('--cherry-mark') && !moved) { moved = true; r.commit('si muove durante git cherry'); }
       return original(cwd, args, opts);
     }) as typeof git);
     try {
@@ -524,7 +524,7 @@ describe('letture durante modifiche', () => {
 });
 
 describe('cache dei commit mancanti', () => {
-  const cherryCalls = () => vi.mocked(git).mock.calls.filter(([, args]) => args[0] === 'cherry').length;
+  const cherryCalls = () => vi.mocked(git).mock.calls.filter(([, args]) => args.includes('--cherry-mark')).length;
   const cacheFile = () => join(configDir(), 'missing.json');
 
   it('la seconda lettura a dati invariati non esegue git cherry', async () => {

@@ -2,9 +2,10 @@ import { readFile, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { ChangeKind, ErrorCode, GroupLine, GroupResult, GroupTarget, JobInfo, JobLine, LogPage, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
-import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
-import { readCommit, readDiff, readLog, readLogState, readRefs, readTrunk, readReplaced, readStatus } from '../git/read';
-import { parallel, perform, type Outcome, type Priority } from '../git/queue';
+import { touchesBranches, touchesFiles } from '../../shared/change';
+import { integrationRef, readBranches } from '../git/branches';
+import { readCommit, readDiff, readLog, readLogState, readRefs, readTrunk, readReplaced } from '../git/read';
+import { perform, type Outcome, type Priority } from '../git/queue';
 import { GitError } from '../git/run';
 import { insideRepo, parseOperation, type Context } from '../git/write';
 import { watchRepos, type Watching } from '../watch';
@@ -12,6 +13,7 @@ import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../wor
 import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
 import { discover, propose } from '../workspace/discover';
 import { outputTail, parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
+import { readStatuses, StatusMemory, unreadable } from '../workspace/status';
 import { buildTickets, ScanMemory } from '../workspace/tickets';
 import type { FolderChooser } from '../desktop';
 import { verifyRequest } from '../instance';
@@ -76,7 +78,6 @@ const UI_BODY = 256 * 1024;
 const LOG_LIMIT = 300;
 /** Oltre le pagine, per rileggere in una volta ciò che è già nel grafo. */
 const MAX_LOG_LIMIT = 50_000;
-const STATUS_PARALLEL = 8;
 // Esiti delle azioni di gruppo finite: abbastanza per ritrovarli dopo aver ricaricato la finestra, non un archivio.
 const KEEP_DONE_MS = 10 * 60_000;
 const MAX_DONE = 20;
@@ -85,19 +86,19 @@ const REPO_IDS = /^(?:[0-9a-f]{16}(?:,[0-9a-f]{16})*)?$/;
 const INDEX_ONLY = new Set<Operation['op']>(['stage', 'unstage', 'hunk']);
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+/** Identificativi separati da virgole; null se il parametro non c'è. */
+function idsIn(query: URLSearchParams, name: string): RepoId[] | null {
+  const value = query.get(name);
+  if (value !== null && !REPO_IDS.test(value)) throw new HttpError(400, 'Elenco di repository non valido', 'invalid');
+  return value === null ? null : value.split(',').filter(Boolean);
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 function required(query: URLSearchParams, name: string): string {
   const value = query.get(name);
   if (!value) throw new HttpError(400, `Parametro mancante: ${name}`, 'invalid');
   return value;
-}
-
-function emptyStatus(id: RepoId, error: string): RepoStatus {
-  return {
-    id, error, head: null, branch: null, upstream: null, ahead: 0, behind: 0, otherAhead: 0, files: [], stash: 0,
-    pending: null, lastFetch: null, hasRemote: false, integration: null,
-  };
 }
 
 export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; close(): Promise<void> } {
@@ -109,11 +110,17 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   let watching: Promise<void> = Promise.resolve();
   /** I branch già letti, per workspace. */
   const scans = new Map<string, ScanMemory>();
+  /** Lo stato dei file già letto, di qualunque workspace. */
+  const statuses = new StatusMemory();
 
   function changed(repo: RepoId, what: ChangeKind): void {
-    if (what !== 'index') for (const memory of scans.values()) memory.touch([repo]);
+    if (touchesBranches(what)) for (const memory of scans.values()) memory.touch([repo]);
+    if (touchesFiles(what)) statuses.touch([repo]);
     deps.emit({ type: 'changed', repo, what });
   }
+
+  /** I cambiamenti si vedono davvero: solo allora ci si può fidare di ciò che si era letto. */
+  const trusted = () => watcher !== null && !watcher.failed();
 
   // L'osservatore segue i repository di ogni workspace già scoperto e si aggiorna quando la scoperta cambia.
   function refreshWatch(): Promise<void> {
@@ -130,7 +137,8 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       try { await next.ready; } finally { old?.flush(); old?.close(); }
       // Di chi non si osservava non si sa che cosa è successo nel frattempo.
       const blind = [...all.keys()].filter((id) => old === null || old.failed() || !watchedIds.has(id));
-      for (const memory of scans.values()) memory.touch(blind);
+      for (const memory of [statuses, ...scans.values()]) memory.touch(blind);
+      statuses.retain(new Set(all.keys()));
       watchedIds = new Set(all.keys());
     }).catch(() => {});
     return watching;
@@ -168,26 +176,12 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     return { ws, repo: await repoOf(ws, required(query, 'repo')) };
   };
 
-  async function statusLine(ws: Workspace, repo: RepoInfo): Promise<RepoStatus> {
-    try {
-      await stat(repo.path);
-    } catch {
-      return emptyStatus(repo.id, 'La cartella del repository non esiste più');
-    }
-    try {
-      const [status, integration, refs] = await Promise.all([readStatus(repo), integrationRef(repo.path, ws), readRefs(repo.path)]);
-      return completeStatus(status, await pushStates(repo.path, refs, integration), integration);
-    } catch {
-      return emptyStatus(repo.id, 'Impossibile leggere lo stato del repository');
-    }
-  }
-
-  // Tutto ciò che condivide la cartella comune di git cambia insieme: il repository principale e i suoi worktree.
-  async function announce(ws: Workspace, repo: RepoInfo, what: ChangeKind = 'refs'): Promise<void> {
-    if (what === 'index') return changed(repo.id, what);
+  // I riferimenti sono di tutti quelli che condividono la cartella comune di git, il repository principale e i suoi worktree; l'indice no.
+  async function announce(ws: Workspace, repo: RepoInfo, what: ChangeKind): Promise<void> {
+    changed(repo.id, what);
+    if (!touchesBranches(what)) return;
     const root = repo.main ?? repo.id;
-    const affected = (await reposOf(ws)).filter((r) => r.id === root || r.main === root).map((r) => r.id);
-    for (const id of new Set([repo.id, ...affected])) changed(id, what);
+    for (const r of await reposOf(ws)) if (r.id !== repo.id && (r.id === root || r.main === root)) changed(r.id, 'shared');
   }
 
   const jobs = new Map<string, { info: JobInfo; ws: string; controller: AbortController }>();
@@ -244,7 +238,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     return { ws, action, targets, repos: await groupRepos(ws, targets) };
   }
 
-  const autoFetch = createAutoFetch({ repos: reposOf, fetched: (ws, repo) => announce(ws, repo).catch(() => {}) });
+  const autoFetch = createAutoFetch({ repos: reposOf, fetched: (ws, repo) => announce(ws, repo, 'shared').catch(() => {}) });
   void autoFetch.refresh();
 
   const uiFile = () => join(configDir(), 'ui.json');
@@ -357,14 +351,19 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       method: 'GET', path: '/api/status',
       async handler({ query, stream }) {
         const ws = await workspaceOf(required(query, 'ws'));
-        const list = query.has('repo') ? [await repoOf(ws, required(query, 'repo'))] : await reposOf(ws);
+        const [full, shared] = [idsIn(query, 'repo'), idsIn(query, 'shared') ?? []];
+        const asked = full || shared.length ? [...(full ?? []), ...shared] : null;
+        let list = await reposOf(ws);
+        const missing = () => asked?.filter((id) => !list.some((r) => r.id === id)) ?? [];
+        if (missing().length) list = await rediscover(ws);
+        const gone = missing();
+        if (gone.length && gone.length === asked!.length) throw new HttpError(404, 'Repository sconosciuto');
+        const chosen = asked ? list.filter((r) => asked.includes(r.id)) : list;
+        const partial = (r: RepoInfo) => trusted() && shared.includes(r.id) && !full?.includes(r.id);
         const out = stream();
-        // Una riga per repository appena è pronta; se il browser se ne va, il lavoro non ancora iniziato si salta.
-        await parallel(list, STATUS_PARALLEL, async (repo) => {
-          if (out.closed) return;
-          const line = await statusLine(ws, repo);
-          out.write(line);
-        });
+        for (const id of gone) out.write(unreadable(id, 'Il repository non fa più parte del workspace'));
+        // Se il browser se ne va, il lavoro non ancora iniziato si salta.
+        await readStatuses(ws, { full: chosen.filter((r) => !partial(r)), shared: chosen.filter(partial) }, statuses, (line) => out.write(line), () => out.closed);
         out.end();
         return undefined;
       },
@@ -373,14 +372,11 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       method: 'GET', path: '/api/tickets',
       async handler({ query }) {
         const ws = await workspaceOf(required(query, 'ws'));
-        const named = query.get('changed');
-        if (named !== null && !REPO_IDS.test(named)) throw new HttpError(400, 'Elenco di repository non valido', 'invalid');
+        const named = idsIn(query, 'changed');
         const repos = await reposOf(ws);
         const memory = scans.get(ws.id) ?? new ScanMemory();
         scans.set(ws.id, memory);
-        // Solo se i cambiamenti si vedono davvero ci si può fidare di ciò che si era letto.
-        const watched = watcher !== null && !watcher.failed();
-        return buildTickets(ws, repos, memory, named === null || !watched ? null : named.split(',').filter(Boolean));
+        return buildTickets(ws, repos, memory, trusted() ? named : null);
       },
     },
     {

@@ -416,6 +416,35 @@ describe('stato', () => {
     await saveWorkspaces([ws]);
   });
 
+  it('si chiedono insieme più repository, e quelli di cui sono cambiati solo i riferimenti', async () => {
+    const repo = await makeRepo({ remote: true });
+    const path = join(repo.path, '..', 'wt');
+    repo.git('worktree', 'add', '-q', '-b', 'feature/z', path);
+    const other = await makeRepo();
+    await saveWorkspaces([workspace([repo, other], { id: 'w2d' })]);
+    const repos = (await client.get('/api/repos?ws=w2d')).body as RepoInfo[];
+    const [main, wt, lone] = [stateOf(repo, repos).id, repos.find((r) => r.main !== null)!.id, stateOf(other, repos).id];
+    const ask = async (query: string) => (await client.lines(`/api/status?ws=w2d${query}`)) as RepoStatus[];
+    const ids = (lines: RepoStatus[]) => lines.map((l) => l.id).sort();
+    expect(ids(await ask(''))).toEqual([main, wt, lone].sort());
+    expect(ids(await ask(`&repo=${main},${lone}`))).toEqual([main, lone].sort());
+    // Un file cambiato non dà avvisi: si vede solo in chi si chiede per intero.
+    writeFileSync(join(path, 'nuovo.txt'), 'x');
+    writeFileSync(join(repo.path, 'nuovo.txt'), 'x');
+    const lines = await ask(`&repo=${main}&shared=${wt}`);
+    expect(ids(lines)).toEqual([main, wt].sort());
+    expect(lines.find((l) => l.id === main)!.files.length).toBe(1);
+    expect(lines.find((l) => l.id === wt)!.files.length).toBe(0);
+    expect((await ask(`&repo=${wt}`))[0]!.files.length).toBe(1);
+    expect((await ask(`&shared=${wt}`))[0]!.files.length).toBe(1);
+    for (const bad of ['repo=x', 'shared=../..', `repo=${main},`]) expect((await client.get(`/api/status?ws=w2d&${bad}`)).status).toBe(400);
+    // Uno che non c'è più non toglie gli altri; se non ce n'è nessuno è un errore.
+    const gone = '0123456789abcdef';
+    expect((await ask(`&repo=${main},${gone}`)).map((l) => [l.id, l.error !== undefined]).sort()).toEqual([[main, false], [gone, true]].sort());
+    expect((await client.get(`/api/status?ws=w2d&repo=${gone}`)).status).toBe(404);
+    await saveWorkspaces([ws]);
+  });
+
   it('il branch di integrazione locale senza upstream valido conta i commit non inviati', async () => {
     const repo = await makeRepo({ remote: true, branch: 'develop' });
     repo.git('branch', '--unset-upstream', 'develop');

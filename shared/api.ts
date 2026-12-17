@@ -85,9 +85,10 @@ export interface JobInfo {
   targets?: GroupTarget[]; results?: GroupResult[]; ended?: number;
 }
 /**
- * Quanto è ampio un cambiamento. index: solo l'indice o un'operazione in sospeso di quel repository. refs: riferimenti, HEAD o
- * configurazione, e quindi anche i ticket. worktrees: anche l'elenco dei worktree.
+ * Che cosa può essere cambiato in un repository o in un worktree.
+ * index: solo lì, l'indice o un'operazione in sospeso. tags: solo i tag. shared: branch, branch remoti o stash, che ha in comune con
+ * i suoi worktree; l'indice e HEAD di quella cartella no. refs: entrambe le cose. worktrees: anche l'elenco dei worktree.
  */
-export type ChangeKind = 'index' | 'refs' | 'worktrees';
+export type ChangeKind = 'index' | 'tags' | 'shared' | 'refs' | 'worktrees';
 /** what assente: può essere cambiato tutto. */
 export type ServerEvent = { type: 'changed'; repo: RepoId; what?: ChangeKind } | { type: 'workspaces' } | { type: 'alive'; build?: string };

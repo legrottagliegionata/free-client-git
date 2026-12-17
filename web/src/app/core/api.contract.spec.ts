@@ -78,7 +78,7 @@ describe('Api con il server vero', () => {
     core.git('push', '-u', 'origin', 'HEAD');
     const all = await collect(api.status('w1'));
     expect(all.map((s) => s.id).sort()).toEqual((await api.repos('w1')).map((r) => r.id).sort());
-    expect(await collect(api.status('w1', id))).toEqual([expect.objectContaining({ id, branch: 'feature/S3-1-prova', ahead: 0, integration: 'refs/remotes/origin/develop' })]);
+    expect(await collect(api.status('w1', [id]))).toEqual([expect.objectContaining({ id, branch: 'feature/S3-1-prova', ahead: 0, integration: 'refs/remotes/origin/develop' })]);
     expect((await api.tickets('w1')).map((t) => t.code)).toEqual(['S3-1']);
     expect((await api.branches('w1', id)).map((b) => b.ref).sort()).toEqual(['refs/heads/develop', 'refs/heads/feature/S3-1-prova']);
     const log = await api.log('w1', id, { ref: 'refs/heads/feature/S3-1-prova' });
@@ -170,7 +170,7 @@ describe.each(['vero', 'finto'])('comportamenti condivisi: server %s', (kind) =>
   });
 
   it('un repository o un workspace sconosciuto dà 404', async () => {
-    expect(await failure(collect(subject.status('c1', '0123456789abcdef')))).toEqual({ status: 404, code: undefined });
+    expect(await failure(collect(subject.status('c1', ['0123456789abcdef'])))).toEqual({ status: 404, code: undefined });
     expect(await failure(subject.log('c1', '0123456789abcdef'))).toEqual({ status: 404, code: undefined });
     expect(await failure(subject.repos('nessuno'))).toEqual({ status: 404, code: undefined });
     expect(await failure(collect(subject.status('nessuno')))).toEqual({ status: 404, code: undefined });
@@ -204,7 +204,7 @@ describe.each(['vero', 'finto'])('comportamenti condivisi: server %s', (kind) =>
     const [info] = await subject.repos('c1');
     const read = async (ref: string) => {
       await subject.saveWorkspaces([{ ...ws, integration: { [info!.path]: ref } }]);
-      return (await collect(subject.status('c1', id)))[0]!.integration;
+      return (await collect(subject.status('c1', [id])))[0]!.integration;
     };
     expect(await read('refs/remotes/origin/inesistente')).toBe('refs/remotes/origin/develop');
     expect(await read('refs/remotes/origin/develop')).toBe('refs/remotes/origin/develop');

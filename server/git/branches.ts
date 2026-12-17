@@ -51,10 +51,14 @@ async function valuesFor<T>(record: Record<string, T>, keys: string[]): Promise<
   return result;
 }
 
-async function integrationFor(path: string, ws: Workspace, keys: string[]): Promise<string | null> {
-  for (const manual of await valuesFor(ws.integration, keys)) {
-    if (manual && await resolves(path, manual)) return manual;
-  }
+/** I branch di integrazione scelti dall'utente per un repository o per un suo worktree, dal più specifico. */
+export async function integrationChoices(path: string, commonDir: string | null, ws: Workspace): Promise<string[]> {
+  return (await valuesFor(ws.integration, ownerKeys(path, commonDir))).filter(Boolean);
+}
+
+/** La prima scelta che esiste, altrimenti quello automatico. */
+export async function integrationFrom(path: string, choices: readonly string[]): Promise<string | null> {
+  for (const manual of choices) if (await resolves(path, manual)) return manual;
   const conventional = 'refs/remotes/origin/develop';
   if (await resolves(path, conventional)) return conventional;
   try {
@@ -65,7 +69,7 @@ async function integrationFor(path: string, ws: Workspace, keys: string[]): Prom
 }
 
 export async function integrationRef(path: string, ws: Workspace): Promise<string | null> {
-  return integrationFor(path, ws, ownerKeys(path, await commonDirOf(path)));
+  return integrationFrom(path, await integrationChoices(path, await commonDirOf(path), ws));
 }
 
 export function isProtected(ref: string, integration: string | null): boolean {
@@ -203,26 +207,25 @@ async function checkedOut(path: string): Promise<Map<string, string>> {
 }
 
 /**
- * Commit del branch non in integrazione e l'ultimo di essi. git cherry riconosce i commit con hash diverso ma ignora i merge:
- * un merge che porta contenuto proprio (risoluzioni, modifiche) conta come lavoro mancante.
+ * Commit del branch non in integrazione e l'ultimo di essi. Come git cherry, riconosce i commit con hash diverso; ai merge non
+ * guarda, e quindi un merge che porta contenuto proprio (risoluzioni, modifiche) conta come lavoro mancante.
  */
 async function missingOf(path: string, integrationSha: string, sha: string, ahead: number, cache: MissingCache): Promise<{ key: string; entry: CacheEntry }> {
   const key = `${integrationSha}:${sha}`;
   if (ahead === 0) return { key, entry: { m: 0, l: null, u: 0 } };
   const cached = cache.get(key);
   if (cached) return { key, entry: cached };
-  const [cherry, merges] = await Promise.all([
-    git(path, ['cherry', integrationSha, sha]),
-    git(path, ['rev-list', '--merges', sha, `^${integrationSha}`]),
-  ]);
-  const plus = cherry.split('\n').filter((l) => l.startsWith('+ ')).map((l) => l.slice(2));
+  // Un processo solo per branch: quando si sposta l'integrazione si rifanno tutti.
+  const own = (await git(path, ['rev-list', '--cherry-mark', '--right-only', '--parents', `${integrationSha}...${sha}`])).split('\n').filter(Boolean)
+    .map((line) => { const [commit, ...parents] = line.slice(1).split(' '); return { commit: commit!, merge: parents.length > 1, same: line.startsWith('=') }; });
+  const plus = own.filter((c) => !c.merge && !c.same).map((c) => c.commit);
   let uncertain = false;
-  const withContent = (await Promise.all(merges.split('\n').filter(Boolean).map(async (merge) => {
+  const withContent = (await Promise.all(own.filter((c) => c.merge).map(async ({ commit: merge }) => {
     // Se il controllo non riesce non si conclude che il merge sia vuoto, e il risultato non si conserva.
     try { return (await git(path, ['show', '--remerge-diff', '--no-ext-diff', '--no-textconv', '--format=', merge])).trim() !== '' ? merge : null; } catch { uncertain = true; return merge; }
   }))).filter((m): m is string => m !== null);
-  // rev-list elenca dal più recente: per l'hint conta il merge più recente.
-  const value = { m: plus.length + withContent.length, l: plus.at(-1) ?? withContent[0] ?? null };
+  // rev-list elenca dal più recente.
+  const value = { m: plus.length + withContent.length, l: plus[0] ?? withContent[0] ?? null };
   return { key, entry: uncertain ? { ...value, u: 0 } : cache.set(key, value) };
 }
 
@@ -255,8 +258,8 @@ export interface RepoScan {
 }
 
 export async function scanRepo(path: string, ws: Workspace, cache: MissingCache, commonDir?: string): Promise<RepoScan> {
-  const keys = ownerKeys(path, commonDir ?? await commonDirOf(path));
-  const [integration, refs, worktrees] = await Promise.all([integrationFor(path, ws, keys), readRefs(path), checkedOut(path)]);
+  const common = commonDir ?? await commonDirOf(path);
+  const [integration, refs, worktrees] = await Promise.all([integrationChoices(path, common, ws).then((choices) => integrationFrom(path, choices)), readRefs(path), checkedOut(path)]);
   const locals = refs.filter((r) => r.ref.startsWith(HEADS));
   const remotes = refs.filter((r) => r.ref.startsWith(REMOTES));
   const counterpart = integration === null ? null : (locals.find((l) => l.ref === `${HEADS}${shortName(integration)}`)?.ref ?? null);
@@ -267,7 +270,7 @@ export async function scanRepo(path: string, ws: Workspace, cache: MissingCache,
   }
   const counts = integration === null ? new Map() as Counts : await countAgainst(path, integrationSha, locals);
   const countsOf = (ref: string) => counts.get(ref)!;
-  const doneMarks = await valuesFor(ws.done, keys);
+  const doneMarks = await valuesFor(ws.done, ownerKeys(path, common));
   const marked = (ref: string, sha: string) => doneMarks.some((d) => d[ref] === sha);
 
   const branches = await Promise.all(locals.map(async (l): Promise<BranchInfo> => {

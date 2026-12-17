@@ -2,9 +2,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, uti
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { RepoInfo } from '../shared/api';
-import { readCommit, readDiff, readLog, readRefs, readStatus } from '../server/git/read';
+import { readCommit, readDiff, readLog, readRefs } from '../server/git/read';
 import { repoId } from '../server/workspace/discover';
-import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
+import { cleanupFixtures, makeRepo, readStatus, type TestRepo } from './fixtures';
 
 afterAll(cleanupFixtures);
 

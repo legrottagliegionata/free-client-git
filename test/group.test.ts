@@ -1066,7 +1066,7 @@ describe('data dell\'ultimo fetch', () => {
     /** Come dopo un riavvio: moduli nuovi, memoria vuota. */
     const reread = async () => {
       vi.resetModules();
-      const { readStatus } = await import('../server/git/read');
+      const { readStatus } = await import('./fixtures');
       const { repo: id } = await target(repo);
       return (await readStatus({ id, name: 'x', folder: '.', path: repo.path, main: null, favorite: false })).lastFetch;
     };

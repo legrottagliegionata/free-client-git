@@ -442,7 +442,7 @@ describe('tab di un repository', () => {
       await changed('b', 'refs');
       for (const id of 'cdefgh') api.emit({ type: 'changed', repo: id, what: 'worktrees' });
       await changed('b', 'refs');
-      expect(api.count('status:w1')).toBe(1);
+      expect(api.count('status:w1')).toBe(0);
       expect(reads()).toEqual([]);
     });
   });
