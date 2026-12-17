@@ -484,9 +484,8 @@ export class Store {
         if (signal.aborted) return;
         state.again = false;
         await this.readList(ws, signal);
-        const { repos, status } = this.data().get(ws) ?? NO_DATA;
         // Se uno è già stato tolto l'elenco si rilegge subito: altrimenti resterebbe come errore.
-        await this.readSome(ws, (repos ?? []).filter((r) => !status.has(r.id)).map((r) => r.id));
+        await this.readSome(ws, this.unsure(ws));
       } while (state.again);
     } catch (error) {
       if (!signal.aborted && ws === this.selected()) this.report(error);
@@ -560,7 +559,7 @@ export class Store {
       if (what.status || repos?.some((r) => !status.has(r.id))) {
         const failing = await this.readStatus(ws, undefined, signal);
         this.readAt.set(ws, Date.now());
-        if (failing) await this.readList(ws, signal);
+        if (failing) { await this.readList(ws, signal); await this.readSome(ws, this.unsure(ws)); }
       }
       this.stale.delete(ws);
     } catch (error) {
@@ -611,12 +610,23 @@ export class Store {
     return failing;
   }
 
+  /**
+   * Chi è nell'elenco ma non ha uno stato, o dà errore: un worktree tolto e rifatto subito nella stessa cartella è di nuovo lì, e nessun
+   * avviso lo dirà. Un errore che resta non fa girare a vuoto, perché conta solo quando comincia.
+   */
+  private unsure(ws: string): RepoId[] {
+    const { repos, status } = this.data().get(ws) ?? NO_DATA;
+    return (repos ?? []).filter((r) => (status.get(r.id) ?? { error: '' }).error !== undefined).map((r) => r.id);
+  }
+
   /** In una richiesta sola: ciò che un repository e i suoi worktree hanno in comune il server lo legge una volta per richiesta. */
   private async readSome(ws: string, full: readonly RepoId[], shared: readonly RepoId[] = []): Promise<void> {
     if (!full.length && !shared.length) return;
     const { signal } = this.life;
     try {
-      if (await this.readStatus(ws, full, signal, shared)) await this.readList(ws, signal);
+      if (!await this.readStatus(ws, full, signal, shared)) return;
+      await this.readList(ws, signal);
+      await this.readSome(ws, this.unsure(ws));
     } catch (error) {
       if (signal.aborted) return;
       // Repository sparito: l'elenco è cambiato.

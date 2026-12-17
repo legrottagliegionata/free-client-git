@@ -364,6 +364,36 @@ describe('Store', () => {
     expect(api.count('repos:w1')).toBe(lists + 2);
   });
 
+  it('un worktree tolto e rifatto nella stessa cartella mentre se ne legge lo stato non resta come errore', async () => {
+    const wt = repo('wt', { main: 'a' });
+    const gone = { error: 'Il repository non fa più parte del workspace' };
+    const lines = (over: object) => [status('a'), status('b'), status('c'), status('wt', over)];
+    api.reposBy.get('w1')!.push(wt);
+    api.statusBy.set('w1', lines({}));
+    const store = await started(api);
+    await settle(5_000);
+    // Rifatto prima che si rilegga l'elenco: lì c'è, uguale a prima, e nessun altro avviso arriverà.
+    for (const change of [() => api.emit({ type: 'changed', repo: 'wt' }), () => void store.refresh()]) {
+      api.statusBy.set('w1', lines(gone));
+      const release = api.hold('repos:w1');
+      change();
+      await settle(200);
+      // "Aggiorna" chiede prima l'elenco: lo si lascia passare, e si trattiene il successivo.
+      release();
+      api.statusBy.set('w1', lines({ branch: 'feature/rifatto' }));
+      await settle(3_000);
+      expect([store.status().get('wt')?.error, store.status().get('wt')?.branch]).toEqual([undefined, 'feature/rifatto']);
+    }
+    // Rifatto più tardi: lo dice il repository principale.
+    api.statusBy.set('w1', lines(gone));
+    api.emit({ type: 'changed', repo: 'wt' });
+    await settle(3_000);
+    api.statusBy.set('w1', lines({ branch: 'feature/di-nuovo' }));
+    api.emit({ type: 'changed', repo: 'a', what: 'worktrees' });
+    await settle(3_000);
+    expect(store.status().get('wt')?.branch).toBe('feature/di-nuovo');
+  });
+
   it('la tab di una cartella cancellata resta, e si sa quale era; se la cartella torna, torna anche lei', async () => {
     const store = await started(api);
     store.openRepos(['b', 'c']);
