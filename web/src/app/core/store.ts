@@ -23,8 +23,11 @@ const RELIST_MS = 2_000;
 // I ticket si calcolano tutti insieme: i cambiamenti ravvicinati diventano una lettura sola.
 const TICKETS_MS = 400;
 const TICKETS_GAP_MS = 1_500;
-// Dopo letture parziali dei ticket, ogni quanto al più se ne fa una completa.
+// Dopo letture parziali dei ticket, ogni quanto al più se ne fa una completa; e ogni quanto se ne fa comunque una mentre
+// qualcuno li guarda, perché un avviso può perdersi.
 const WHOLE_TICKETS_MS = 60_000;
+// Meno di 5 minuti di mezzo giro di POLL_MS: la lettura finisce poco dopo un controllo, e si aspetterebbe quello dopo ancora.
+const SURE_TICKETS_MS = 5 * 60_000 - POLL_MS / 2;
 /** Oltre questo numero di repository cambiati insieme conviene una lettura unica. */
 const FEW = 5;
 const WIDTH: Record<ChangeKind, number> = { index: 0, refs: 1, worktrees: 2 };
@@ -329,7 +332,7 @@ export class Store {
   async refresh(ids?: RepoId[]): Promise<void> {
     const ws = this.selected();
     if (ws === null) return;
-    if (ids) return this.readSome(ws, ids);
+    if (ids) { this.suspect(ws, ids); return this.readSome(ws, ids); }
     for (const { id } of this.workspaces()) { this.mark(id, { repos: true, status: true }); this.touchTickets(id, null); }
     return this.restart();
   }
@@ -455,9 +458,26 @@ export class Store {
   }
   private readonly relisting = new Map<string, { again: boolean }>();
 
-  /** Cresce a ogni lettura dello stato di un repository, anche se non è cambiato nulla: chi ne mostra il contenuto lo rilegge. */
-  readingsOf(repo: RepoId): number { return this.readings().get(repo) ?? 0; }
-  private readonly readings = signal<ReadonlyMap<RepoId, number>>(new Map());
+  /** Cresce quando i file di un repository del workspace attivo possono essere cambiati, anche se lo stato è uguale: chi ne mostra il contenuto lo rilegge. */
+  readingsOf(repo: RepoId): number { return this.readings().get(`${this.selected()} ${repo}`)?.files ?? 0; }
+  /** Cresce solo quando possono essere cambiati commit, branch o tag. */
+  historyOf(repo: RepoId): number { return this.readings().get(`${this.selected()} ${repo}`)?.history ?? 0; }
+  private readonly readings = signal<ReadonlyMap<string, { files: number; history: number }>>(new Map());
+  /** Che cosa può essere cambiato in ogni repository dall'ultima lettura del suo stato: uno stato riletto per altri motivi, e uguale, non vuol dire nulla. */
+  private readonly suspects = new Map<string, 'files' | 'history'>();
+
+  private suspect(ws: string, ids: readonly RepoId[], what: 'files' | 'history' = 'history'): void {
+    for (const id of ids) if (what === 'history' || !this.suspects.has(`${ws} ${id}`)) this.suspects.set(`${ws} ${id}`, what);
+  }
+
+  /** Da chiamare con ogni riga di stato, prima di conservarla. */
+  private count(key: string, old: RepoStatus | undefined, line: RepoStatus): void {
+    const why = this.suspects.get(key);
+    this.suspects.delete(key);
+    const history = why === 'history' || !old || !same(heads(old), heads(line));
+    if (!why && !history && same(old, line)) return;
+    this.readings.update((all) => { const before = all.get(key) ?? { files: 0, history: 0 }; return new Map(all).set(key, { files: before.files + 1, history: before.history + Number(history) }); });
+  }
 
   private readonly stale = new Map<string, Reading>();
   private readonly listedAt = new Map<string, number>(); // ultima lettura dell'elenco
@@ -469,7 +489,9 @@ export class Store {
   private readonly appliedList = new Map<string, number>();
   private readonly appliedTurn = new Map<string, number>();
 
-  private mark(ws: string, what: Reading): void {
+  /** changed: i repository che possono essere cambiati, quando si sa; altrimenti tutti quelli di cui si rilegge lo stato. */
+  private mark(ws: string, what: Reading, changed?: readonly RepoId[]): void {
+    if (what.status) this.suspect(ws, changed ?? (this.data().get(ws)?.repos ?? []).map((r) => r.id));
     const old = this.stale.get(ws);
     this.stale.set(ws, { repos: what.repos || (old?.repos ?? false), status: what.status || (old?.status ?? false) });
   }
@@ -533,8 +555,8 @@ export class Store {
       // Una lettura lunga può consegnare una riga più vecchia di quella già letta da una richiesta partita dopo.
       if (turn < (this.appliedTurn.get(key) ?? 0)) continue;
       this.appliedTurn.set(key, turn);
-      this.readings.update((all) => new Map(all).set(line.id, (all.get(line.id) ?? 0) + 1));
       const old = this.data().get(ws)?.status.get(line.id);
+      this.count(key, old, line);
       if (line.error !== undefined && old?.error === undefined) failing = true;
       if (line.error === undefined && before === this.config() && this.manualIntegration(ws, line.id) === undefined
         && this.data().get(ws)?.automatic.get(line.id) !== line.integration) {
@@ -550,7 +572,7 @@ export class Store {
 
   private async readSome(ws: string, ids: readonly RepoId[]): Promise<void> {
     if (ids.length > FEW) {
-      this.mark(ws, { repos: false, status: true });
+      this.mark(ws, { repos: false, status: true }, []);
       return this.restart();
     }
     const { signal } = this.life;
@@ -657,6 +679,7 @@ export class Store {
       for (const [ws, { repos }] of this.data()) {
         const here = [...changed.keys()].filter((id) => repos?.some((r) => r.id === id));
         if (!here.length) continue;
+        for (const id of here) this.suspect(ws, [id], changed.get(id) === 'index' ? 'files' : 'history');
         void this.readSome(ws, here);
         const branches = here.filter((id) => changed.get(id) !== 'index');
         if (branches.length) this.touchTickets(ws, branches);
@@ -686,9 +709,12 @@ export class Store {
     if (ws === null || document.hidden || this.offline() || this.refreshing() || this.api.expired()) return;
     // Le letture parziali si fidano degli avvisi: ogni tanto se ne controlla il risultato.
     if (this.partialTickets.has(ws) && Date.now() - (this.wholeTicketsAt.get(ws) ?? 0) >= WHOLE_TICKETS_MS) this.touchTickets(ws, null);
+    // Dopo una lettura non riuscita si conta da quella: altrimenti si ripeterebbe a ogni giro.
+    else if (Date.now() - (this.wholeTicketsAt.get(ws) ?? this.ticketsAt) >= SURE_TICKETS_MS) this.touchTickets(ws, null);
     const tab = this.activeTab();
     const list = this.old(this.listedAt, ws);
-    if (tab !== 'overview') void this.readSome(ws, [tab]);
+    // Anche i commit: un tag, per esempio, non dà avvisi.
+    if (tab !== 'overview') { this.suspect(ws, [tab]); void this.readSome(ws, [tab]); }
     if (tab !== 'overview' && !list) return;
     this.mark(ws, { repos: list, status: tab === 'overview' });
     void this.restart();

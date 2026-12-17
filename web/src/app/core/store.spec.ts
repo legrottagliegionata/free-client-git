@@ -683,6 +683,125 @@ describe('Store', () => {
     });
   });
 
+  describe('chi mostra un repository sa che cosa rileggere', () => {
+    let store: Store;
+    let before: number[];
+    const counts = () => ['a', 'b'].flatMap((id) => [store.readingsOf(id), store.historyOf(id)]);
+    /** Di quanto sono cresciuti: file di a, storia di a, file di b, storia di b. */
+    const grown = () => { const now = counts(); const by = now.map((n, at) => n - before[at]!); before = now; return by; };
+    const say = async (repos: string[], what?: 'index' | 'refs' | 'worktrees') => { for (const repo of repos) api.emit({ type: 'changed', repo, what }); await settle(5_000); };
+    beforeEach(async () => {
+      api.add(workspace('w3'), 'abcdefgh'.split('').map((id) => repo(id)));
+      store = await started(api);
+      store.selectWorkspace('w3');
+      await settle(1_000);
+      before = counts();
+    });
+
+    it('l\'indice: i file, non la storia; i riferimenti o un avviso che non dice che cosa: tutto', async () => {
+      await say(['a'], 'index');
+      expect(grown()).toEqual([1, 0, 0, 0]);
+      for (const what of ['refs', 'worktrees', undefined] as const) {
+        await say(['a'], what);
+        expect(grown()).toEqual([1, 1, 0, 0]);
+      }
+    });
+
+    it('i cambiamenti di altri repository non contano, nemmeno quando sono tanti da rileggere tutto il workspace', async () => {
+      const whole = api.count('status:w3');
+      await say(['b', 'c', 'd', 'e', 'f', 'g', 'h'], 'refs');
+      expect(api.count('status:w3')).toBe(whole + 1);
+      expect(grown()).toEqual([0, 0, 1, 1]);
+      await say(['a', 'c', 'd', 'e', 'f', 'g', 'h'], 'index');
+      expect(grown()).toEqual([1, 0, 0, 0]);
+    });
+
+    it('una testa o un branch di integrazione diversi contano come storia anche senza un avviso che lo dica', async () => {
+      api.statusBy.set('w3', [status('a', { head: 'e'.repeat(40) }), status('b')]);
+      await say(['a'], 'index');
+      expect(grown()).toEqual([1, 1, 0, 0]);
+      api.statusBy.set('w3', [status('a', { head: 'e'.repeat(40), integration: 'refs/remotes/origin/main' }), status('b')]);
+      await say(['a'], 'index');
+      expect(grown()).toEqual([1, 1, 0, 0]);
+    });
+
+    it('"Aggiorna", il ritorno alla finestra e il controllo periodico della tab aperta valgono per tutto: un tag non dà avvisi', async () => {
+      await store.refresh();
+      expect(grown()).toEqual([1, 1, 1, 1]);
+      window.dispatchEvent(new Event('focus'));
+      await settle(1_000);
+      expect(grown()).toEqual([1, 1, 1, 1]);
+      store.openRepo('a');
+      await pass(31_000);
+      expect(grown()).toEqual([1, 1, 0, 0]);
+    });
+
+    it('un avviso più ristretto, arrivato mentre si legge, non nasconde quello più ampio', async () => {
+      const release = api.hold('status:w3:a');
+      await say(['a'], 'refs');
+      await say(['a'], 'index');
+      release();
+      await settle(1_000);
+      expect(grown()[1]).toBe(1);
+    });
+
+    it('una lettura interrotta non fa perdere che cosa era cambiato', async () => {
+      const release = api.hold('status:w3');
+      await say('abcdefgh'.split(''), 'refs');
+      void store.refresh();
+      release();
+      await settle(1_000);
+      expect(grown().every((n) => n > 0)).toBe(true);
+    });
+  });
+
+  describe('con la panoramica visibile i ticket si rileggono tutti ogni 5 minuti, perché un avviso può perdersi', () => {
+    let store: Store;
+    let leave: () => void;
+    beforeEach(async () => {
+      store = await started(api);
+      leave = store.followTickets();
+      await settle(5_000);
+      api.ticketReads.length = 0;
+    });
+
+    it('anche se nulla è cambiato, e contando dall\'ultima lettura completa', async () => {
+      await pass(4 * 60_000);
+      expect(api.ticketReads).toEqual([]);
+      await pass(90_000);
+      expect(api.ticketReads).toEqual([null]);
+      await pass(10 * 60_000);
+      expect(api.ticketReads).toEqual([null, null, null]);
+      await store.refresh();
+      await settle(5_000);
+      api.ticketReads.length = 0;
+      await pass(4 * 60_000);
+      expect(api.ticketReads).toEqual([]);
+    });
+
+    it('non se la panoramica o la finestra non si vedono', async () => {
+      await visibility('hidden');
+      await pass(11 * 60_000);
+      expect(api.ticketReads).toEqual([]);
+      await visibility('visible');
+      await settle(5_000);
+      api.ticketReads.length = 0;
+      leave();
+      await pass(11 * 60_000);
+      expect(api.ticketReads).toEqual([]);
+      store.followTickets();
+      await settle(5_000);
+      expect(api.ticketReads).toEqual([null]);
+    });
+
+    it('se non riesce si riprova dopo altri 5 minuti, non a ogni controllo', async () => {
+      api.errors.set('tickets:w1', new ApiError('guasto', 500));
+      const before = api.count('tickets:w1');
+      await pass(16 * 60_000);
+      expect(api.count('tickets:w1') - before).toBe(3);
+    });
+  });
+
   it('una lettura dei ticket non riuscita non si ripete da sola all\'infinito', async () => {
     api.errors.set('tickets:w1', new ApiError('L\'espressione dei ticket non è valida', 400, 'invalid'));
     const store = await started(api);

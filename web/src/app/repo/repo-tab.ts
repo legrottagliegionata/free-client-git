@@ -115,6 +115,9 @@ export class RepoTab {
   protected readonly sideWidth = computed(() => within(this.store.layout().side ?? SIDE.start, this.sideLimits().min, this.sideLimits().max));
   protected readonly diffHeight = computed(() => Math.round(within(this.store.layout().diff ?? this.size().height * DIFF.start, this.diffLimits().min, this.diffLimits().max)));
 
+  private readonly files = computed(() => this.store.readingsOf(this.repo()));
+  private readonly history = computed(() => this.store.historyOf(this.repo()));
+
   constructor() {
     const measure = new ResizeObserver(() => { const { clientWidth: width, clientHeight: height } = this.work().nativeElement; this.size.set({ width, height }); });
     effect(() => measure.observe(this.work().nativeElement));
@@ -122,16 +125,20 @@ export class RepoTab {
     effect((clean) => { const view = this.view(); clean(() => view.leave()); });
 
     effect(() => this.view().follow(this.status()));
-    // Una lettura dello stato vuol dire che qualcosa può essere cambiato: il grafo, e il file modificato che si sta guardando.
+    // Il file modificato che si sta guardando. Prima del grafo: all'apertura lo legge chi segue la scelta del file.
     effect(() => {
       const view = this.view();
-      const readings = this.store.readingsOf(this.repo());
+      this.files();
+      untracked(() => { const file = view.file(); if (view.started && file && 'staged' in file.source) view.readDiff(true); });
+    });
+    effect(() => {
+      const view = this.view();
+      this.history();
       untracked(() => {
         if (!view.started) { view.started = true; view.log.open(this.store.graphRef(this.repo())); return; }
         void view.log.refresh();
         view.refreshDetail();
         if (view.branches.stale() !== null) view.readBranches();
-        if (readings && view.file() && 'staged' in view.file()!.source) view.readDiff(true);
       });
     });
     effect(() => {

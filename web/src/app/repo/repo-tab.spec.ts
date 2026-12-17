@@ -1,3 +1,4 @@
+import type { ChangeKind } from '../../../../shared/api';
 import { ApiError } from '../core/api';
 import { repo, status, workspace } from '../testing/fake-api';
 import { commit, diffOf, FakeGit, file, history, sha } from '../testing/fake-git';
@@ -33,7 +34,7 @@ describe('tab di un repository', () => {
   const press = (key: string, target: HTMLElement = graph(), more = {}) => page.key(target, { key, ...more });
   const scrollTo = async (top: number) => { graph().scrollTop = top; graph().dispatchEvent(new Event('scroll')); await page.settle(); };
   /** Come l'osservatore del server: qualcosa è cambiato nel repository. */
-  const changed = async () => { api.emit({ type: 'changed', repo: 'a' }); await new Promise((ok) => setTimeout(ok, 200)); await page.settle(); };
+  const changed = async (id = 'a', what?: ChangeKind) => { api.emit({ type: 'changed', repo: id, what }); await new Promise((ok) => setTimeout(ok, 200)); await page.settle(); };
 
   it('con 5.000 commit nel DOM ci sono meno di 100 righe', async () => {
     api.logs.set('', history(5000));
@@ -400,6 +401,41 @@ describe('tab di un repository', () => {
       expect([details(), shownFile()]).toEqual(['commit 4', '4.txt']);
       await page.click(page.byText('app-segments label', 'Modifiche'));
       expect(shownFile()).toBe('nuovo.md');
+    });
+  });
+
+  describe('si rilegge solo ciò che può essere cambiato', () => {
+    const GIT = /^(?:log|branches|commit:|diff:)/;
+    const reads = () => api.calls.map((c) => c.name).filter((name) => GIT.test(name));
+    beforeEach(async () => {
+      const ids = 'abcdefgh'.split('');
+      api.reposBy.set('w1', ids.map((id) => repo(id)));
+      api.statusBy.set('w1', ids.map((id) => status(id, { head: sha(5), files: [change('x.ts', '.', 'M')] })));
+      await open();
+      api.calls.length = 0;
+    });
+
+    it('un git add: lo stato e il file che si guarda, non il grafo né i dettagli', async () => {
+      api.statusBy.set('w1', [status('a', { head: sha(5), files: [change('x.ts', 'M', '.')] })]);
+      await changed('a', 'index');
+      expect(new Set(reads())).toEqual(new Set(['diff:x.ts']));
+      expect(page.all('app-changes h2').map(textOf).join()).toContain('In stage');
+    });
+
+    it('un commit: il grafo si rilegge', async () => {
+      api.logs.set('', [commit(6), ...history(5)]);
+      api.version = 'v2';
+      await changed('a', 'refs');
+      expect(reads()).toContain('log');
+      expect(rows().length).toBe(6);
+    });
+
+    it('un cambiamento in un altro repository, o in molti: niente', async () => {
+      await changed('b', 'refs');
+      for (const id of 'cdefgh') api.emit({ type: 'changed', repo: id, what: 'worktrees' });
+      await changed('b', 'refs');
+      expect(api.count('status:w1')).toBe(1);
+      expect(reads()).toEqual([]);
     });
   });
 
