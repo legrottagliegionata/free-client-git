@@ -1,10 +1,12 @@
 import { computed, effect, inject, Service, signal } from '@angular/core';
-import type { BranchInfo, CommitDetail, DiffView, RepoId, RepoStatus } from '../../../../shared/api';
+import type { BranchInfo, Commit, CommitDetail, DiffView, RepoId, RepoStatus } from '../../../../shared/api';
 import { Api } from '../core/api';
 import { Reader } from '../core/reader';
 import { Store } from '../core/store';
 import { CommitLog, type LogRow } from './commit-log';
 import { changedFiles, commitFiles, type FileItem } from './files';
+
+const sameFile = (a: FileItem | null, b: FileItem | null) => a?.key === b?.key && a?.letter === b?.letter && JSON.stringify(a?.source) === JSON.stringify(b?.source);
 
 export type Panel = 'changes' | 'commit';
 /** Attesa prima di leggere un commit mentre si tiene premuta una freccia. */
@@ -16,7 +18,8 @@ const SEARCH_PAGES = 10;
 export class RepoView {
   readonly log: CommitLog;
   readonly detail = new Reader<CommitDetail>();
-  readonly diff = new Reader<DiffView>();
+  /** Le differenze insieme al file di cui sono: durante il passaggio a un altro file non si scambiano. */
+  readonly diff = new Reader<{ file: FileItem; view: DiffView }>();
   readonly branches = new Reader<BranchInfo[]>();
   /** Commit scelto. Può non essere nel grafo, se è più vecchio di ciò che si è letto. */
   readonly selected = signal<string | null>(null);
@@ -31,7 +34,15 @@ export class RepoView {
   /** Il repository non ha ancora nessun commit. */
   readonly unborn = computed(() => this.status()?.head === null && this.status()?.error === undefined);
   readonly changes = computed(() => changedFiles(this.status()?.files ?? []));
-  readonly files = computed<FileItem[]>(() => { const detail = this.detail.value(); return detail ? commitFiles(detail.sha, detail.files) : []; });
+  /** Il commit scelto come lo conosce il grafo, se c'è. */
+  readonly row = computed<Commit | null>(() => this.log.rows()[this.log.indexOf(this.selected())]?.commit ?? null);
+  /** I dettagli del commit scelto: mai quelli di un altro, anche mentre i suoi stanno arrivando. */
+  readonly shown = computed<CommitDetail | null>(() => { const detail = this.detail.value(); return detail?.sha === this.selected() ? detail : null; });
+  /** Dal grafo, che si aggiorna da solo: i dettagli di un commit non si rileggono, ma branch e tag si spostano. */
+  readonly refs = computed(() => this.row()?.refs ?? this.shown()?.refs ?? []);
+  /** Versione del grafo a cui risalgono i dettagli. */
+  private detailVersion: string | null = null;
+  readonly files = computed<FileItem[]>(() => { const detail = this.shown(); return detail ? commitFiles(detail.sha, detail.files) : []; });
   private readonly listed = computed(() => (this.panel() === 'changes' ? [...this.changes().unstaged, ...this.changes().staged] : this.files()));
   /** File di cui si vedono le differenze: quello scelto, se c'è ancora, o il primo. */
   readonly file = computed<FileItem | null>(() => {
@@ -39,24 +50,24 @@ export class RepoView {
     if (panel === null) return null;
     const key = this.chosen()[panel];
     return this.listed().find((f) => f.key === key) ?? this.listed()[0] ?? null;
-  }, { equal: (a, b) => a?.key === b?.key && a?.letter === b?.letter && JSON.stringify(a?.source) === JSON.stringify(b?.source) });
+  }, { equal: sameFile });
+  /** Ciò che si vede è il file scelto, aggiornato all'ultima lettura: solo allora si può agire sui suoi blocchi. */
+  readonly diffReady = computed(() => { const diff = this.diff.value(); return diff !== null && sameFile(diff.file, this.file()) && this.diff.stale() === null; });
 
   constructor(private readonly api: Api, private readonly ws: string, readonly repo: RepoId) {
     this.log = new CommitLog((query, signal) => api.log(ws, repo, query, signal));
-    this.log.replacing = (next) => this.replacing(next);
+    this.log.replacing = (next, vanished) => this.replacing(next, vanished);
+    this.log.chosen = () => this.selected();
   }
 
   /** Posizione della vista: la tiene ferma il grafo, quando c'è. */
   anchor: ((next: readonly LogRow[]) => void) | null = null;
 
-  private replacing(next: readonly LogRow[]): void {
+  private replacing(next: readonly LogRow[], vanished: boolean): void {
     this.anchor?.(next);
-    const sha = this.selected();
-    // Il commit scelto era nel grafo e non c'è più, per esempio dopo un amend: si passa a quello attuale.
-    if (this.log.loaded() && this.log.indexOf(sha) >= 0 && !next.some((r) => r.commit.sha === sha)) {
-      const now = next.find((r) => r.commit.refs.includes('HEAD'))?.commit.sha;
-      if (now !== undefined) this.pick(now);
-    }
+    // Il commit scelto non esiste più, per esempio dopo un amend: si passa a quello attuale.
+    const now = vanished ? next.find((r) => r.commit.refs.includes('HEAD'))?.commit.sha : undefined;
+    if (now !== undefined) this.pick(now);
   }
 
   follow(status: RepoStatus | null): void {
@@ -66,9 +77,27 @@ export class RepoView {
 
   /** Sceglie un commit senza cambiare pannello. hurry: se ne stanno scorrendo molti. */
   pick(sha: string, hurry = false): void {
-    if (sha === this.selected() && (this.detail.value()?.sha === sha || this.detail.busy())) return;
+    if (sha === this.selected() && (this.shown() || this.detail.busy())) return;
     this.selected.set(sha);
-    void this.detail.read((signal) => this.api.commit(this.ws, this.repo, sha, signal), { wait: hurry ? HURRY_MS : 0 });
+    this.readDetail({ wait: hurry ? HURRY_MS : 0 });
+  }
+
+  private readDetail(how: { wait?: number; keep?: boolean } = {}): void {
+    const sha = this.selected();
+    if (sha === null) return;
+    this.detailVersion = this.log.version();
+    void this.detail.read((signal) => this.api.commit(this.ws, this.repo, sha, signal), how);
+  }
+
+  /**
+   * Da chiamare quando il grafo o lo stato sono stati riletti: legge i dettagli che mancano, per esempio perché si era
+   * lasciata la tab prima della risposta, e rilegge quelli di un commit fuori dal grafo, che non ha altro modo di sapere
+   * dove sono branch e tag.
+   */
+  refreshDetail(): void {
+    if (this.selected() === null || this.detail.busy()) return;
+    if (!this.shown()) this.readDetail();
+    else if (this.detail.stale() !== null || (!this.row() && this.log.loaded() && this.detailVersion !== this.log.version())) this.readDetail({ keep: true });
   }
 
   /** Sceglie un commit e ne mostra i dettagli. */
@@ -77,10 +106,7 @@ export class RepoView {
     this.panel.set('commit');
   }
 
-  retryDetail(): void {
-    const sha = this.selected();
-    if (sha !== null) void this.detail.read((signal) => this.api.commit(this.ws, this.repo, sha, signal));
-  }
+  retryDetail(): void { this.readDetail(); }
 
   /** Mostra un commit anche se il grafo non ci è ancora arrivato. Vero se alla fine c'è. */
   async reach(sha: string): Promise<boolean> {
@@ -103,9 +129,9 @@ export class RepoView {
     const file = this.file();
     if (!file) { this.diff.clear(); return; }
     const { path, old, source } = file;
-    void this.diff.read((signal) => this.api.diff(this.ws, this.repo, old === undefined ? { path } : { path, old }, source, signal),
-      // Se è ancora in corso la prima lettura, ciò che si vede può essere di un altro file.
-      { keep: again && !this.diff.busy(), same: (a, b) => a.digest === b.digest && a.hunkable === b.hunkable });
+    const before = this.diff.value();
+    void this.diff.read(async (signal) => ({ file, view: await this.api.diff(this.ws, this.repo, old === undefined ? { path } : { path, old }, source, signal) }),
+      { keep: again && before !== null && sameFile(before.file, file), same: (a, b) => a.view.digest === b.view.digest && a.view.hunkable === b.view.hunkable });
   }
 
   readBranches(): void { void this.branches.read((signal) => this.api.branches(this.ws, this.repo, signal), { keep: true }); }

@@ -1,5 +1,6 @@
 import { afterRenderEffect, Component, computed, effect, input, output, signal, untracked, viewChild } from '@angular/core';
 import type { DiffView as Diff } from '../../../../shared/api';
+import { plural } from '../core/repos';
 import { Empty } from '../ui/empty';
 import { Icon } from '../ui/icon';
 import { RowWindow, WindowScroller } from '../ui/window';
@@ -17,11 +18,12 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
   const lines = diff.header.split('\n');
   const value = (start: string) => lines.find((l) => l.startsWith(start))?.slice(start.length);
   if (diff.binary) return { heading: 'File binario', text: 'Le differenze non si possono mostrare come testo.' };
-  if (diff.truncated) return { heading: 'Differenze troppo grandi', text: 'Questo file è cambiato in troppi punti per mostrarlo qui.' };
+  const mode = value('new mode ');
+  const access = mode === '100755' ? 'Il file è diventato eseguibile.' : mode === '100644' ? 'Il file non è più eseguibile.' : 'Il file è diventato di un altro tipo.';
   const from = value('rename from ');
-  if (from !== undefined) return { heading: 'Cambia solo il nome', text: `Prima si chiamava ${from}. Il contenuto è lo stesso.` };
+  if (from !== undefined) return mode === undefined ? { heading: 'Cambia solo il nome', text: `Prima si chiamava ${from}. Il contenuto è lo stesso.` } : { heading: 'Cambiano nome e permessi', text: `Prima si chiamava ${from}. ${access}` };
   if (value('copy from ') !== undefined) return { heading: 'Copia identica', text: `È uguale a ${value('copy from ')}.` };
-  if (value('new mode ') !== undefined) return { heading: 'Cambiano solo i permessi', text: value('new mode ') === '100755' ? 'Il file è diventato eseguibile.' : 'Il file non è più eseguibile.' };
+  if (mode !== undefined) return { heading: 'Cambiano solo i permessi', text: access };
   if (value('new file mode ') !== undefined) return { heading: 'File nuovo e vuoto', text: 'Non contiene nessuna riga.' };
   if (value('deleted file mode ') !== undefined) return { heading: 'File eliminato', text: 'Era vuoto.' };
   return { heading: 'Nessuna differenza', text: 'Il contenuto è uguale: il file può essere tornato com’era, o non essere un file di testo.' };
@@ -33,15 +35,15 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
   imports: [Empty, Icon, WindowScroller],
   template: `
     @if (model().rows.length) {
-      @if (diff().truncated) { <p class="notice"><app-icon name="warn" /><span>Differenze troppo grandi: {{ diff().hunks.length === 1 ? 'c’è solo il primo blocco' : 'ci sono solo i primi ' + diff().hunks.length + ' blocchi' }}.</span></p> }
+      @if (diff().truncated) { <p class="notice"><app-icon name="warn" /><span>Differenze troppo grandi: qui c’è solo la prima parte, {{ count() }}.</span></p> }
       @if (hunkAction() !== null && !diff().hunkable) { <p class="notice"><app-icon name="file" /><span>Di questo file non si possono scegliere i blocchi: si mette in stage solo per intero.</span></p> }
-      <div class="scroller" tabindex="0" role="region" aria-label="Differenze" [appWindow]="rows">
+      <div class="focus-frame"><div class="scroller" tabindex="0" role="region" aria-label="Differenze" [appWindow]="rows">
         <div class="sheet" [style.height.px]="rows.total() + 8" [style.--columns]="model().columns" [style.--digits]="model().digits">
           <div class="rows" [style.transform]="'translateY(' + rows.start() + 'px)'">
             @for (row of shown(); track row.index) {
               @if (row.hunk; as hunk) {
-                <div class="hunk" [class.first]="row.index === 0"><div class="title"><span class="range">{{ hunk.range }}</span><span class="context">{{ hunk.context }}</span>
-                  @if (hunkAction(); as action) { @if (diff().hunkable) { <button type="button" class="button small" (click)="choose(hunk.hunk)"><app-icon name="plus" />{{ action }}</button> } }
+                <div class="hunk" [class.first]="row.index === 0"><div class="title"><span class="range">{{ hunk.range }}</span><span class="where">{{ hunk.context }}</span>
+                  @if (hunkAction(); as action) { @if (diff().hunkable) { <button type="button" class="button small" [attr.aria-disabled]="busy() || null" (click)="choose(hunk.hunk)"><app-icon name="plus" />{{ action }}</button> } }
                 </div></div>
               } @else if (row.line; as line) {
                 <div class="line" [class]="line.kind"><span class="gutter"><i>{{ line.old }}</i><i>{{ line.now }}</i><b>{{ signs[line.kind] }}</b></span><code>@for (part of row.parts; track $index) {<span [class]="part.look">{{ part.text }}</span>}</code>@if (line.ending) {<em>{{ line.ending }}</em>}</div>
@@ -49,20 +51,21 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
             }
           </div>
         </div>
-      </div>
+      </div></div>
     } @else {
-      <app-empty class="compact" [icon]="diff().truncated ? 'warn' : 'file'" [heading]="empty().heading"><p>{{ empty().text }}</p></app-empty>
+      <app-empty class="compact" icon="file" [heading]="empty().heading"><p>{{ empty().text }}</p></app-empty>
     }
   `,
   styles: `
     :host { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); }
     app-empty { flex: 1; }
     .notice { display: flex; flex: none; align-items: center; gap: 8px; min-height: 30px; padding: 4px 14px; border-bottom: 1px solid var(--line); background: var(--mod-bg); color: var(--mod); font-size: 12px; }
+    .focus-frame { flex: 1; }
     .scroller { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; font: 12px/20px var(--mono); }
-    .scroller:focus-visible { outline-offset: -2px; }
-    /* La larghezza viene dalla riga più lunga di tutto il file: la barra in basso non cambia mentre si scorre. */
+    /* La larghezza viene dalla riga più lunga di tutto il file: la barra in basso non cambia mentre si scorre. Quella di alcuni
+       caratteri non si può prevedere: le righe sono larghe almeno quanto la più larga tra quelle disegnate. */
     .sheet { --number: calc(var(--digits) * 1ch + 18px); position: relative; width: calc(var(--columns) * 1ch + 2 * var(--number) + 60px); min-width: 100%; }
-    .rows { position: absolute; inset: 0 0 auto; will-change: transform; }
+    .rows { position: absolute; top: 0; left: 0; width: max-content; min-width: 100%; will-change: transform; }
     .line { display: flex; height: 20px; white-space: pre; tab-size: 4; }
     .gutter { position: sticky; left: 0; z-index: 1; display: flex; flex: none; background: var(--panel); user-select: none; }
     i { width: max(44px, var(--number)); padding-right: 10px; color: var(--faint); font-size: 11px; font-style: normal; text-align: right; }
@@ -88,7 +91,7 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
     /* Resta dov'è anche quando una riga lunga fa scorrere il resto di lato. */
     .title { position: sticky; left: 0; display: flex; align-items: center; gap: 12px; width: var(--seen); height: 26px; padding: 0 8px 0 14px; color: var(--muted); font-size: 11px; white-space: pre; }
     .range { flex: none; }
-    .context { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .where { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     .title .button { height: 22px; padding: 0 8px; font: 600 11.5px var(--font); }
   `,
   host: { '[style.--seen.px]': 'rows.width()' },
@@ -101,12 +104,15 @@ export class DiffView {
   readonly subject = input('');
   /** Azione offerta per ogni blocco, per esempio "Metti in stage il blocco"; senza, i blocchi si guardano soltanto. */
   readonly hunkAction = input<string | null>(null);
+  /** Adesso l'azione non si può usare: i pulsanti restano al loro posto, spenti. */
+  readonly busy = input(false);
   /** Numero del blocco su cui si è scelta l'azione. */
   readonly hunk = output<number>();
 
   protected readonly signs = SIGNS;
   private readonly scroller = viewChild(WindowScroller);
   protected readonly model = computed(() => diffRows(this.diff()));
+  protected readonly count = computed(() => { const { rows, hunks } = this.model(); return plural(rows.length - hunks.length, 'riga', 'righe').replace(/\d+/, (n) => Number(n).toLocaleString('it')); });
   protected readonly empty = computed(() => whyEmpty(this.diff()));
   /** Ogni intestazione di blocco sopra una riga la sposta un po' più in basso. */
   protected readonly rows: RowWindow = new RowWindow(() => this.model().rows.length, (n) => {
@@ -148,5 +154,5 @@ export class DiffView {
     } });
   }
 
-  protected choose(hunk: number): void { this.hunk.emit(hunk); }
+  protected choose(hunk: number): void { if (!this.busy()) this.hunk.emit(hunk); }
 }

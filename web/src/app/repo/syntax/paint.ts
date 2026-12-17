@@ -2,14 +2,19 @@ import type { Token as PrismToken, TokenStream } from 'prismjs';
 import type { DiffRow, LineRow, Token } from '../diff-rows';
 import type Prism from './prism';
 
+// Una chiamata a Prism non si può interrompere, e su certi testi il tempo cresce col quadrato della lunghezza: 8.000 caratteri di
+// soli trattini in un CSS prendono 80 ms, 2.000 ne prendono 5. Si comincia con poco testo e si aumenta finché resta veloce.
 /** Tempo per ogni fetta di lavoro: il resto del fotogramma serve a chi scorre. */
 const SLICE_MS = 6;
-/** Righe colorate per volta. Un commento o una stringa a cavallo si riprendono da dove cominciano. */
-const CHUNK = 150;
-/** Una riga più lunga è quasi sempre un file generato, e le espressioni di Prism ci si fermerebbero. */
+/** Caratteri per chiamata: all'inizio, e al massimo. */
+const FEW = 2_000;
+const MANY = 16_000;
+/** Sotto questo tempo la chiamata dopo può avere il doppio del testo; oltre QUICK_MS * 4 ne ha la metà. */
+const QUICK_MS = 1;
+/** Una riga più lunga è quasi sempre un file generato. Con questa lunghezza la riga peggiore costa meno di 5 ms. */
 const MAX_LINE = 1_000;
-/** Oltre questi caratteri il diff resta senza colori. Il server tronca a 300.000: vedi le misure nel rapporto del Task 11. */
-export const MAX_PAINTED = 400_000;
+/** Lavoro totale: oltre, il resto del file resta senza colori. 2.000.000 di caratteri di codice normale ne prendono meno di 500. */
+const TOTAL_MS = 2_000;
 
 // Da che cosa è, secondo Prism, a uno dei pochi colori di styles.css. Ciò che manca (punteggiatura, operatori) resta del colore del testo.
 const KINDS: Record<string, string> = {};
@@ -44,50 +49,81 @@ function sidesOf(rows: readonly DiffRow[]): LineRow[][] {
 }
 
 /**
- * Riempie painted un po' alla volta, senza bloccare la pagina; dopo ogni fetta avvisa. Restituisce falso se il testo è troppo.
- * Si ferma quando signal è annullato. Non produce mai HTML: solo posizioni e tipi.
+ * Riempie painted un po' alla volta, senza bloccare la pagina; dopo ogni fetta avvisa. Restituisce falso se non è arrivato in
+ * fondo: signal annullato, linguaggio sconosciuto o troppo lavoro. Non produce mai HTML: solo posizioni e tipi.
  */
 export async function paint(rows: readonly DiffRow[], language: string, painted: Painted, sliced: () => void, signal: AbortSignal): Promise<boolean> {
-  let size = 0;
-  for (const row of rows) if (row.kind !== 'hunk') size += row.text.length;
-  if (size > MAX_PAINTED) return false;
   const { default: prism } = await import('./prism');
   const grammar = prism.languages[language];
   if (!grammar || signal.aborted) return false;
-  let started = performance.now();
+  let [slice, total, size] = [0, 0, FEW];
   for (const side of sidesOf(rows)) {
-    for (let from = 0; from < side.length;) {
-      from = paintChunk(prism, grammar, language, side, from, painted);
-      if (performance.now() - started < SLICE_MS) continue;
+    let at: Place = { from: 0, lead: '' };
+    while (at.from < side.length) {
+      const started = performance.now();
+      at = paintChunk(prism, grammar, language, side, at, size, painted);
+      const spent = performance.now() - started;
+      slice += spent;
+      total += spent;
+      if (spent < QUICK_MS) size = Math.min(MANY, size * 2); else if (spent > QUICK_MS * 4) size = Math.max(FEW / 2, size / 2);
+      if (total > TOTAL_MS) { sliced(); return false; }
+      if (slice < SLICE_MS) continue;
       sliced();
       await pause();
       if (signal.aborted) return false;
-      started = performance.now();
+      slice = 0;
     }
   }
   sliced();
   return true;
 }
 
-/** Colora da from in poi e dice da dove riprendere. */
-function paintChunk(prism: typeof Prism, grammar: Prism.Grammar, language: string, side: readonly LineRow[], from: number, painted: Painted): number {
-  for (let count = CHUNK; ; count *= 2) {
-    const lines = side.slice(from, from + count);
-    const end = from + count >= side.length;
-    const text = lines.map((r) => (r.text.length > MAX_LINE ? '' : r.text)).join('\n');
-    // Un blocco può cominciare dentro un commento aperto molto prima.
-    const lead = from === 0 && insideComment(text, language) ? '/*' : '';
-    const stream = prism.tokenize(lead + text, grammar);
-    const resume = end ? lines.length : resumeAt(stream, lines.length);
-    if (resume === 0) continue;
-    spread(stream, lines.slice(0, resume), lead.length, painted);
-    return from + resume;
+/** Da quale riga riprendere. lead: ciò che era aperto, per esempio un commento, e che Prism deve trovare all'inizio. */
+interface Place { from: number; lead: string }
+
+// Ciò che può occupare più righe, per linguaggio. Se è aperto in fondo al testo letto, lo si chiude solo per Prism e si riapre dopo.
+const COMMENT = ['/*', '*/', 'comment'] as const;
+const OPENINGS: Record<string, readonly (readonly [open: string, close: string, type: string])[]> = {
+  java: [COMMENT], css: [COMMENT], sql: [COMMENT], javascript: [COMMENT, ['`', '`', 'template-string']], typescript: [COMMENT, ['`', '`', 'template-string']],
+  markup: [['<!--', '-->', 'comment']],
+};
+
+/** Colora circa size caratteri da at in poi, e dice da dove riprendere. */
+function paintChunk(prism: typeof Prism, grammar: Prism.Grammar, language: string, side: readonly LineRow[], at: Place, size: number, painted: Painted): Place {
+  let [end, length] = [at.from, 0];
+  while (end < side.length && (end === at.from || length + side[end]!.text.length <= size)) {
+    const { text } = side[end++]!;
+    length += text.length > MAX_LINE ? 1 : text.length + 1;
   }
+  const lines = side.slice(at.from, end);
+  const text = lines.map((r) => (r.text.length > MAX_LINE ? '' : r.text)).join('\n');
+  // Un blocco può cominciare dentro un commento aperto molto prima.
+  const lead = at.lead || (at.from === 0 && insideComment(side, language) ? '/*' : '');
+  const whole = lead + text;
+  for (const [open, close, type] of OPENINGS[language] ?? []) {
+    const last = whole.lastIndexOf(open);
+    if (last < 0 || (open !== close && whole.indexOf(close, last + open.length) >= 0)) continue;
+    // Può essere solo un testo che gli somiglia, dentro una stringa: lo dice Prism, se aggiungendo la fine ne trova uno che arriva lì.
+    const closed = prism.tokenize(`${whole}\n${close}`, grammar);
+    const final = closed.at(-1);
+    if (typeof final !== 'object' || final.type !== type || !plain(final.content).endsWith(`\n${close}`)) continue;
+    spread(closed, lines, lead.length, painted);
+    return { from: end, lead: open };
+  }
+  const stream = prism.tokenize(whole, grammar);
+  // Altri elementi su più righe, come un tag: se comincia qui dentro si rilegge da lì, ma una volta sola.
+  const resume = end < side.length && !at.lead ? resumeAt(stream, lines.length) : lines.length;
+  const done = resume > 0 ? resume : lines.length;
+  spread(stream, lines.slice(0, done), lead.length, painted);
+  return { from: at.from + done, lead: '' };
 }
 
 const C_LIKE = new Set(['java', 'javascript', 'typescript', 'css', 'sql']);
-function insideComment(text: string, language: string): boolean {
+/** Fin dove cercare la fine di un commento cominciato prima del blocco. */
+const LOOK = 300;
+function insideComment(side: readonly LineRow[], language: string): boolean {
   if (!C_LIKE.has(language)) return false;
+  const text = side.slice(0, LOOK).map((r) => r.text.slice(0, MAX_LINE)).join('\n');
   const close = text.indexOf('*/');
   if (close < 0) return false;
   const open = text.indexOf('/*');

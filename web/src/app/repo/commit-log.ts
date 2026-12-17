@@ -4,6 +4,8 @@ import { ApiError, type LogQuery } from '../core/api';
 import { createLanes, type LaneRow } from './lanes';
 
 export const PAGE = 300;
+/** Cambiando branch, quanto restano i commit di quello prima se la risposta non arriva: di solito arriva prima, e nulla lampeggia. */
+const PATIENCE_MS = 150;
 /** Il massimo che il server dà in una volta. */
 const MOST = 50_000;
 
@@ -33,13 +35,18 @@ export class CommitLog {
   readonly gone = signal<string | null>(null);
   private readonly places = computed(() => new Map(this.rows().map((row, n) => [row.commit.sha, n])));
 
-  /** Chi mostra il grafo può tenere ferma la vista: riceve le righe nuove un momento prima che ci siano. */
-  replacing: ((next: readonly LogRow[]) => void) | null = null;
+  /** Chi mostra il grafo può tenere ferma la vista: riceve le righe nuove un momento prima che ci siano. vanished: il commit scelto non c'è più. */
+  replacing: ((next: readonly LogRow[], vanished: boolean) => void) | null = null;
   /** I commit che si vedono adesso: dopo una rilettura deve essercene ancora almeno uno, anche se sopra ne sono arrivati molti. */
   inView: (() => readonly string[]) | null = null;
 
+  /** Il commit scelto: se è nel grafo, una rilettura non lo perde. */
+  chosen: (() => string | null) | null = null;
+
   private round: { controller: AbortController; kind: 'all' | 'next' } | null = null;
   private again = false;
+  private trunk: string | null = null;
+  private fading: ReturnType<typeof setTimeout> | undefined;
   private place = createLanes();
 
   constructor(private readonly ask: (query: LogQuery, signal: AbortSignal) => Promise<LogPage>) {}
@@ -55,7 +62,15 @@ export class CommitLog {
     this.loaded.set(false);
     this.version.set(null);
     this.more.set(false);
+    clearTimeout(this.fading);
+    this.fading = setTimeout(() => this.forget(), PATIENCE_MS);
     void this.refresh();
+  }
+
+  /** Toglie i commit del branch di prima: sotto il nome di quello nuovo direbbero il falso. */
+  private forget(): void {
+    clearTimeout(this.fading);
+    if (!this.loaded()) { this.rows.set([]); this.lanes.set(1); }
   }
 
   /** Rilegge ciò che è già nel grafo. Durante una rilettura se ne accoda una sola. */
@@ -70,12 +85,16 @@ export class CommitLog {
           return () => this.replace(page, PAGE);
         }
         const wanted = new Set(this.inView?.());
+        const chosen = this.chosen?.() ?? null;
+        const kept = this.indexOf(chosen) < 0 ? null : chosen;
         for (let limit = this.rows().length + PAGE; ; limit *= 4) {
           const page = await this.ask({ ref, limit: Math.min(limit, MOST), known: this.version() ?? undefined }, signal);
           if (page.unchanged) return () => {};
           const at = page.commits.findLastIndex((c) => wanted.has(c.sha));
-          if (wanted.size && at < 0 && page.more && limit < MOST) continue;
-          return () => this.replace(page, Math.max(this.rows().length, PAGE, at + 1 + PAGE / 2));
+          const own = kept === null ? -1 : page.commits.findIndex((c) => c.sha === kept);
+          const lost = (wanted.size > 0 && at < 0) || (kept !== null && own < 0);
+          if (lost && page.more && limit < MOST) continue;
+          return () => this.replace(page, Math.max(this.rows().length, PAGE, at + 1 + PAGE / 2, own + 1), kept !== null && own < 0 && !page.more);
         }
       });
     } while (this.again);
@@ -108,6 +127,7 @@ export class CommitLog {
     this.round = null;
     this.again = false;
     this.busy.set(false);
+    this.forget();
   }
 
   private async run(kind: 'all' | 'next', work: (signal: AbortSignal) => Promise<() => void>): Promise<void> {
@@ -130,6 +150,7 @@ export class CommitLog {
         return;
       }
       this.error.set(error instanceof Error ? error.message : String(error));
+      this.forget();
     } finally {
       if (this.round === round) { this.round = null; this.busy.set(false); }
     }
@@ -148,16 +169,18 @@ export class CommitLog {
   }
 
   /** count: quante righe tenere; le altre si rileggono scorrendo. */
-  private replace(page: LogPage, count: number): void {
-    this.place = createLanes();
+  private replace(page: LogPage, count: number, vanished = false): void {
+    if (page.trunk !== undefined) this.trunk = page.trunk;
+    this.place = createLanes(this.trunk);
     this.lanes.set(1);
     const rows = this.lay(page.commits.slice(0, count));
-    this.replacing?.(rows);
+    this.replacing?.(rows, vanished);
     this.rows.set(rows);
     this.more.set(page.more || page.commits.length > count);
     this.shallow.set(page.shallow);
     this.version.set(page.version);
     if (page.refs) this.refs.set(page.refs);
     this.loaded.set(true);
+    clearTimeout(this.fading);
   }
 }

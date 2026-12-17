@@ -1,8 +1,8 @@
-import { createLanes, LANE_COLORS, type LaneRow } from './lanes';
+import { createLanes, LANE_COLORS, TRUNK_COLOR, type LaneRow } from './lanes';
 
 /** "a:b,c" è il commit a con genitori b e c, dal più recente. */
-const place = (text: string): LaneRow[] => {
-  const lane = createLanes();
+const place = (text: string, trunk: string | null = null): LaneRow[] => {
+  const lane = createLanes(trunk);
   return text.split(' ').map((item) => {
     const [sha, parents] = item.split(':') as [string, string | undefined];
     return lane({ sha, parents: parents ? parents.split(',') : [] });
@@ -51,9 +51,62 @@ describe('corsie del grafo', () => {
   });
 
   it('corsie aperte insieme hanno colori diversi finché ce ne sono', () => {
-    const rows = place([...Array.from({ length: LANE_COLORS }, (_, n) => `t${n}:z`), 'z'].join(' '));
-    expect(new Set(rows.slice(0, -1).map((r) => r.color)).size).toBe(LANE_COLORS);
+    const rows = place([...Array.from({ length: LANE_COLORS - 1 }, (_, n) => `t${n}:z`), 'z'].join(' '));
+    expect(new Set(rows.slice(0, -1).map((r) => r.color)).size).toBe(LANE_COLORS - 1);
     expect(Math.max(...rows.map((r) => r.color))).toBeLessThan(LANE_COLORS);
+  });
+
+  describe('branch di integrazione', () => {
+    /** Gli archi di un colore che vanno da un commit al suo primo genitore, e tutti gli altri. */
+    const colors = (text: string, trunk: string) => {
+      const rows = place(text, trunk);
+      return { rows, commits: text.split(' ').map((item, n) => `${item.split(':')[0]}${rows[n]!.color === TRUNK_COLOR ? '*' : ''}`) };
+    };
+
+    it('tiene un colore solo lungo i primi genitori, anche se il suo commit è già atteso da un altro ramo', () => {
+      // La bozza: il ramo in corso è nella prima corsia, develop nella seconda, e si ricongiungono in c.
+      const { rows, commits } = colors('x:y m:d,f f:d d:c y:c c:b b', 'm');
+      expect(commits).toEqual(['x', 'm*', 'f', 'd*', 'y', 'c*', 'b*']);
+      // Nel punto in cui si uniscono resta la corsia di develop, e il ramo vi rientra.
+      expect(rows[5]!.col).toBe(rows[3]!.col);
+      expect(rows[5]!.top.filter((e) => e.from !== e.to).map((e) => e.color)).toEqual([rows[4]!.color]);
+    });
+
+    it('nessun\'altra corsia usa il suo colore, quante che siano e anche se non si sa quale è il branch', () => {
+      const tips = Array.from({ length: 20 }, (_, n) => `t${n}:z`).join(' ');
+      expect(place(`${tips} z`).slice(0, -1).some((r) => r.color === TRUNK_COLOR)).toBe(false);
+      const { commits } = colors(`${tips} m:z z`, 'm');
+      expect(commits.filter((c) => c.endsWith('*'))).toEqual(['m*', 'z*']);
+    });
+
+    it('un ramo che ne unisce un commit non ne prende il colore prima di arrivarci', () => {
+      const { rows } = colors('x:y,t y:t t:a a', 't');
+      expect(rows[0]!.bottom.map((e) => e.color)).not.toContain(TRUNK_COLOR);
+      expect(rows.map((r) => r.color === TRUNK_COLOR)).toEqual([false, false, true, true]);
+    });
+
+    it('su storie a caso il colore è di tutti e soli i suoi primi genitori, e in ogni riga è di una corsia sola', () => {
+      for (let seed = 1; seed <= 60; seed++) {
+        let state = seed * 104729;
+        const random = (max: number) => { state = (state * 1103515245 + 12345) % 2147483648; return Math.floor(state / 65536) % max; };
+        const history = Array.from({ length: 150 }, (_, n) => ({ sha: `c${n}`, parents: [...new Set([n + 1 + random(12), ...(random(3) ? [] : [n + 1 + random(30)])])].filter((p) => p < 150).map((p) => `c${p}`) }));
+        const trunk = `c${random(60)}`;
+        const chain = new Set<string>();
+        for (let sha: string | undefined = trunk; sha; sha = history[Number(sha.slice(1))]!.parents[0]) chain.add(sha);
+        const rows = history.map(createLanes(trunk));
+        rows.forEach((row, n) => {
+          expect(row.color === TRUNK_COLOR, `${seed} ${n}`).toBe(chain.has(`c${n}`));
+          expect(new Set(row.bottom.filter((e) => e.color === TRUNK_COLOR).map((e) => e.to)).size, `${seed} ${n}`).toBeLessThanOrEqual(1);
+        });
+      }
+    });
+
+    it('il suo primo commit può stare in una pagina dopo', () => {
+      const lane = createLanes('m');
+      const first = [{ sha: 'x', parents: ['y'] }, { sha: 'y', parents: ['d'] }].map(lane);
+      const second = [{ sha: 'm', parents: ['d'] }, { sha: 'd', parents: [] }].map(lane);
+      expect([...first, ...second].map((r) => r.color === TRUNK_COLOR)).toEqual([false, false, true, true]);
+    });
   });
 
   it('due pagine da 300 danno lo stesso risultato di una da 600', () => {

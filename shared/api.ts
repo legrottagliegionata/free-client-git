@@ -36,6 +36,7 @@ export interface LogPage {
   commits: Commit[]; more: boolean;
   version: string; shallow: boolean;             // shallow: clone parziale, la storia più vecchia non c'è
   refs?: string[];                               // branch locali e remoti tra cui scegliere, dal più recente: solo con la prima pagina
+  trunk?: string | null;                         // il commit più recente del branch di integrazione tra quelli di questo grafo: solo con la prima pagina
   unchanged?: true;                              // la versione è quella che chi chiede conosce già: i commit non sono inclusi
 }
 export interface Signature { name: string; email: string; date: number } // date: secondi

@@ -15,6 +15,7 @@ export class FakeGit extends FakeApi {
   logs = new Map<string, Commit[]>([['', []]]);
   refs = ['refs/heads/develop'];
   version = 'v1';
+  trunk: string | null = null;
   shallow = false;
   asked: LogQuery[] = [];
   files = new Map<string, CommitFile[]>();
@@ -31,7 +32,7 @@ export class FakeGit extends FakeApi {
     if (!commits) throw new ApiError('Riferimento non valido', 400, 'invalid');
     if (o.known === version) return { commits: [], more: false, version, shallow: this.shallow, unchanged: true };
     const [skip, limit] = [o.skip ?? 0, o.limit ?? 300];
-    return structuredClone({ commits: commits.slice(skip, skip + limit), more: commits.length > skip + limit, version, shallow: this.shallow, ...(skip ? {} : { refs: this.refs }) });
+    return structuredClone({ commits: commits.slice(skip, skip + limit), more: commits.length > skip + limit, version, shallow: this.shallow, ...(skip ? {} : { refs: this.refs, trunk: this.trunk }) });
   }
 
   override async commit(_ws: string, _repo: string, id: string): Promise<CommitDetail> {

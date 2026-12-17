@@ -171,6 +171,101 @@ describe('tab di un repository', () => {
     expect([chosen(), details(), graph().scrollTop]).toEqual([['commit 115'], 'commit 115', ROW * 80]);
   });
 
+  describe('etichette nei dettagli', () => {
+    const labels = () => page.all('app-commit-detail .ref').map(textOf);
+
+    it('di un commit del grafo vengono dal grafo: dopo un commit nuovo non dicono più che il branch è lì, senza rileggerlo', async () => {
+      await open();
+      expect(labels()).toEqual(['develop']);
+      const read = api.count(`commit:${sha(5)}`);
+      api.logs.set('', [{ ...commit(6), refs: ['HEAD', 'refs/heads/develop'] }, commit(5), ...history(5).slice(1)]);
+      api.version = 'v2';
+      await changed();
+      expect([details(), labels(), api.count(`commit:${sha(5)}`) - read]).toEqual(['commit 5', [], 0]);
+    });
+
+    it('di un commit fuori dal grafo si rileggono quando il grafo cambia, senza perdere file e differenze', async () => {
+      api.logs.set('refs/heads/altro', [commit(3), commit(2), commit(1)]);
+      api.refs = ['refs/heads/develop', 'refs/heads/altro'];
+      api.saved = { workspaces: { w1: { tabs: ['a'], active: 'a', graph: { a: 'refs/heads/altro' } } } };
+      api.files.set(sha(5), [file('uno.txt'), file('due.txt')]);
+      await open();
+      await page.click(page.byText('app-file-list [role=option]', 'due.txt'));
+      expect([labels(), shownFile()]).toEqual([['develop'], 'due.txt']);
+      const [read, diffs] = [api.count(`commit:${sha(5)}`), api.diffed.length];
+      api.details.set(sha(5), { refs: ['refs/tags/v1'] });
+      api.version = 'v2';
+      await changed();
+      expect([labels(), shownFile(), api.count(`commit:${sha(5)}`) - read, api.diffed.length - diffs]).toEqual([['v1'], 'due.txt', 1, 0]);
+      await changed();
+      expect(api.count(`commit:${sha(5)}`) - read).toBe(1);
+    });
+  });
+
+  it('i dettagli sono sempre del commit scelto: finché non arrivano c\'è solo ciò che dice il grafo', async () => {
+    await open();
+    const release = api.hold(`commit:${sha(4)}`);
+    await press('ArrowDown');
+    const text = textOf(page.all('app-commit-detail')[0]);
+    expect([chosen(), details(), text.includes('5.txt'), text.includes(sha(4))]).toEqual([['commit 4'], 'commit 4', false, true]);
+    expect(page.all('app-diff-view code').length).toBe(0);
+    release();
+    await page.settle();
+    expect(shownFile()).toBe('4.txt');
+  });
+
+  it('lasciando la tab prima della risposta, al ritorno i dettagli sono quelli del commit scelto', async () => {
+    await open();
+    const release = api.hold(`commit:${sha(4)}`);
+    page.byText('app-graph [role=option]', 'commit 4').click();
+    page.store.activate('b');
+    await page.settle();
+    release();
+    await page.settle();
+    page.store.activate('a');
+    await page.settle();
+    expect([chosen(), details(), shownFile(), code()]).toEqual([['commit 4'], 'commit 4', '4.txt', ['contenuto di 4.txt']]);
+  });
+
+  it('nome del file e differenze cambiano insieme', async () => {
+    api.files.set(sha(5), [file('uno.txt'), file('due.txt')]);
+    await open();
+    const release = api.hold('diff:due.txt');
+    await page.click(page.byText('app-file-list [role=option]', 'due.txt'));
+    expect([shownFile(), code()]).toEqual(['uno.txt', ['contenuto di uno.txt']]);
+    await new Promise((ok) => setTimeout(ok, 200));
+    await page.settle();
+    expect([shownFile(), code()]).toEqual(['due.txt', []]);
+    release();
+    await page.settle();
+    expect([shownFile(), code()]).toEqual(['due.txt', ['contenuto di due.txt']]);
+  });
+
+  it('se un altro branch non si riesce a leggere, i commit di quello prima non restano sotto il suo nome', async () => {
+    api.refs = ['refs/heads/develop', 'refs/heads/altro'];
+    api.logs.set('refs/heads/altro', [commit(2), commit(1)]);
+    await open();
+    api.errors.set('log', new ApiError('Errore 500', 500));
+    await page.click(page.byText('app-scope-menu button', 'Tutti i branch'));
+    await page.type('.panel input', 'altro');
+    await press('Enter', page.all('.panel input')[0]!);
+    expect([rows().length, textOf(page.all('app-scope-menu button')[0]), page.all('app-graph [role=alert]').length]).toEqual([0, 'altro', 1]);
+    api.errors.delete('log');
+    await page.click(page.byText('app-graph button', 'Riprova'));
+    expect(rows().length).toBe(2);
+  });
+
+  it('con troppe corsie ogni riga dice quante non si vedono, anche nel suo nome', async () => {
+    const tips = Array.from({ length: 40 }, (_, n) => commit(100 - n, { parents: [sha(1)] }));
+    api.logs.set('', [...tips, commit(1)]);
+    await open();
+    const last = rows().find((r) => r.textContent!.includes('commit 68'))!;
+    const hidden = textOf(last.querySelector('.crowd'));
+    expect(hidden).toMatch(/^\+\d+$/);
+    expect(last.getAttribute('aria-label')).toContain(`${hidden.slice(1)} corsie non disegnate`);
+    expect(rows()[0]!.querySelector('.crowd')).toBeNull();
+  });
+
   describe('errori', () => {
     const failure = new ApiError('Errore 500', 500);
     const panel = (selector: string) => textOf(page.all(selector)[0]);
@@ -277,6 +372,18 @@ describe('tab di un repository', () => {
       await page.click(page.byText('app-changes [role=option]', 'dopo.ts'));
       expect(api.diffed.at(-1)).toEqual({ path: 'dopo.ts', old: 'prima.ts', source: { staged: true } });
       expect(page.all('app-changes button').length).toBe(0);
+    });
+
+    it('se rileggere il file non riesce lo si dice, con Riprova, e i suoi blocchi non si possono usare', async () => {
+      await open();
+      api.diffs.set('src/Uno.java', diffOf('+altro'));
+      api.errors.set('diff:src/Uno.java', new ApiError('Errore 500', 500));
+      await changed();
+      const notice = () => textOf(page.all('app-file-diff [role=alert]')[0]);
+      expect([code(), notice()]).toEqual([['contenuto di src/Uno.java'], expect.stringContaining('Errore 500')]);
+      api.errors.delete('diff:src/Uno.java');
+      await page.click(page.byText('app-file-diff button', 'Riprova'));
+      expect([code(), notice()]).toEqual([['altro'], '']);
     });
 
     it('se il file che si guarda cambia, le differenze si aggiornano senza tornare in cima', async () => {

@@ -10,6 +10,7 @@ class Source {
   all = line(1000);
   version = 'v1';
   asked: LogQuery[] = [];
+  trunk: string | null = null;
   gate: Promise<void> | null = null;
   failure: Error | null = null;
   readonly ask = async (query: LogQuery): Promise<LogPage> => {
@@ -19,7 +20,7 @@ class Source {
     if (this.failure) throw this.failure;
     if (query.known === version) return { commits: [], more: false, version, shallow: false, unchanged: true };
     const [from, limit] = [query.skip ?? 0, query.limit ?? PAGE];
-    return { commits: all.slice(from, from + limit), more: all.length > from + limit, version, shallow: false, ...(from ? {} : { refs: ['refs/heads/main'] }) };
+    return { commits: all.slice(from, from + limit), more: all.length > from + limit, version, shallow: false, ...(from ? {} : { refs: ['refs/heads/main'], trunk: this.trunk }) };
   };
   hold(): () => void { let release = () => {}; this.gate = new Promise((ok) => { release = () => { this.gate = null; ok(); }; }); return release; }
 }
@@ -74,6 +75,55 @@ describe('pagine del grafo', () => {
     expect(log.rows().length).toBeLessThan(2300);
     await log.next();
     expect(subjects(log)).toEqual(source.all.slice(0, log.rows().length).map((c) => c.sha));
+  });
+
+  it('il commit scelto resta tra le righe anche se sopra ne arrivano molti e non è in vista', async () => {
+    await log.next();
+    log.chosen = () => 'c420';
+    source.all = [...Array.from({ length: 2000 }, (_, n) => commit(`nuovo${n}`, n === 1999 ? 1000 : `nuovo${n + 1}`)), ...source.all];
+    source.version = 'v2';
+    await log.refresh();
+    expect(log.indexOf('c420')).toBe(2580);
+    // Non c'è più: lo si cerca una volta, e da allora non costa nulla.
+    source.all = source.all.slice(0, 2500);
+    source.version = 'v3';
+    await log.refresh();
+    expect(log.indexOf('c420')).toBe(-1);
+    const asked = source.asked.length;
+    source.version = 'v4';
+    await log.refresh();
+    expect(source.asked.length - asked).toBe(1);
+  });
+
+  it('dopo un cambio di branch i commit di quello prima non restano: subito se c\'è un errore, altrimenti dopo un momento', async () => {
+    source.failure = new ApiError('Errore 500', 500);
+    log.open('refs/heads/altro');
+    await settle();
+    expect([log.rows().length, log.error(), log.loaded()]).toEqual([0, 'Errore 500', false]);
+    source.failure = null;
+    log.retry();
+    await settle();
+    expect(log.rows().length).toBe(300);
+    const release = source.hold();
+    log.open(null);
+    expect(log.rows().length).toBe(300);
+    await new Promise((ok) => setTimeout(ok, 200));
+    expect(log.rows().length).toBe(0);
+    release();
+    await settle();
+    expect(log.rows().length).toBe(300);
+  });
+
+  it('il branch di integrazione ha il suo colore dalla prima pagina in poi, e cambia se cambia la scelta', async () => {
+    source.trunk = 'c1000';
+    source.version = 'v2';
+    await log.refresh();
+    await log.next();
+    expect(new Set(log.rows().map((r) => r.lane.color))).toEqual(new Set([1]));
+    source.trunk = null;
+    source.version = 'v3';
+    await log.refresh();
+    expect(log.rows().some((r) => r.lane.color === 1)).toBe(false);
   });
 
   it('una pagina letta dopo un cambiamento non si accoda: si rilegge tutto', async () => {

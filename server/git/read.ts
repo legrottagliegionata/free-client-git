@@ -6,10 +6,11 @@ import { repoPaths } from '../workspace/discover';
 import { lastFetch } from './last-fetch';
 import { git, GitError } from './run';
 
-const MAX_DIFF_CHARS = 300_000;
+const MAX_DIFF_CHARS = 2_000_000;
+const MAX_DIFF_LINES = 50_000;
 const BINARY_SNIFF_BYTES = 8_000;
-// Oltre questa dimensione un file non tracciato supera comunque il limite del diff, quindi non si legge.
-const MAX_UNTRACKED_BYTES = MAX_DIFF_CHARS * 4;
+// In UTF-8 un carattere occupa al massimo 4 byte: con più di così il limite è superato di sicuro, e il resto non si legge.
+const MAX_DIFF_BYTES = MAX_DIFF_CHARS * 4;
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 const exists = (path: string) => stat(path).then(() => true, () => false);
@@ -101,10 +102,11 @@ function parseDecorations(text: string): string[] {
 const DECORATIONS = ['--decorate=full', '--decorate-refs=HEAD', '--decorate-refs=refs/heads/', '--decorate-refs=refs/remotes/', '--decorate-refs=refs/tags/'];
 
 /**
- * Il grafo dipende solo da branch, tag, HEAD e profondità del clone: se la loro impronta non cambia, non serve rileggerlo.
+ * Il grafo dipende solo da branch, tag, HEAD, profondità del clone e branch di integrazione, che ha il suo colore: se la loro
+ * impronta non cambia, non serve rileggerlo.
  * Si legge prima del grafo: se nel frattempo cambia qualcosa, la lettura dopo se ne accorge.
  */
-export async function readLogState(path: string): Promise<{ version: string; shallow: boolean; refs: string[] }> {
+export async function readLogState(path: string, integration: string | null = null): Promise<{ version: string; shallow: boolean; refs: string[] }> {
   const [refs, head, { commonDir }] = await Promise.all([
     git(path, ['for-each-ref', '--sort=-creatordate', '--format=%(HEAD)%(objectname) %(refname)', 'refs/heads', 'refs/remotes', 'refs/tags']),
     git(path, ['rev-parse', '--verify', '--quiet', 'HEAD']).catch(() => ''),
@@ -112,9 +114,22 @@ export async function readLogState(path: string): Promise<{ version: string; sha
   ]);
   const grafts = await readFile(join(commonDir, 'shallow'), 'utf8').catch(() => '');
   return {
-    version: sha256(refs, '\0', head, '\0', grafts), shallow: grafts.trim() !== '',
+    version: sha256(refs, '\0', head, '\0', grafts, '\0', integration ?? ''), shallow: grafts.trim() !== '',
     refs: refs.split('\n').map((line) => line.slice(line.indexOf(' ', 1) + 1)).filter((ref) => /^refs\/(?:heads|remotes)\//.test(ref) && !REMOTE_HEAD.test(ref)),
   };
+}
+
+/**
+ * Il commit più recente, nella storia per primi genitori del branch di integrazione, tra quelli raggiungibili da ref (null: da
+ * tutti i branch). Da lì in poi il grafo li riconosce da solo.
+ */
+export async function readTrunk(path: string, integration: string | null, ref: string | null): Promise<string | null> {
+  if (integration === null) return null;
+  const tip = (await git(path, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${integration}^{commit}`])).trim();
+  if (ref === null) return tip;
+  const newer = (await git(path, ['rev-list', '--first-parent', '--parents', '--end-of-options', tip, `^${ref}`, '--'])).trimEnd();
+  if (!newer) return tip;
+  return newer.slice(newer.lastIndexOf('\n') + 1).split(' ')[1] ?? null;
 }
 
 export async function readLog(path: string, q: { ref: string | null; skip: number; limit: number }): Promise<{ commits: Commit[]; more: boolean }> {
@@ -230,6 +245,8 @@ async function untrackedDiff(path: string, file: string): Promise<DiffView> {
   const info = await lstat(full);
   if (info.isDirectory()) return emptyView();
   const link = info.isSymbolicLink();
+  /** Impronta di un file letto solo in parte: viene da dimensione e data. */
+  let stampOfPart: string | null = null;
   const mode = link ? '120000' : (info.mode & 0o111) !== 0 ? '100755' : '100644';
   const lead = `diff --git ${quoteName(`a/${file}`)} ${quoteName(`b/${file}`)}\nnew file mode ${mode}\n`;
   const target = quoteName(`b/${file}`);
@@ -246,10 +263,15 @@ async function untrackedDiff(path: string, file: string): Promise<DiffView> {
         const view = parseDiff(Buffer.from(`${lead}Binary files /dev/null and ${target} differ\n`), [file]);
         return { ...view, digest: stamp('binary') };
       }
-      if (info.size > MAX_UNTRACKED_BYTES) {
-        return { digest: stamp('large'), binary: false, truncated: true, hunkable: false, header: lead.replace(/\n$/, ''), hunks: [] };
-      }
-      bytes = await handle.readFile();
+      if (info.size > MAX_DIFF_BYTES) {
+        const part = Buffer.alloc(MAX_DIFF_BYTES);
+        const { bytesRead } = await handle.read(part, 0, part.length, 0);
+        // Mai a metà di un carattere: si toglie l'ultimo, che può non essere intero.
+        let end = bytesRead;
+        while (end > 0 && (part[end - 1]! & 0xc0) === 0x80) end--;
+        bytes = part.subarray(0, Math.max(0, end - 1));
+        stampOfPart = stamp('large');
+      } else bytes = await handle.readFile();
     } finally { await handle.close(); }
   }
   if (bytes.length === 0) return parseDiff(Buffer.from(lead), [file]);
@@ -263,7 +285,9 @@ async function untrackedDiff(path: string, file: string): Promise<DiffView> {
   const count = lines.length === 1 ? '' : `,${lines.length}`;
   const body = Buffer.concat(lines.flatMap((l) => [Buffer.from('+'), l, Buffer.from('\n')]));
   const tail = endsWithNewline ? '' : '\\ No newline at end of file\n';
-  return parseDiff(Buffer.concat([Buffer.from(`${lead}--- /dev/null\n+++ ${target}\n@@ -0,0 +1${count} @@\n`), body, Buffer.from(tail)]), [file]);
+  const view = parseDiff(Buffer.concat([Buffer.from(`${lead}--- /dev/null\n+++ ${target}\n@@ -0,0 +1${count} @@\n`), body, Buffer.from(tail)]), [file]);
+  // Quante righe ha in tutto, l'intestazione non lo sa.
+  return stampOfPart === null ? view : { ...view, digest: stampOfPart, truncated: true, hunkable: false, hunks: view.hunks.map((h) => ({ ...h, header: '@@ -0,0 +1,… @@' })) };
 }
 
 interface Section { head: string; header: string[]; hunks: { header: string; lines: string[] }[]; combined: boolean }
@@ -288,6 +312,23 @@ function splitSections(lines: string[]): Section[] {
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const lossy = new TextDecoder('utf-8', { ignoreBOM: true });
 
+/** Ciò che sta nei limiti, tagliando tra una riga e l'altra; solo della prima riga, se da sola è troppo lunga, si tiene l'inizio. */
+function firstPart(hunks: DiffView['hunks']): { hunks: DiffView['hunks']; truncated: boolean } {
+  let [chars, lines] = [0, 0];
+  for (let h = 0; h < hunks.length; h++) {
+    const hunk = hunks[h]!;
+    chars += hunk.header.length + 1;
+    for (let n = 0; n < hunk.lines.length; n++) {
+      chars += hunk.lines[n]!.length + 1;
+      lines++;
+      if (chars <= MAX_DIFF_CHARS && lines <= MAX_DIFF_LINES) continue;
+      const kept = lines === 1 ? [hunk.lines[0]!.slice(0, MAX_DIFF_CHARS)] : hunk.lines.slice(0, n);
+      return { hunks: [...hunks.slice(0, h), ...(kept.length ? [{ ...hunk, lines: kept }] : [])], truncated: true };
+    }
+  }
+  return { hunks, truncated: false };
+}
+
 function parseDiff(raw: Buffer, wanted: string[]): DiffView {
   const digest = sha256(raw);
   let text: string;
@@ -308,20 +349,8 @@ function parseDiff(raw: Buffer, wanted: string[]): DiffView {
   const hunks = sections.flatMap((s) => s.hunks);
   const hunkable = validUtf8 && sections.length === 1 && !sections[0]!.combined && !binary && !/\b160000\b/.test(header);
 
-  // Si tengono solo hunk interi: un hunk spezzato non si potrebbe più applicare.
-  let truncated = false;
-  if (text.length > MAX_DIFF_CHARS) {
-    truncated = true;
-    let size = header.length + 1;
-    const kept: typeof hunks = [];
-    for (const h of hunks) {
-      size += h.header.length + 1 + h.lines.reduce((n, l) => n + l.length + 1, 0);
-      if (size > MAX_DIFF_CHARS) break;
-      kept.push(h);
-    }
-    hunks.splice(0, hunks.length, ...kept);
-  }
-  return { digest, binary, truncated, hunkable, header, hunks };
+  const shown = firstPart(hunks);
+  return { digest, binary, truncated: shown.truncated, hunkable: hunkable && !shown.truncated, header, hunks: shown.hunks };
 }
 
 export async function readDiff(
@@ -332,7 +361,8 @@ export async function readDiff(
   // status elenca un repository annidato non tracciato come "cartella/": non c'è nulla da mostrare.
   if (file.path.endsWith('/')) return emptyView();
   const paths = file.old !== undefined ? [file.old, file.path] : [file.path];
-  const run = (args: string[]) => git(path, [...DIFF_FLAGS, ...args], { raw: true });
+  // Di più non si mostrerebbe comunque.
+  const run = (args: string[]) => git(path, [...DIFF_FLAGS, ...args], { raw: true, maxBytes: MAX_DIFF_BYTES });
   if ('sha' in what) {
     return parseDiff(await run(['show', '--diff-merges=first-parent', ...DIFF_OPTIONS, '--format=', '--encoding=UTF-8', '--end-of-options', what.sha, '--', ...paths]), paths);
   }

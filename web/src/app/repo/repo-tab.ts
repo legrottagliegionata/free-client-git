@@ -18,7 +18,7 @@ import { RepoViews, type Panel } from './repo-view';
 const SIDE = { start: 396, min: 300 };
 const DIFF = { start: 0.36, min: 110 };
 /** Ciò che deve restare al grafo. */
-const GRAPH = { width: 440, height: 130 };
+const GRAPH = { width: 450, height: 130 };
 
 const within = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 
@@ -133,7 +133,8 @@ export class RepoTab {
       untracked(() => {
         if (!view.started) { view.started = true; view.log.open(this.store.graphRef(this.repo())); return; }
         void view.log.refresh();
-        if (view.selected() !== null && !view.detail.value() && !view.detail.busy()) view.retryDetail();
+        view.refreshDetail();
+        if (view.branches.stale() !== null) view.readBranches();
         if (readings && view.file() && 'staged' in view.file()!.source) view.readDiff(true);
       });
     });
@@ -144,6 +145,7 @@ export class RepoTab {
       const sha = status.head ?? view.log.rows()[0]?.commit.sha;
       if (sha !== undefined) untracked(() => view.pick(sha));
     });
+    effect(() => { const view = this.view(); view.log.version(); untracked(() => view.refreshDetail()); });
     effect(() => { const view = this.view(); view.file(); untracked(() => view.readDiff()); });
     effect(() => {
       const view = this.view();

@@ -246,23 +246,23 @@ describe('letture', () => {
     expect(diff.header).toContain('new mode 100755');
   });
 
-  it('un diff oltre 300.000 caratteri è troncato', async () => {
+  it('un diff oltre 2.000.000 di caratteri è troncato', async () => {
     const repo = await makeRepo();
     const lines = Array.from({ length: 12_000 }, (_, i) => `riga numero ${i} con un po' di testo`);
     repo.write('grande.txt', lines.join('\n') + '\n');
     repo.git('add', 'grande.txt');
     repo.git('commit', '-q', '-m', 'grande');
     // 240 modifiche distanti tra loro: 240 hunk, in tutto ben oltre il limite
-    repo.write('grande.txt', lines.map((l, i) => (i % 50 === 0 ? `${l} MODIFICATA ${'x'.repeat(1000)}` : l)).join('\n') + '\n');
+    repo.write('grande.txt', lines.map((l, i) => (i % 50 === 0 ? `${l} MODIFICATA ${'x'.repeat(10_000)}` : l)).join('\n') + '\n');
     const diff = await readDiff(repo.path, { staged: false }, { path: 'grande.txt' });
     expect(diff.truncated).toBe(true);
     expect(diff.hunks.length).toBeGreaterThan(0);
     expect(diff.hunks.length).toBeLessThan(240);
     expect(diff.digest).toMatch(/^[0-9a-f]{64}$/);
     const size = diff.header.length + diff.hunks.reduce((n, h) => n + h.header.length + h.lines.reduce((m, l) => m + l.length + 1, 1), 0);
-    expect(size).toBeLessThanOrEqual(300_000);
-    // solo hunk interi: ogni hunk mantenuto ha tante righe quante dichiara
-    for (const h of diff.hunks) {
+    expect(size).toBeLessThanOrEqual(2_000_000);
+    // ogni hunk ha tante righe quante dichiara, tranne l'ultimo, che può essere tagliato
+    for (const h of diff.hunks.slice(0, -1)) {
       const m = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(h.header)!;
       const old = Number(m[1] ?? 1); const now = Number(m[2] ?? 1);
       expect(h.lines.filter((l) => l[0] === ' ' || l[0] === '-').length).toBe(old);
@@ -414,7 +414,8 @@ describe('letture fedeli ai byte e alla struttura di git', () => {
     const repo = await makeRepo();
     writeFileSync(join(repo.path, 'enorme.txt'), 'riga\n'.repeat(1_000_000)); // 5 MB
     const big = await readDiff(repo.path, { staged: false }, { path: 'enorme.txt' });
-    expect(big).toMatchObject({ truncated: true, binary: false, hunks: [] });
+    expect(big).toMatchObject({ truncated: true, binary: false, hunkable: false });
+    expect(big.hunks[0]!.lines.length).toBe(50_000);
     const other = Buffer.alloc(5_000_000, 1);
     writeFileSync(join(repo.path, 'enorme.bin'), Buffer.concat([Buffer.from([0]), other]));
     const bin = await readDiff(repo.path, { staged: false }, { path: 'enorme.bin' });

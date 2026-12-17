@@ -44,7 +44,12 @@ const painted = (page) => page.until(() => document.querySelector('app-graph .ro
 /** Tab di un repository; con un workspace, uno dei suoi: serve il server "graph". */
 const repository = async (page, name, workspace) => {
   await home(page);
-  if (workspace) { await page.click(`#ws-${workspace}`); await ready(page); }
+  if (workspace && await page.has(`#ws-${workspace}`)) await page.click(`#ws-${workspace}`);
+  else if (workspace) { // nella finestra piccola può essere finito nel menù
+    await page.click('button[aria-label^="Altri workspace"]');
+    await page.click(`.menu button[aria-label^="${workspace[0].toUpperCase()}${workspace.slice(1)}"]`);
+  }
+  if (workspace) await ready(page);
   while (await page.has('button[aria-label^="Chiudi "]')) await page.click('button[aria-label^="Chiudi "]');
   await page.click(row(name));
   await page.until(() => document.querySelector('app-graph .row, app-graph app-empty'));
@@ -64,6 +69,62 @@ const commitNamed = async (page, text) => {
 };
 const details = async (page) => { await cache(page); await commitNamed(page, 'pannello delle cache'); await files(page, 'cache-panel.component.ts'); await painted(page); };
 
+/** Nella pagina: numeri di riga che non stanno fermi quando il diff scorre di lato. */
+function movedGutters() {
+  const scroller = document.querySelector('app-diff-view .scroller');
+  const { left } = scroller.getBoundingClientRect();
+  const kinds = new Set();
+  const moved = [...document.querySelectorAll('app-diff-view .line, app-diff-view .hunk')].filter((row) => {
+    kinds.add(row.className.split(' ').at(-1));
+    return Math.abs(row.firstElementChild.getBoundingClientRect().left - left) > 1;
+  });
+  const missing = ['context', 'add', 'del'].filter((kind) => !kinds.has(kind));
+  return [...(scroller.scrollLeft < 200 ? ['il diff non è scorso di lato'] : []), ...missing.map((kind) => `nessuna riga ${kind} da controllare`), ...new Set(moved.map((row) => `numeri di riga spostati: ${row.className}`))];
+}
+/** Nella pagina: testi e note che escono dalla loro riga colorata. */
+function uncovered() {
+  return [...document.querySelectorAll('app-diff-view .line')].flatMap((row) => {
+    const right = Math.max(...[...row.querySelectorAll('code span, em')].map((part) => part.getBoundingClientRect().right));
+    const out = Math.round(right - row.getBoundingClientRect().right);
+    return out > 1 ? [`testo fuori dalla riga colorata di ${out} px`] : [];
+  });
+}
+/** Nella pagina: colonne del grafo fuori dalle misure decise, qualunque sia la larghezza. */
+function crampedGraph() {
+  const graph = document.querySelector('app-graph').getBoundingClientRect().width;
+  const rows = [...document.querySelectorAll('app-graph .row')];
+  const least = Math.min(...rows.map((row) => row.querySelector('.what').getBoundingClientRect().width));
+  const lanes = rows[0].querySelector('.lanes').getBoundingClientRect().width;
+  return [...(least < 219.5 ? [`messaggio largo ${Math.round(least)} px, meno di 220`] : []), ...(lanes > Math.max(96, Math.min(260, graph * 0.3)) + 1 ? [`colonna del grafo larga ${Math.round(lanes)} px su ${Math.round(graph)}`] : []),
+    ...(document.querySelector('app-graph .crowd') ? [] : ['nessuna riga dice quante corsie non si vedono'])];
+}
+/** Che cosa si vede davvero intorno a un elemento con il fuoco: su ogni lato deve esserci la linea del fuoco, non coperta da altro. */
+const ring = async (page, selector) => {
+  await page.press('Tab', 9);
+  await page.evaluate((s) => document.querySelector(s).focus(), selector);
+  const covered = await page.evaluate(async (data) => {
+    const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+    const image = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const canvas = new OffscreenCanvas(image.width, image.height).getContext('2d', { willReadFrequently: true });
+    const probe = document.createElement('i');
+    probe.style.color = 'var(--accent)';
+    document.body.append(probe);
+    canvas.fillStyle = getComputedStyle(probe).color;
+    probe.remove();
+    canvas.fillRect(0, 0, 1, 1);
+    const accent = canvas.getImageData(0, 0, 1, 1).data.slice(0, 3);
+    canvas.drawImage(image, 0, 0);
+    const { width, height } = image;
+    const all = canvas.getImageData(0, 0, width, height).data;
+    const is = (x, y) => [0, 1, 2].every((n) => Math.abs(all[(y * width + x) * 4 + n] - accent[n]) < 24);
+    const margin = 24; // gli angoli possono essere arrotondati
+    const share = (length, at) => { let hit = 0; for (let n = margin; n < length - margin; n++) if (at(n)) hit++; return hit / (length - 2 * margin); };
+    const sides = { sopra: (d) => share(width, (n) => is(n, d)), sotto: (d) => share(width, (n) => is(n, height - 1 - d)), sinistra: (d) => share(height, (n) => is(d, n)), destra: (d) => share(height, (n) => is(width - 1 - d, n)) };
+    return Object.entries(sides).filter(([, side]) => Math.max(...[0, 1, 2, 3].map(side)) < 0.95).map(([name]) => name);
+  }, await page.clip(selector));
+  return covered.map((side) => `fuoco coperto ${side}: ${selector}`);
+};
+
 /** Nella pagina: aggiunge workspace con questi nomi e toglie quelli aggiunti prima. */
 async function extraWorkspaces(names) {
   const headers = { 'x-gitworkspaces-token': localStorage.getItem('gitworkspaces-token'), 'content-type': 'application/json' };
@@ -79,7 +140,7 @@ async function renameWorkspace(id, name) {
   await fetch('/api/workspaces', { method: 'PUT', headers, body: JSON.stringify(list.map((w) => (w.id === id ? { ...w, name } : w))) });
 }
 
-/** Eseguite in ordine. server: 'demo' (predefinito) o 'first-run'; guest: senza sessione; hover: il puntatore resta dov'è; script: eseguito nella pagina prima del resto; hold e block: richieste senza risposta o rifiutate; stop: il server si ferma a pagina aperta. */
+/** Eseguite in ordine. server: 'demo' (predefinito) o 'first-run'; guest: senza sessione; hover: il puntatore resta dov'è; script: eseguito nella pagina prima del resto; hold e block: richieste senza risposta o rifiutate; stop: il server si ferma a pagina aperta; check: problemi che si vedono solo con la pagina disegnata. */
 const SCENES = [
   { name: 'main-light', run: async (page) => { await main(page); await page.click('#tab-overview'); } },
   { name: 'main-dark', dark: true, run: async (page) => { await main(page); await page.click('#tab-overview'); } },
@@ -102,6 +163,23 @@ const SCENES = [
     await page.evaluate(() => { document.querySelector('app-diff-view .scroller').scrollTop = 60_000; });
     await page.until(() => document.querySelector('app-diff-view .line i:nth-child(2)')?.textContent > 1000 && document.querySelector('app-diff-view .value'));
   } },
+  { name: 'diff-scrolled', server: 'graph', run: async (page) => {
+    await repository(page, 'file-di-ogni-tipo', 'prove');
+    await files(page, 'larghe.ts');
+    await painted(page);
+    await page.evaluate(() => document.querySelector('app-diff-view .scroller').scrollTo(420, 40));
+    await page.until(() => document.querySelector('app-diff-view .scroller').scrollLeft > 200);
+  }, check: (page) => page.evaluate(movedGutters) },
+  { name: 'diff-wide-letters', server: 'graph', run: async (page) => { await repository(page, 'file-di-ogni-tipo', 'prove'); await files(page, 'ideogrammi.txt'); await page.until(() => document.querySelector('app-diff-view em')); await page.evaluate(() => document.querySelector('app-diff-view .scroller').scrollTo(1e6, 0)); },
+    check: (page) => page.evaluate(uncovered) },
+  { name: 'graph-lanes-small', size: SMALL, server: 'graph', run: async (page) => {
+    await repository(page, 'molte-corsie', 'prove');
+    await page.evaluate(() => { document.querySelector('app-graph .scroller').scrollTop = 700; });
+    await page.until(() => document.querySelector('app-graph .scroller').scrollTop === 700);
+  }, check: (page) => page.evaluate(crampedGraph) },
+  { name: 'focus-graph', server: 'graph', run: async (page) => { await repository(page, 'molte-corsie', 'prove'); await commitNamed(page, 'Merge branch \'feature/PIA-824'); }, check: (page) => ring(page, 'app-graph .scroller') },
+  { name: 'focus-one-file', server: 'graph', dark: true, run: async (page) => { await repository(page, 'file-di-ogni-tipo', 'prove'); await files(page, 'Nuovo.java'); }, check: (page) => ring(page, 'app-changes app-file-list:last-of-type .scroller') },
+  { name: 'focus-diff', server: 'graph', run: async (page) => { await repository(page, 'file-di-ogni-tipo', 'prove'); await files(page, 'larghe.ts'); }, check: (page) => ring(page, 'app-diff-view .scroller') },
   ...[['diff-whitespace', 'spazi.ts'], ['diff-line-endings', 'windows.txt'], ['diff-binary', 'logo.bin'], ['diff-too-large', 'enorme.csv'], ['diff-long-line', 'bundle.js']].map(([name, file]) => (
     { name, server: 'graph', dark: name === 'diff-whitespace', run: async (page) => { await repository(page, 'file-di-ogni-tipo', 'prove'); await files(page, file); } })),
   { name: 'graph-lanes', server: 'graph', run: async (page) => { await repository(page, 'molte-corsie', 'prove'); await page.until(() => document.querySelectorAll('app-graph .row').length > 20); } },
@@ -320,6 +398,11 @@ async function openPage(browser, { guest, dark, hover, hold, block, script, size
   const mouse = (type, at, more = {}) => send('Input.dispatchMouseEvent', { type, ...at, ...more });
   return {
     problems, evaluate, until, press, hold: holdBack,
+    /** Ciò che è disegnato nel riquadro di un elemento, in PNG. */
+    async clip(selector) {
+      const { x, y, width, height } = await evaluate((s) => { const box = document.querySelector(s).getBoundingClientRect(); return { x: box.x, y: box.y, width: box.width, height: box.height }; }, selector);
+      return (await send('Page.captureScreenshot', { format: 'png', clip: { x, y, width, height, scale: 1 } })).data;
+    },
     goto: (url) => send('Page.navigate', { url }),
     has: (selector) => evaluate((s) => document.querySelector(s) !== null, selector),
     async hover(selector) { await mouse('mouseMoved', await point(selector)); },
@@ -412,6 +495,7 @@ try {
     const page = await openPage(browser, scene);
     await page.goto(scene.guest ? server.origin : await server.address());
     await scene.run(page, server);
+    if (scene.check) page.problems.push(...await scene.check(page));
     await page.save(join(folder, `${scene.name}.png`));
     await scene.after?.(page);
     await page.close();

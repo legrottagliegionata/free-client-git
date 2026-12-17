@@ -7,16 +7,22 @@ describe('etichette di un commit', () => {
 
   it('un branch locale e il suo remoto fermi sullo stesso commit sono un\'etichetta sola', () => {
     expect(shown(['refs/heads/develop', 'refs/remotes/origin/develop', 'refs/remotes/copia/develop'], null)).toEqual(['branch develop + origin/develop,copia/develop']);
-    expect(shown(['refs/remotes/origin/develop', 'refs/heads/altro'], null)).toEqual(['branch altro', 'remote origin/develop']);
+    expect(shown(['refs/remotes/origin/develop', 'refs/heads/altro'], null)).toEqual(['branch altro', 'remote develop']);
   });
 
   it('il branch attivo viene prima; poi locali, remoti e tag; HEAD del remoto non si mostra', () => {
     expect(shown(['refs/tags/v1', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/x', 'refs/heads/a', 'HEAD', 'refs/heads/b'], 'b'))
-      .toEqual(['branch b *', 'branch a', 'remote origin/x', 'tag v1']);
+      .toEqual(['branch b *', 'branch a', 'remote x', 'tag v1']);
   });
 
   it('con HEAD staccato HEAD ha la sua etichetta', () => {
     expect(shown(['HEAD', 'refs/heads/a'], null)).toEqual(['head HEAD *', 'branch a']);
+  });
+
+  it('i nomi perdono il prefisso, come altrove; di un remoto diverso da origin resta il nome', () => {
+    expect(shown(['refs/heads/feature/PIA-702-cache', 'refs/remotes/origin/hotfix/PIA-690', 'refs/remotes/copia/feature/x', 'refs/tags/rilasci/2.5'], null))
+      .toEqual(['branch PIA-702-cache', 'remote PIA-690', 'remote copia/x', 'tag rilasci/2.5']);
+    expect(labelsOf(['refs/remotes/origin/hotfix/PIA-690'], null)[0]!.about).toBe('Branch remoto origin/hotfix/PIA-690');
   });
 
   it('il nome intero e il remoto sono nella descrizione', () => {

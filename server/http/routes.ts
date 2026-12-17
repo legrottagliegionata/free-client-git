@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { ErrorCode, GroupLine, GroupTarget, JobInfo, JobLine, LogPage, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
-import { readCommit, readDiff, readLog, readLogState, readRefs, readReplaced, readStatus } from '../git/read';
+import { readCommit, readDiff, readLog, readLogState, readRefs, readTrunk, readReplaced, readStatus } from '../git/read';
 import { parallel, perform, type Outcome, type Priority } from '../git/queue';
 import { GitError } from '../git/run';
 import { insideRepo, parseOperation, type Context } from '../git/write';
@@ -361,7 +361,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     {
       method: 'GET', path: '/api/log',
       async handler({ query }) {
-        const { repo } = await context(query);
+        const { ws, repo } = await context(query);
         const ref = query.get('ref');
         if (ref !== null && !(await readRefs(repo.path)).some((r) => r.ref === ref)) throw new HttpError(400, 'Riferimento non valido', 'invalid');
         const rawSkip = query.get('skip') ?? '0';
@@ -369,9 +369,11 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
         if (Number.isNaN(skip)) throw new HttpError(400, 'Valore di skip non valido', 'invalid');
         const limit = Number(/^[1-9]\d{0,4}$/.exec(query.get('limit') ?? `${LOG_LIMIT}`)?.[0] ?? NaN);
         if (!(limit <= MAX_LOG_LIMIT)) throw new HttpError(400, 'Valore di limit non valido', 'invalid');
-        const { refs, ...state } = await readLogState(repo.path);
+        const integration = await integrationRef(repo.path, ws);
+        const { refs, ...state } = await readLogState(repo.path, integration);
         if (query.get('known') === state.version) return { ...state, unchanged: true, commits: [], more: false } satisfies LogPage;
-        return { ...state, ...(skip === 0 ? { refs } : {}), ...await readLog(repo.path, { ref, skip, limit }) } satisfies LogPage;
+        const [page, trunk] = await Promise.all([readLog(repo.path, { ref, skip, limit }), skip === 0 ? readTrunk(repo.path, integration, ref) : null]);
+        return { ...state, ...(skip === 0 ? { refs, trunk } : {}), ...page } satisfies LogPage;
       },
     },
     {

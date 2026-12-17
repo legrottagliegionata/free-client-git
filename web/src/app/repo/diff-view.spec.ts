@@ -6,11 +6,12 @@ import { DiffView } from './diff-view';
 
 const diff = (over: Partial<Diff> = {}): Diff => ({ digest: 'd', binary: false, truncated: false, hunkable: true, header: '', hunks: [{ header: '@@ -1,2 +1,2 @@ class A {', lines: [' uno', '-due', '+tre'] }, { header: '@@ -9 +9 @@', lines: ['-x', '+<b>y</b>'] }], ...over });
 
-@Component({ imports: [DiffView], template: `<app-diff-view [diff]="diff()" path="a.txt" [subject]="subject()" [hunkAction]="action()" (hunk)="chosen.push($event)" />` })
+@Component({ imports: [DiffView], template: `<app-diff-view [diff]="diff()" path="a.txt" [subject]="subject()" [hunkAction]="action()" [busy]="busy()" (hunk)="chosen.push($event)" />` })
 class Host {
   readonly diff = signal(diff());
   readonly subject = signal('a');
   readonly action = signal<string | null>(null);
+  readonly busy = signal(false);
   readonly chosen: number[] = [];
 }
 
@@ -41,6 +42,20 @@ describe('app-diff-view', () => {
     expect(host.chosen).toEqual([1]);
   });
 
+  it('mentre qualcosa è in corso i pulsanti dei blocchi si vedono ma non fanno nulla, né con il clic né con Invio', async () => {
+    host.action.set('Metti in stage il blocco');
+    host.busy.set(true);
+    await page.settle();
+    const button = page.all('button')[0]!;
+    button.focus();
+    await page.click(button);
+    expect([button.getAttribute('aria-disabled'), host.chosen, document.activeElement === button]).toEqual(['true', [], true]);
+    host.busy.set(false);
+    await page.settle();
+    await page.click(page.all('button')[0]!);
+    expect([page.all('button')[0]!.hasAttribute('aria-disabled'), host.chosen]).toEqual([false, [0]]);
+  });
+
   it('se i blocchi non si possono scegliere i pulsanti non ci sono e si legge perché', async () => {
     host.action.set('Metti in stage il blocco');
     const text = await show({ hunkable: false });
@@ -49,15 +64,15 @@ describe('app-diff-view', () => {
 
   it.each([
     ['binario', { binary: true, hunks: [] }, 'File binario'],
-    ['troppo grande, senza nessun blocco', { truncated: true, hunks: [] }, 'Differenze troppo grandi'],
     ['rinominato', { hunks: [], header: 'diff --git a/a b/b\nrename from a\nrename to b' }, 'Cambia solo il nome Prima si chiamava a.'],
+    ['rinominato e reso eseguibile', { hunks: [], header: 'diff --git a/a b/b\nold mode 100644\nnew mode 100755\nsimilarity index 100%\nrename from a\nrename to b' }, 'Cambiano nome e permessi Prima si chiamava a. Il file è diventato eseguibile.'],
     ['permessi', { hunks: [], header: 'diff --git a/a b/a\nold mode 100644\nnew mode 100755' }, 'Cambiano solo i permessi Il file è diventato eseguibile.'],
     ['nuovo e vuoto', { hunks: [], header: 'diff --git a/a b/a\nnew file mode 100644' }, 'File nuovo e vuoto'],
     ['uguale', { hunks: [] }, 'Nessuna differenza'],
   ])('un file %s ha un testo chiaro', async (_, over, expected) => { expect(await show(over)).toContain(expected); });
 
-  it('se mancano dei blocchi lo dice sopra quelli che ci sono', async () => {
-    expect(await show({ truncated: true })).toContain('ci sono solo i primi 2 blocchi');
+  it('se manca una parte lo dice sopra quella che c\'è', async () => {
+    expect(await show({ truncated: true, hunkable: false })).toContain('Differenze troppo grandi: qui c’è solo la prima parte, 5 righe.');
     expect(page.all('.line').length).toBe(5);
   });
 

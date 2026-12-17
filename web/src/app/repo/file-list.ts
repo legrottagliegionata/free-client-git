@@ -28,10 +28,10 @@ let lists = 0;
       </div>
     </div>
   `,
+  host: { class: 'focus-frame' },
   styles: `
     :host { display: flex; flex-direction: column; min-height: 0; overflow: hidden; border-radius: var(--radius); background: var(--panel); box-shadow: 0 0 0 1px var(--line); }
     .scroller { flex: 0 1 auto; min-height: 0; overflow: hidden auto; border-radius: inherit; }
-    .scroller:focus-visible { outline-offset: -2px; }
     .file { display: flex; align-items: center; gap: 9px; height: 29px; padding: 0 10px; border-bottom: 1px solid var(--line2); white-space: nowrap; cursor: default; }
     .file:last-child { border-color: transparent; }
     .file:hover { background: var(--hover); }

@@ -1,29 +1,32 @@
 import { afterNextRender, afterRenderEffect, Component, computed, effect, ElementRef, inject, Injector, input, output, signal, untracked, viewChild } from '@angular/core';
 import { Clock } from '../core/clock';
+import { plural } from '../core/repos';
 import { Empty } from '../ui/empty';
 import { Hint } from '../ui/hint';
 import { Icon, type IconName } from '../ui/icon';
 import { RowWindow, WindowScroller } from '../ui/window';
 import type { LogRow } from './commit-log';
 import { exactDate, shortDate } from './dates';
-import { drawGraph, ROW, spreadOf } from './graph-paths';
+import { drawGraph, hiddenLanes, ROW, spreadOf } from './graph-paths';
 import { fitLabels, labelsOf, refName, type LabelKind } from './labels';
 import { rowFor } from './list-keys';
 import { personOf } from './people';
 import type { RepoView } from './repo-view';
 import { ScopeMenu } from './scope-menu';
 
-/** Larghezza massima della colonna del grafo, e quella quando lo spazio è poco. */
-const MOST = 208;
-const MOST_NARROW = 96;
+/** Larghezza massima della colonna delle corsie, e quella che ha comunque a disposizione. */
+const MOST = 260;
+const LEAST = 96;
+/** Parte del grafo che la colonna può occupare, se al messaggio resta il suo minimo. */
+const SHARE = 0.3;
+const MESSAGE = 220;
 /** Sotto questa larghezza dell'autore resta solo il tondino. */
 const NARROW = 620;
 /** Larghezza delle altre colonne e degli spazi tra loro. */
 const OTHERS = 130 + 74 + 30 + 14;
-const OTHERS_NARROW = 22 + 66 + 30 + 12;
+const OTHERS_NARROW = 22 + 66 + 24 + 10;
 /** Parte della colonna del messaggio che le etichette possono occupare. */
-const LABELS = 0.62;
-const LABELS_NARROW = 0.5;
+const LABELS = 0.45;
 /** Quando mancano meno righe di così alla fine si legge la pagina dopo. */
 const AHEAD = 150;
 
@@ -53,13 +56,13 @@ const ICONS: Record<LabelKind, IconName> = { head: 'commit', branch: 'branch', r
     @if (log().loaded() && !log().rows().length) {
       <app-empty icon="commit" heading="Nessun commit"><p>Questo repository è appena nato. Il primo commit comparirà qui.</p></app-empty>
     } @else if (log().loaded() || log().rows().length) {
-      <div class="scroller" tabindex="0" role="listbox" aria-label="Commit" [appWindow]="rows" [attr.aria-activedescendant]="active()" [attr.aria-busy]="!log().loaded() || null" (keydown)="key($event)">
+      <div class="focus-frame"><div class="scroller" tabindex="0" role="listbox" aria-label="Commit" [appWindow]="rows" [attr.aria-activedescendant]="active()" [attr.aria-busy]="!log().loaded() || null" (keydown)="key($event)">
         <div class="sheet" role="presentation" [style.height.px]="rows.total() + (tail() ? 40 : 0)">
           <div class="rows" role="presentation" [style.transform]="'translateY(' + rows.start() + 'px)'">
             @for (row of lines(); track row.sha) {
               <div class="row" role="option" [id]="'commit-' + row.sha" [class.chosen]="row.sha === view().selected()" [attr.aria-selected]="row.sha === view().selected()" [attr.aria-posinset]="row.index + 1"
                 [attr.aria-setsize]="log().more() ? -1 : log().rows().length" [attr.aria-label]="row.label" (click)="view().show(row.sha)">
-                <span class="lanes"></span>
+                <span class="lanes">@if (row.crowd) { <span class="crowd" [appHint]="row.crowd">+{{ row.hiddenLanes }}</span> }</span>
                 <span class="what">
                   @if (row.labels.length) {
                     <span class="labels" [appHint]="row.refs">
@@ -89,7 +92,7 @@ const ICONS: Record<LabelKind, IconName> = { head: 'commit', branch: 'branch', r
           </div>
           @if (tail(); as text) { <p class="tail" role="presentation" [style.top.px]="rows.total()">{{ text }}</p> }
         </div>
-      </div>
+      </div></div>
     } @else if (!log().error()) {
       <p class="unseen" role="status">Lettura dei commit…</p>
       <div class="waiting" aria-hidden="true">@for (width of bones; track $index) { <div><span class="bone dot"></span><span class="bone" [style.width.%]="width"></span></div> }</div>
@@ -99,22 +102,24 @@ const ICONS: Record<LabelKind, IconName> = { head: 'commit', branch: 'branch', r
     :host { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
     .columns { display: flex; flex: none; align-items: center; gap: 10px; height: 30px; padding-right: 14px; border-bottom: 1px solid var(--line); background: var(--panel2); color: var(--faint); font-size: 11.5px; font-weight: 620; }
     .columns .lanes { padding-left: 14px; }
-    .lanes { flex: none; width: var(--lanes); }
+    .lanes { flex: none; width: var(--lanes); text-align: right; }
+    .columns .lanes { text-align: left; }
+    .crowd { padding-right: 2px; color: var(--muted); font-size: 10.5px; font-weight: 620; }
     .by { display: flex; flex: none; align-items: center; gap: 7px; width: 130px; min-width: 0; color: var(--muted); font-size: 12px; }
     .when { flex: none; width: 74px; color: var(--faint); font-size: 12px; text-align: right; }
     .columns :is(.by, .when) { color: inherit; font-size: inherit; }
     :host(.narrow) .by { width: 22px; }
     :host(.narrow) .when { width: 66px; }
+    :host(.narrow) :is(.row, .columns) { gap: 8px; padding-right: 10px; }
+    .focus-frame { flex: 1; }
     .scroller { flex: 1; min-height: 0; overflow: hidden auto; overflow-anchor: none; }
-    .scroller:focus-visible { outline-offset: -2px; }
     .sheet { position: relative; }
     .rows { position: absolute; inset: 0 0 auto; will-change: transform; }
     .row { display: flex; align-items: center; gap: 10px; height: 32px; padding-right: 14px; white-space: nowrap; cursor: default; }
     .row:hover { background: var(--hover); }
     .row.chosen { background: var(--accent-bg); }
     .what { display: flex; flex: 1; align-items: center; gap: 6px; min-width: 0; }
-    .labels { display: flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; max-width: 62%; }
-    :host(.narrow) .labels { max-width: 50%; }
+    .labels { display: flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; max-width: 45%; }
     .ref { gap: 4px; max-width: 230px; height: 20px; padding: 0 7px 0 5px; border-radius: 5px; font-size: 11.5px; }
     .ref.current { border-color: var(--tint); box-shadow: 0 0 0 1px var(--tint); }
     .more { flex: none; color: var(--muted); font-size: 11.5px; font-weight: 620; }
@@ -165,8 +170,10 @@ export class Graph {
   protected readonly rows = new RowWindow(() => this.log().rows().length, (n) => n * ROW);
   // Larghezza 0: la pagina non è ancora disposta.
   protected readonly narrow = computed(() => this.rows.width() > 0 && this.rows.width() < NARROW);
-  protected readonly spread = computed(() => spreadOf(this.log().lanes(), this.narrow() ? MOST_NARROW : MOST));
-  private readonly room = computed(() => ((this.rows.width() || 1000) - this.spread().width - (this.narrow() ? OTHERS_NARROW : OTHERS)) * (this.narrow() ? LABELS_NARROW : LABELS));
+  /** Larghezza da dividere tra le corsie e il messaggio. */
+  private readonly free = computed(() => (this.rows.width() || 1000) - (this.narrow() ? OTHERS_NARROW : OTHERS));
+  protected readonly spread = computed(() => spreadOf(this.log().lanes(), Math.floor(Math.max(LEAST, Math.min(MOST, (this.rows.width() || 1000) * SHARE, this.free() - MESSAGE)))));
+  private readonly room = computed(() => (this.free() - this.spread().width) * LABELS);
   protected readonly lines = computed(() => {
     const { first, last } = this.rows.range();
     return this.log().rows().slice(first, last).map((row, n) => this.line(row, first + n));
@@ -230,14 +237,19 @@ export class Graph {
     return kept < 0 ? top : Math.max(0, top + (places.get(seen[kept]!.commit.sha)! - (first + kept)) * ROW);
   }
 
-  private line({ commit, lane }: LogRow, index: number) {
+  private line(row: LogRow, index: number) {
+    const { commit, lane } = row;
+    const { visible } = this.spread();
+    const hidden = hiddenLanes(row, visible);
+    const undrawn = hidden ? plural(hidden, 'corsia non disegnata', 'corsie non disegnate') : '';
+    const crowd = hidden ? `${undrawn}: non c’è posto${lane.col >= visible ? ', e questo commit è in una di quelle' : ''}.\nAllargando il grafo se ne vedono di più.` : '';
     const all = labelsOf(commit.refs, this.branch());
     const count = fitLabels(all, this.room());
     const person = personOf(commit.author);
     const [date, exact] = [shortDate(commit.date, this.clock.now()), exactDate(commit.date)];
     const refs = all.map((l) => l.about).join('\n');
-    const label = [commit.subject || 'Senza messaggio', ...(lane.merge ? [`merge di ${commit.parents.length} commit`] : []), ...all.map((l) => l.about.replaceAll('\n', ', ')), commit.author, exact].join(', ');
-    return { sha: commit.sha, index, color: lane.color, subject: commit.subject || 'Senza messaggio', labels: all.slice(0, count), hidden: all.length - count, refs, author: commit.author, person, date, exact, label };
+    const label = [commit.subject || 'Senza messaggio', ...(lane.merge ? [`merge di ${commit.parents.length} commit`] : []), ...all.map((l) => l.about.replaceAll('\n', ', ')), commit.author, exact, ...(hidden ? [undrawn] : [])].join(', ');
+    return { sha: commit.sha, index, color: lane.color, subject: commit.subject || 'Senza messaggio', labels: all.slice(0, count), hidden: all.length - count, refs, author: commit.author, person, date, exact, label, crowd, hiddenLanes: hidden };
   }
 
   focus(): void { this.list()?.nativeElement.focus({ preventScroll: true }); }

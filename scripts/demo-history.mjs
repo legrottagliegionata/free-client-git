@@ -365,6 +365,8 @@ export function wideRepository(base, path) {
   for (const name of ['rilascio/2.5', 'rilascio/2.5-candidato', 'rilascio/2.5-con-un-nome-molto-lungo']) h.ref(`refs/heads/${name}`, develop);
   for (const name of ['v2.5.0', 'v2.5.0-rc.1']) h.ref(`refs/tags/${name}`, develop);
   h.write(dir);
+  remote(base, dir, path.replaceAll('/', '-'), [['refs/heads/develop', 'develop']]);
+  base.git(dir, 'branch', '-q', '--set-upstream-to=origin/develop', 'develop');
   base.git(dir, 'reset', '-q', '--hard');
 }
 
@@ -397,6 +399,10 @@ const bigJava = (lines, changed) => [
   ...Array.from({ length: lines }, (_, n) => (n % 4 === 0 ? `  // Voce ${n}` : changed && n % 4 === 1 ? `  int v${n} = p(${n}, "b");` : `  int v${n} = p(${n});`)), '}', '',
 ].join('\n');
 
+const wide = (changed) => Array.from({ length: 60 }, (_, n) => `const riga${n} = ${changed && n % 12 === 5 ? n + 100 : n}; // ${'testo che continua a destra '.repeat(n % 4 === 1 ? 12 : 2)}${n}`).join('\n');
+// Caratteri più larghi di quanto si possa prevedere, e la riga più lunga è quella senza a capo finale.
+const letters = (changed) => `${changed ? 'nuova' : 'vecchia'}\n${'\ufdfd\ufdfd \u{1f468}\u200d\u{1f469}\u200d\u{1f467} \u5bb6\u65cf '.repeat(14)}${changed ? '2' : '1'}`;
+
 /** File modificati di ogni tipo: lungo, troppo grande, binario, vuoto, rinominato, con righe lunghissime, con fine riga e spazi diversi. */
 export function filesRepository(base, path) {
   const dir = start(base, path);
@@ -407,14 +413,18 @@ export function filesRepository(base, path) {
   write('spazi.ts', 'const uno = 1;\nconst due = 2;\nconst tre = 3;');
   write('windows.txt', 'prima riga\r\nseconda riga\r\n');
   write('bundle.js', `var a=1;${'x();'.repeat(400)}\n`);
+  write('larghe.ts', `${wide(false)}\n`);
+  write('ideogrammi.txt', letters(false));
   base.git(dir, 'add', '-A');
   base.git(dir, '-c', 'core.autocrlf=false', 'commit', '-q', '-m', 'File di ogni tipo');
   // Con --unified=3 le modifiche ogni quattro righe formano un blocco solo.
   write('src/Listino.java', bigJava(9_000, true));
-  write('dati/enorme.csv', 'codice;descrizione;prezzo\n'.repeat(20_000));
+  write('dati/enorme.csv', 'codice;descrizione;prezzo\n'.repeat(100_000));
   write('dati/logo.bin', Buffer.from([0, 1, 2, 4]));
   write('spazi.ts', 'const uno = 1;  \nconst due = 22;\nconst tre = 3;\n');
   write('windows.txt', 'prima riga\nseconda riga\n');
+  write('larghe.ts', `${wide(true)}\n`);
+  write('ideogrammi.txt', letters(true));
   write('vuoto.txt', '');
   write('bundle.js', `var a=2;${'x();'.repeat(400)}\n`);
   base.git(dir, 'mv', 'src/Rinominato.java', 'src/Nuovo.java');

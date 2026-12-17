@@ -56,10 +56,13 @@ export class WindowScroller implements OnInit {
 
   ngOnInit(): void {
     const scrolled = () => this.appWindow().top.set(this.element.scrollTop);
-    const observer = new ResizeObserver(() => {
+    const measure = () => {
       this.appWindow().height.set(this.element.clientHeight);
       this.appWindow().width.set(this.element.clientWidth);
-    });
+    };
+    // Subito: l'osservatore avvisa solo al prossimo disegno, e nel frattempo le misure sarebbero inventate.
+    measure();
+    const observer = new ResizeObserver(measure);
     this.element.addEventListener('scroll', scrolled, { passive: true });
     observer.observe(this.element);
     this.destroyed.onDestroy(() => { this.element.removeEventListener('scroll', scrolled); observer.disconnect(); });

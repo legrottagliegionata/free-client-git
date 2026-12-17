@@ -10,6 +10,8 @@ export interface GitOptions {
   timeoutMs?: number;
   /** Restituisce i byte esatti dell'output, senza decodifica. */
   raw?: boolean;
+  /** Solo con raw, e solo in lettura: raggiunti questi byte git si ferma e si restituisce ciò che ha scritto fin lì. */
+  maxBytes?: number;
   /** Configurazione valida solo per questo comando. Non si usa -c, che non accetta "=" nei nomi di branch e remoti. */
   config?: [key: string, value: string][];
   /** File in cui git registra ciò che fa (GIT_TRACE2_EVENT), separato da ciò che scrivono gli hook. */
@@ -162,6 +164,8 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       const err = new StringDecoder('utf8');
       let stdout = '';
       const chunks: Buffer[] = [];
+      let received = 0;
+      const enough = () => opts.maxBytes !== undefined && received >= opts.maxBytes;
       let stderr = '';
       let interrupted: GitError | null = null;
       let exited: { code: number | null } | null = null;
@@ -193,7 +197,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
           interrupted.stdout = stdout;
           return reject(interrupted);
         }
-        if (exited?.code === 0) return resolve(opts.raw ? Buffer.concat(chunks) : stdout);
+        if (exited?.code === 0 || (enough() && !interrupted)) return resolve(opts.raw ? Buffer.concat(chunks) : stdout);
         const message = stderr.trim() || `git ${args[0] ?? ''} non è riuscito (codice ${exited?.code ?? 'sconosciuto'})`;
         reject(new GitError(classify(stderr), message, stderr, stdout));
       };
@@ -216,7 +220,18 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       };
       listen();
 
-      child.stdout!.on('data', (chunk: Buffer) => { listen(); if (opts.raw) chunks.push(chunk); const text = out.write(chunk); stdout += text; emit(text); });
+      child.stdout!.on('data', (chunk: Buffer) => {
+        listen();
+        if (enough()) return;
+        if (opts.raw) {
+          chunks.push(chunk);
+          received += chunk.length;
+          if (enough() && pid !== undefined) killTree(pid, true);
+        }
+        const text = out.write(chunk);
+        stdout += text;
+        emit(text);
+      });
       child.stderr!.on('data', (chunk: Buffer) => { listen(); const text = err.write(chunk); stderr += text; emit(text); });
       child.on('error', (error) => {
         if (exited) return;

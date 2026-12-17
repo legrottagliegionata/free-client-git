@@ -7,6 +7,7 @@ export interface LineRow {
   old: number | null; now: number | null;       // numero di riga prima e dopo
   text: string;
   ending: string | null;                        // fine riga da segnalare, perché è ciò che è cambiato
+  partial: boolean;                             // l'ultima riga di un diff tagliato: può non essere intera
   pair: LineRow | null;                         // la riga tolta, o aggiunta, che sta al posto di questa
 }
 export type DiffRow = HunkRow | LineRow;
@@ -34,6 +35,8 @@ export function widthOf(text: string): number {
 }
 
 const NO_END = 'senza a capo finale';
+/** Caratteri che occupa, al massimo, una nota in fondo a una riga. */
+const NOTE = 24;
 
 export function diffRows(view: DiffView): DiffRows {
   const rows: DiffRow[] = [];
@@ -44,7 +47,7 @@ export function diffRows(view: DiffView): DiffRows {
   view.hunks.forEach((hunk, n) => {
     // Un conflitto ha una colonna di segni per ogni lato e intestazioni con più @: i numeri di prima non sarebbero di un file solo.
     const sides = Math.max(1, (/^@+/.exec(hunk.header)?.[0].length ?? 2) - 1);
-    const [, range = hunk.header, context = ''] = /^(@@+ .*? @@+) ?(.*)$/.exec(hunk.header) ?? [];
+    const [, range = hunk.header, context = ''] = /^(@@+ [^]*? @@+) ?([^]*)$/.exec(hunk.header) ?? [];
     const starts = [...range.matchAll(/[-+](\d+)/g)].map((m) => Number(m[1]));
     let [old, now] = [starts[0] ?? 1, starts.at(-1) ?? 1];
     hunks.push(rows.length);
@@ -53,19 +56,21 @@ export function diffRows(view: DiffView): DiffRows {
     for (const line of hunk.lines) {
       if (line.startsWith('\\')) {
         const last = rows.at(-1)!;
-        if (last.kind === 'add' || last.kind === 'del') last.ending = NO_END;
+        if (last.kind === 'add' || last.kind === 'del') { last.ending = NO_END; columns = Math.max(columns, widthOf(last.text) + NOTE); }
         continue;
       }
       const signs = line.slice(0, sides);
       const kind = signs.includes('-') ? 'del' : signs.includes('+') ? 'add' : 'context';
       const text = line.slice(sides);
       count[kind]++;
-      rows.push({ kind, hunk: n, old: kind === 'add' || sides > 1 ? null : old, now: kind === 'del' ? null : now, text, ending: null, pair: null });
+      rows.push({ kind, hunk: n, old: kind === 'add' || sides > 1 ? null : old, now: kind === 'del' ? null : now, text, ending: null, partial: false, pair: null });
       if (kind !== 'add') old++;
       if (kind !== 'del') now++;
-      columns = Math.max(columns, text.length > MAX_LINE ? MAX_LINE : widthOf(text));
+      columns = Math.max(columns, text.length > MAX_LINE ? MAX_LINE + NOTE + 10 : widthOf(text));
     }
     highest = Math.max(highest, old, now);
+    const last = rows.at(-1)!;
+    if (view.truncated && n === view.hunks.length - 1 && last.kind !== 'hunk') last.partial = true;
     if (sides === 1) pairUp(rows as LineRow[], start);
   });
   return { rows, hunks, columns, digits: String(highest).length, added: count.add, removed: count.del };
@@ -214,6 +219,6 @@ export function partsOf(row: LineRow, tokens: readonly Token[] = []): Part[] {
     if (last?.look === look) last.text += text.slice(start, end);
     else parts.push({ text: text.slice(start, end), look });
   }
-  if (cut) parts.push({ text: ` … altri ${row.text.length - MAX_LINE} caratteri`, look: 'cut' });
+  if (cut) parts.push({ text: row.partial ? ' … la riga continua' : ` … altri ${row.text.length - MAX_LINE} caratteri`, look: 'cut' });
   return parts;
 }

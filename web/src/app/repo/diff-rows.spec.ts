@@ -17,6 +17,13 @@ describe('righe di un diff', () => {
     expect([hunks, digits]).toEqual([[0, 6], 3]);
   });
 
+  it.each([['a capo di Unicode', 'class A\u2028 -7 +9 {'], ['separatore di paragrafo', 'f\u2029()  -9 +3'], ['ritorno a capo', 'lone\rcr -5 +7'], ['caratteri di controllo', '\x1b[31m -1 +2\x85']])(
+    'un contesto con %s non cambia i numeri di riga', (_, context) => {
+      const { rows } = diffRows(view([`@@ -41,2 +52,2 @@ ${context}`, ' a', '+b']));
+      expect(rows[0]).toEqual({ kind: 'hunk', hunk: 0, range: '@@ -41,2 +52,2 @@', context });
+      expect(rows.slice(1).map((r) => r.kind !== 'hunk' && [r.old, r.now])).toEqual([[41, 52], [null, 53]]);
+    });
+
   it('un conflitto ha due colonne di segni e nessun numero di prima inventato', () => {
     const conflict = view(['@@@ -1,3 -1,3 +1,7 @@@', '  uguale', '++<<<<<<< HEAD', ' +loro', '- nostra', '++>>>>>>> altro']);
     const rows = lines(conflict);
@@ -96,6 +103,34 @@ describe('colori della sintassi', () => {
     expect(found).toEqual([['comment: * return il valore'], ['comment: */'], ['keyword:return', 'value:1']]);
   });
 
+  it.each([
+    ['A.java', '/*', '*/'], ['a.css', '/*', '*/'], ['a.sql', '/*', '*/'], ['a.html', '<!--', '-->'], ['a.ts', '/*', '*/'],
+  ])('%s: un commento lunghissimo resta un commento fino a dove si chiude, anche se comincia in fondo a una fetta', async (path, open, close) => {
+    for (const before of [0, 140, 149, 150, 151]) {
+      const text = [...Array.from({ length: before }, () => 'x'), open, ...Array.from({ length: 900 }, (_, n) => `class riga ${n} "a" 12`), close, '12'];
+      const { found } = await tokens(path, view(['@@ -0,0 +1 @@', ...text.map((l) => `+${l}`)]));
+      expect(found.slice(before, before + 902).findIndex((t) => t.length !== 1 || !t[0]!.startsWith('comment:')), `${before} righe prima`).toBe(-1);
+      expect(found.at(-1)!.some((t) => t.startsWith('comment:'))).toBe(false);
+    }
+  });
+
+  it('un percorso con /** o un apice rovescio in un commento non aprono nulla', async () => {
+    const { found } = await tokens('a.ts', view(['@@ -0,0 +1 @@', ...["const a = 'src/**/*.ts';", '// un ` solo', ...Array.from({ length: 400 }, () => 'return 1;')].map((l) => `+${l}`)]));
+    expect(found.slice(2).every((t) => t.join() === 'keyword:return,value:1')).toBe(true);
+  });
+
+  it('Prism non riceve mai molto testo in una volta, perché non si può interrompere', async () => {
+    const prism = (await import('./syntax/prism')).default;
+    const sizes: number[] = [];
+    const { tokenize } = prism;
+    const spy = vi.spyOn(prism, 'tokenize').mockImplementation((text, grammar) => { sizes.push(text.length); return tokenize(text, grammar); });
+    const big = (line: string, count: number) => view([`@@ -0,0 +1,${count} @@`, ...Array.from({ length: count }, () => `+${line}`)]);
+    for (const [path, v] of [['a.yml', big('a'.repeat(990), 280)], ['a.properties', big(' '.repeat(990), 280)], ['a.ts', view(['@@ -0,0 +1 @@', '+const x = `', ...Array.from({ length: 7000 }, (_, n) => `+  foo(${n}, "a b c", bar);`)])]] as const) await tokens(path, v);
+    spy.mockRestore();
+    expect(sizes.length).toBeGreaterThan(20);
+    expect(Math.max(...sizes)).toBeLessThan(20_000);
+  });
+
   it('un commento a cavallo di due fette resta un commento', async () => {
     const comment = ['/*', ...Array.from({ length: 400 }, () => 'return 1;'), '*/', 'return 2;'];
     const { found } = await tokens('A.java', view(['@@ -0,0 +1,403 @@', ...comment.map((l) => `+${l}`)]));
@@ -103,11 +138,15 @@ describe('colori della sintassi', () => {
     expect(found.at(-1)).toEqual(['keyword:return', 'value:2']);
   });
 
-  it('le righe lunghissime e i diff enormi restano senza colori', async () => {
+  it('le righe lunghissime restano senza colori, e un file che costa troppo si ferma a metà', async () => {
     const long = await tokens('a.js', view(['@@ -0,0 +1,2 @@', `+return ${'x'.repeat(2000)}`, '+return 1']));
     expect(long.found.map((t) => t.length)).toEqual([0, 2]);
-    const huge = await tokens('a.js', view(['@@ -0,0 +1,500 @@', ...Array.from({ length: 500 }, () => `+return ${'x'.repeat(900)}`)]));
-    expect([huge.done, huge.found.some((t) => t.length)]).toEqual([false, false]);
+    // Ogni chiamata a Prism sembra costare mezzo secondo.
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 500));
+    const slow = await tokens('a.js', view(['@@ -0,0 +1,2000 @@', ...Array.from({ length: 2000 }, () => `+return ${'x'.repeat(50)}`)]));
+    clock.mockRestore();
+    expect([slow.done, slow.found[0]!.length > 0, slow.found.at(-1)]).toEqual([false, true, []]);
   });
 
   it('se nel frattempo si è passati ad altro si ferma', async () => {

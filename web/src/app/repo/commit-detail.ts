@@ -8,6 +8,7 @@ import { SearchField } from '../ui/search-field';
 import type { Signature } from '../../../../shared/api';
 import { exactDate } from './dates';
 import { FileList } from './file-list';
+import { noFiles } from './files';
 import { labelsOf, type LabelKind } from './labels';
 import { personOf } from './people';
 import type { RepoView } from './repo-view';
@@ -29,7 +30,7 @@ const ICONS: Record<LabelKind, 'branch' | 'cloud' | 'tag' | 'commit'> = { head: 
         @if (it.body) { <p class="body">{{ it.body }}</p> }
         @if (it.labels.length) {
           <div class="labels">
-            @for (label of it.labels; track $index) { <span class="ref" [class]="label.kind" [appHint]="label.about"><app-icon class="small" [name]="icons[label.kind]" />@if (label.remotes.length) { <app-icon class="small" name="cloud" /> }<span>{{ label.text }}</span></span> }
+            @for (label of it.labels; track $index) { <span class="ref" [class]="label.kind" [appHint]="label.about"><app-icon class="small" [name]="icons[label.kind]" />@if (label.remotes.length) { <app-icon class="small" name="cloud" /> }<span>{{ label.full }}</span></span> }
           </div>
         }
         @for (one of it.people; track $index) {
@@ -42,18 +43,20 @@ const ICONS: Record<LabelKind, 'branch' | 'cloud' | 'tag' | 'commit'> = { head: 
           <div><dt>Commit</dt><dd class="mono"><span class="hash" [appHint]="it.sha">{{ it.sha }}</span><app-copy [text]="it.sha" label="Copia l’hash del commit" /></dd></div>
           <div><dt>{{ it.parents.length === 1 ? 'Genitore' : 'Genitori' }}</dt><dd>
             @for (parent of it.parents; track $index) { <button type="button" class="parent mono" [attr.aria-label]="'Vai al commit ' + parent" [appHint]="'Vai al commit\\n' + parent" (click)="reach.emit(parent)">{{ parent.slice(0, 8) }}</button> }
-            @empty { <span class="muted">{{ view().log.shallow() ? 'Non sono in questo clone parziale' : 'Nessuno: è il primo commit' }}</span> }
+            @empty { <span class="muted">{{ view().log.shallow() ? 'Nessuno qui: il clone è parziale' : 'Nessuno: è il primo commit' }}</span> }
           </dd></div>
         </dl>
         @if (it.parents.length > 1) { <p class="note"><app-icon name="worktree" /><span>Unisce {{ it.parents.length }} commit. File e differenze sono rispetto al primo genitore, <span class="mono">{{ it.parents[0]!.slice(0, 8) }}</span>.</span></p> }
       </div>
-      <div class="title">
-        <h2>File<span class="muted">{{ it.files }}</span></h2>
-        @if (it.added !== null) { <span class="count" [attr.aria-label]="it.counts" role="img">@if (it.added) { <span class="added">+{{ it.added }}</span> } @if (it.removed) { <span class="removed">−{{ it.removed }}</span> }</span> }
-      </div>
-      @if (view().files().length > many) { <app-search-field label="Filtra i file del commit" placeholder="Filtra i file" [value]="query()" (valueChange)="query.set($event)" /> }
-      @if (files().length) { <app-file-list [files]="files()" label="File del commit" [chosen]="view().file()?.key ?? null" (choose)="view().choose($event)" /> }
-      @else { <p class="none muted" role="status">{{ view().files().length ? 'Nessun file corrisponde al filtro.' : 'Questo commit non cambia nessun file.' }}</p> }
+      @if (it.files; as all) {
+        <div class="title">
+          <h2>File<span class="muted">{{ all.count }}</span></h2>
+          @if (all.counted) { <span class="count" [attr.aria-label]="all.about" role="img">@if (all.added) { <span class="added">+{{ all.added }}</span> } @if (all.removed) { <span class="removed">−{{ all.removed }}</span> }</span> }
+        </div>
+        @if (all.count > many) { <app-search-field label="Filtra i file del commit" placeholder="Filtra i file" [value]="query()" (valueChange)="query.set($event)" /> }
+        @if (files().length) { <app-file-list [files]="files()" label="File del commit" [chosen]="view().file()?.key ?? null" (choose)="view().choose($event)" /> }
+        @else { <p class="none muted" role="status">{{ all.count ? 'Nessun file corrisponde al filtro.' : all.nothing }}</p> }
+      } @else { <p class="unseen" role="status">Lettura dei file del commit…</p> }
     } @else if (view().detail.error(); as why) {
       <app-empty class="compact" icon="warn" heading="Il commit non si riesce a leggere" role="alert"><p>{{ why }}</p><button type="button" class="button small again" (click)="view().retryDetail()"><app-icon name="reload" />Riprova</button></app-empty>
     } @else if (view().detail.busy()) {
@@ -112,10 +115,17 @@ export class CommitDetail {
   protected readonly many = MANY;
   protected readonly query = signal('');
 
+  /** Ciò che si sa del commit scelto: finché i dettagli non arrivano, quello che dice il grafo. */
   protected readonly about = computed(() => {
-    const detail = this.view().detail.value();
-    if (!detail) return null;
-    const { sha, parents, refs, author, committer, files } = detail;
+    const view = this.view();
+    const [detail, row] = [view.shown(), view.row()];
+    const labels = labelsOf(view.refs(), this.branch());
+    if (!detail) {
+      if (!row || view.detail.error() !== null) return null;
+      const author = { what: exactDate(row.date), name: row.author, email: '', person: personOf(row.author) };
+      return { sha: row.sha, parents: row.parents, subject: row.subject || 'Senza messaggio', body: '', labels, people: [author], below: 0, files: null };
+    }
+    const { sha, parents, author, committer, files } = detail;
     const [subject = '', ...rest] = detail.body.split('\n');
     const person = (what: string, who: Signature) => ({ what, name: who.name, email: who.email, person: personOf(who.name) });
     const same = author.name === committer.name && author.email === committer.email;
@@ -124,13 +134,12 @@ export class CommitDetail {
     const people = same ? [person(written === recorded ? written : `Scritto ${written}, registrato ${recorded}`, author)]
       : [person(`Scritto ${written}`, author), person(`Registrato ${recorded}`, committer)];
     const sum = (side: 'added' | 'removed') => files.reduce((total, f) => total + (f[side] ?? 0), 0);
-    const counted = files.some((f) => f.added !== null);
     const [added, removed] = [sum('added'), sum('removed')];
     return {
-      sha, parents, subject: subject || 'Senza messaggio', body: rest.join('\n').trim(), labels: labelsOf(refs, this.branch()), people,
+      sha, parents, subject: subject || 'Senza messaggio', body: rest.join('\n').trim(), labels, people,
       // Posto per il titolo, il filtro e qualche file anche sotto un messaggio molto lungo.
       below: 52 + (files.length > MANY ? 36 : 0) + Math.min(ROOM, Math.max(1, files.length)) * 29,
-      files: files.length, added: counted ? added : null, removed, counts: `${plural(added, 'riga aggiunta', 'righe aggiunte')}, ${plural(removed, 'tolta', 'tolte')}`,
+      files: { count: files.length, counted: files.some((f) => f.added !== null), added, removed, about: `${plural(added, 'riga aggiunta', 'righe aggiunte')}, ${plural(removed, 'tolta', 'tolte')}`, nothing: noFiles(parents.length) },
     };
   });
   protected readonly files = computed(() => {

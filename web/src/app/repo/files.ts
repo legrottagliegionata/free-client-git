@@ -48,3 +48,6 @@ export function splitPath(path: string): { name: string; folder: string } {
 }
 /** La cartella in poco spazio: solo l'ultima, con i puntini se ce ne sono altre sopra. */
 export const shortFolder = (folder: string): string => (folder.includes('/') ? `…/${folder.slice(folder.lastIndexOf('/') + 1)}` : folder);
+
+/** Perché un commit non ha file: un merge può averne cambiati rispetto agli altri genitori. */
+export const noFiles = (parents: number): string => (parents > 1 ? 'Rispetto al primo genitore questo merge non cambia nessun file.' : 'Questo commit non cambia nessun file.');

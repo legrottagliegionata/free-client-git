@@ -1,6 +1,8 @@
+import { shortBranch } from '../core/repos';
+
 export type LabelKind = 'head' | 'branch' | 'remote' | 'tag';
-/** Etichetta di un commit. remotes: branch remoti con lo stesso nome fermi sullo stesso commit, che non ne hanno una propria. */
-export interface Label { kind: LabelKind; text: string; current: boolean; remotes: readonly string[]; about: string }
+/** Etichetta di un commit. text: nome accorciato; quello intero è in about, e in full. remotes: branch remoti con lo stesso nome fermi sullo stesso commit, che non ne hanno una propria. */
+export interface Label { kind: LabelKind; text: string; full: string; current: boolean; remotes: readonly string[]; about: string }
 
 const HEADS = 'refs/heads/';
 const REMOTES = 'refs/remotes/';
@@ -8,6 +10,12 @@ const TAGS = 'refs/tags/';
 
 /** Nome di un branch o di un tag senza il percorso dei riferimenti: di uno remoto resta anche il remoto. */
 export const refName = (ref: string): string => ref.replace(/^refs\/(?:heads|remotes|tags)\//, '');
+/** Nome di un branch remoto come sta in un'etichetta: la nuvola dice già che è remoto, quindi il suo nome serve solo se non è quello solito. */
+function remoteName(ref: string): string {
+  const [remote] = refName(ref).split('/', 1);
+  const name = shortBranch(branchName(ref));
+  return remote === 'origin' ? name : `${remote}/${name}`;
+}
 /** Nome di un branch remoto senza il remoto. */
 export const branchName = (ref: string): string => (ref.startsWith(REMOTES) ? ref.slice(REMOTES.length).replace(/^[^/]*\//, '') : refName(ref));
 
@@ -18,14 +26,14 @@ export function labelsOf(refs: readonly string[], branch: string | null): Label[
   const remotes = refs.filter((r) => r.startsWith(REMOTES) && !r.endsWith('/HEAD'));
   const locals = refs.filter((r) => r.startsWith(HEADS)).map(refName);
   const labels: Label[] = [];
-  if (refs.includes('HEAD') && branch === null) labels.push({ kind: 'head', text: 'HEAD', current: true, remotes: [], about: 'HEAD staccato: nessun branch attivo' });
+  if (refs.includes('HEAD') && branch === null) labels.push({ kind: 'head', text: 'HEAD', full: 'HEAD', current: true, remotes: [], about: 'HEAD staccato: nessun branch attivo' });
   for (const name of locals.toSorted((a, b) => Number(b === branch) - Number(a === branch))) {
     const same = remotes.filter((r) => branchName(r) === name).map(refName);
     const about = [`${name === branch ? 'Branch attivo' : 'Branch locale'} ${name}`, ...same.map((r) => `Anche sul remoto: ${r}`)].join('\n');
-    labels.push({ kind: 'branch', text: name, current: name === branch, remotes: same, about });
+    labels.push({ kind: 'branch', text: shortBranch(name), full: name, current: name === branch, remotes: same, about });
   }
-  for (const ref of remotes) if (!locals.includes(branchName(ref))) labels.push({ kind: 'remote', text: refName(ref), current: false, remotes: [], about: `Branch remoto ${refName(ref)}` });
-  for (const ref of refs) if (ref.startsWith(TAGS)) labels.push({ kind: 'tag', text: refName(ref), current: false, remotes: [], about: `Tag ${refName(ref)}` });
+  for (const ref of remotes) if (!locals.includes(branchName(ref))) labels.push({ kind: 'remote', text: remoteName(ref), full: refName(ref), current: false, remotes: [], about: `Branch remoto ${refName(ref)}` });
+  for (const ref of refs) if (ref.startsWith(TAGS)) labels.push({ kind: 'tag', text: refName(ref), full: refName(ref), current: false, remotes: [], about: `Tag ${refName(ref)}` });
   return labels;
 }
 

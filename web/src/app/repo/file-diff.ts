@@ -6,7 +6,7 @@ import { Icon } from '../ui/icon';
 import { diffRows } from './diff-rows';
 import { DiffView } from './diff-view';
 import { FileLetter } from './file-letter';
-import { splitPath } from './files';
+import { noFiles, splitPath } from './files';
 import type { RepoView } from './repo-view';
 
 /** Riquadro in basso: il file scelto e le sue differenze. */
@@ -23,16 +23,21 @@ import type { RepoView } from './repo-view';
         <span class="grow"></span>
         @if (count(); as n) { <span class="count" role="img" [attr.aria-label]="n.about">@if (n.added) { <span class="added">+{{ n.added }}</span> } @if (n.removed) { <span class="removed">−{{ n.removed }}</span> }</span> }
       </header>
+      @if (view().diff.stale(); as why) {
+        <p class="notice" role="alert"><app-icon name="warn" /><span>Le differenze non sono aggiornate. {{ why }}</span><button type="button" class="button small" (click)="view().readDiff(true)"><app-icon name="reload" />Riprova</button></p>
+      }
       @if (view().diff.value(); as diff) {
-        <app-diff-view [diff]="diff" [path]="it.path" [subject]="it.subject" [hunkAction]="hunkAction()" (hunk)="hunk.emit($event)" [attr.aria-busy]="view().diff.busy() || null" />
+        <app-diff-view [diff]="diff.view" [path]="it.path" [subject]="it.subject" [hunkAction]="hunkAction()" [busy]="busy() || !view().diffReady()" (hunk)="hunk.emit($event)" [attr.aria-busy]="view().diff.busy() || null" />
       } @else if (view().diff.error(); as why) {
         <app-empty class="compact" icon="warn" heading="Le differenze non si riescono a leggere" role="alert"><p>{{ why }}</p><button type="button" class="button small again" (click)="view().readDiff()"><app-icon name="reload" />Riprova</button></app-empty>
       } @else {
         <p class="unseen" role="status">Lettura delle differenze…</p>
         <div class="waiting" aria-hidden="true">@for (width of bones; track $index) { <span class="bone" [style.width.%]="width"></span> }</div>
       }
-    } @else if (view().detail.value()) {
-      <app-empty class="compact" icon="file" heading="Nessun file"><p>Questo commit non cambia nessun file.</p></app-empty>
+    } @else if (view().shown()) {
+      <app-empty class="compact" icon="file" heading="Nessun file"><p>{{ nothing() }}</p></app-empty>
+    } @else if (view().detail.busy()) {
+      <div class="waiting" aria-hidden="true">@for (width of bones; track $index) { <span class="bone" [style.width.%]="width"></span> }</div>
     }
   `,
   styles: `
@@ -43,7 +48,11 @@ import type { RepoView } from './repo-view';
     .count { display: flex; flex: none; gap: 6px; font-weight: 620; font-variant-numeric: tabular-nums; }
     .added { color: var(--up); }
     .removed { color: var(--bad); }
-    .waiting { display: grid; gap: 11px; padding: 14px; }
+    .notice { display: flex; flex: none; align-items: center; gap: 8px; min-height: 34px; padding: 4px 10px 4px 14px; border-bottom: 1px solid var(--line); background: var(--bad-bg); color: var(--bad); font-size: 12px; }
+    .notice span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    /* Compare solo se l'attesa si nota. */
+    .waiting { display: grid; gap: 11px; padding: 14px; animation: late 150ms step-end; }
+    @keyframes late { from { opacity: 0; } }
     .again { margin-top: 8px; }
     app-empty { flex: 1; }
   `,
@@ -51,17 +60,21 @@ import type { RepoView } from './repo-view';
 export class FileDiff {
   readonly view = input.required<RepoView>();
   readonly hunkAction = input<string | null>(null);
+  /** Un'operazione è in corso: i blocchi si guardano ma non si usano. Vale anche mentre ciò che si vede non è aggiornato. */
+  readonly busy = input(false);
   readonly hunk = output<number>();
   protected readonly bones = [42, 61, 35, 70, 52];
+  protected readonly nothing = computed(() => noFiles(this.view().shown()?.parents.length ?? 0));
 
+  /** Il file di cui si vedono le differenze; quello scelto, finché le sue non arrivano. */
   protected readonly file = computed(() => {
-    const file = this.view().file();
+    const file = this.view().diff.value()?.file ?? this.view().file();
     if (!file) return null;
     const from = 'sha' in file.source ? file.source.sha : String(file.source.staged);
     return { ...file, ...splitPath(file.path), subject: `${from} ${file.path}`, hint: [file.path, file.word].join('\n') };
   });
   protected readonly count = computed(() => {
-    const diff = this.view().diff.value();
+    const diff = this.view().diff.value()?.view;
     if (!diff || !diff.hunks.length || diff.truncated) return null;
     const { added, removed } = diffRows(diff);
     return { added, removed, about: `${plural(added, 'riga aggiunta', 'righe aggiunte')}, ${plural(removed, 'tolta', 'tolte')}` };
