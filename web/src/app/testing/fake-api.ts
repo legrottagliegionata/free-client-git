@@ -21,7 +21,7 @@ export function repo(name: string, over: Partial<RepoInfo> = {}): RepoInfo {
 export function status(id: string, over: Partial<RepoStatus> = {}): RepoStatus {
   return {
     id, head: 'a'.repeat(40), branch: 'develop', upstream: 'origin/develop', ahead: 0, behind: 0, otherAhead: 0, files: [], stash: 0,
-    pending: null, lastFetch: null, hasRemote: true, integration: 'refs/remotes/origin/develop', ...over,
+    pending: null, lastFetch: null, hasRemote: true, remote: 'origin', integration: 'refs/remotes/origin/develop', ...over,
   };
 }
 

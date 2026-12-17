@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ErrorCode, Operation, Replaced, Workspace } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
-import { configValues, currentRef, moveHead, remoteNames, requireIdle, SHA, shaOf } from './branch-ops';
+import { configValues, currentRef, defaultRemote, moveHead, remoteNames, requireIdle, SHA, shaOf } from './branch-ops';
 import { HEADS, integrationRef, isProtected, REMOTES, sentUpstream, shortName, type RefRow } from './branches';
 import { headOf, invalid, lines, lockFailure, shortHash, words } from './commit';
 import { lastFetch, noteFetch } from './last-fetch';
@@ -172,8 +172,8 @@ async function pushTarget(path: string, row: RefRow, tracked: { remote: string; 
   }
   const remotes = await remoteNames(path);
   if (remotes.length === 0) throw new GitError('noRemote', 'Il repository non ha un remoto a cui inviare il branch');
-  const remote = remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0]! : null;
-  if (remote === null) return invalid(`Ci sono più remoti (${remotes.join(', ')}) e nessuno si chiama origin: imposta il branch remoto da seguire, poi riprova`);
+  const remote = defaultRemote(remotes);
+  if (remote === undefined) return invalid(`Ci sono più remoti (${remotes.join(', ')}) e nessuno si chiama origin: imposta il branch remoto da seguire, poi riprova`);
   return { remote, branch: own, follow: true };
 }
 

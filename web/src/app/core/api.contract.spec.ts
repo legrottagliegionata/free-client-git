@@ -5,6 +5,7 @@ import type { GroupLine, GroupResult, JobLine, ServerEvent, Workspace } from '..
 import { startServer } from '../../../../server/http/server';
 import { cleanupFixtures, makeRepo, type TestRepo } from '../../../../test/fixtures';
 import { FakeApi, groupRow, repo as fakeRepo, workspace } from '../testing/fake-api';
+import { pushState } from '../repo/push-state';
 import { Api, ApiError } from './api';
 
 type Server = Awaited<ReturnType<typeof startServer>>;
@@ -101,6 +102,27 @@ describe('Api con il server vero', () => {
     expect(await api.jobs('w1')).toEqual([expect.objectContaining({ kind: 'commit', outcome: expect.objectContaining({ ok: true }) })]);
     expect(await api.cancel('nessuno')).toEqual({ cancelled: false });
   });
+
+  it('un branch mai inviato si pubblica dove dice il pulsante, anche se il remoto non si chiama origin', async () => {
+    const other = await makeRepo({ remote: true, branch: 'develop' });
+    other.git('remote', 'rename', 'origin', 'azienda');
+    other.git('switch', '-c', 'feature/S3-5');
+    const sha = other.commit('S3-5 prova');
+    const mine = workspace('w5', { roots: [], extra: [other.path] });
+    await api.saveWorkspaces([ws, mine]);
+    const id = (await api.repos('w5'))[0]!.id;
+    const button = async () => pushState((await collect(api.status('w5', [id])))[0]!, (await api.branches('w5', id)).find((b) => b.ref === 'refs/heads/feature/S3-5'), null);
+    const push = await button();
+    expect(push).toMatchObject({ kind: 'publish', why: null, destination: 'azienda/feature/S3-5' });
+    const end = (await collect<JobLine>(api.run('w5', id, { op: 'push', ref: 'refs/heads/feature/S3-5', sha, destination: push.destination! }))).at(-1);
+    expect(end).toMatchObject({ ok: true });
+    expect(other.git('--git-dir', other.remote!, 'rev-parse', 'refs/heads/feature/S3-5').trim()).toBe(sha);
+    // Con più remoti e nessuno che si chiama origin il server non sceglie: il pulsante lo dice prima.
+    other.git('branch', '--unset-upstream');
+    other.git('remote', 'add', 'secondo', other.remote!);
+    expect((await button()).why).toContain('più remoti');
+    await api.saveWorkspaces([ws]);
+  }, 20_000);
 
   it('azioni di gruppo: anteprima ed esecuzione', async () => {
     const id = await idOf(jdbc);

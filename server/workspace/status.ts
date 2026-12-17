@@ -1,10 +1,11 @@
 import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RepoId, RepoInfo, RepoStatus, Workspace } from '../../shared/api';
+import { defaultRemote, remoteNames } from '../git/branch-ops';
 import { completeStatus, HEADS, integrationChoices, integrationFrom, pushStates, REMOTES, type RefRow } from '../git/branches';
 import { lastFetch } from '../git/last-fetch';
 import { parallel } from '../git/queue';
-import { countStash, hasRemotes, mergeMessage, pendingOperation, readFiles, readRefs, STASH, type Files } from '../git/read';
+import { countStash, mergeMessage, pendingOperation, readFiles, readRefs, STASH, type Files } from '../git/read';
 import { repoPaths } from './discover';
 import { Memory } from './memory';
 
@@ -17,22 +18,22 @@ export class StatusMemory extends Memory<{ turn: number; path: string; gitDir: s
 interface Family {
   refs: ReadonlyMap<string, RefRow>;
   stash: number;
-  hasRemote: boolean;
+  remotes: readonly string[];
   lastFetch: number | null;
   /** Dipende dalla scelta dell'utente, che può valere per un worktree solo. */
   integration(choices: readonly string[]): Promise<{ ref: string | null; states: Awaited<ReturnType<typeof pushStates>> }>;
 }
 
 async function readFamily(path: string, commonDir: string): Promise<Family> {
-  const [rows, hasRemote, linked] = await Promise.all([
-    readRefs(path, [STASH]), hasRemotes(path), readdir(join(commonDir, 'worktrees')).catch(() => []),
+  const [rows, remotes, linked] = await Promise.all([
+    readRefs(path, [STASH]), remoteNames(path), readdir(join(commonDir, 'worktrees')).catch(() => []),
   ]);
   // Il fetch lascia la sua data nella cartella git in cui è stato eseguito.
   let fetched = await lastFetch({ gitDir: commonDir, commonDir });
   for (const name of linked) fetched = await lastFetch({ gitDir: join(commonDir, 'worktrees', name), commonDir });
   const integrations = new Map<string, ReturnType<Family['integration']>>();
   return {
-    refs: new Map(rows.map((row) => [row.ref, row])), hasRemote, lastFetch: fetched,
+    refs: new Map(rows.map((row) => [row.ref, row])), remotes, lastFetch: fetched,
     stash: rows.some((row) => row.ref === STASH) ? await countStash(path) : 0,
     integration(choices) {
       const key = JSON.stringify(choices);
@@ -88,11 +89,12 @@ export async function readStatuses(
     const { files, gitDir, commonDir } = kept;
     const [{ ref, states }, pending] = await Promise.all([integrationChoices(path, commonDir, ws).then(family.integration), pendingOperation(gitDir)]);
     const row = rowOf(files, family);
+    const remote = defaultRemote(family.remotes);
     const message = pending === 'merge' ? await mergeMessage(gitDir) : undefined;
     return completeStatus({
       id, head: files.head, branch: files.branch, files: files.files, ...(files.staged === undefined ? {} : { staged: files.staged }), ...(message === undefined ? {} : { message }),
       ...(row ? { upstream: row.upstream && shortUpstream(row.upstream), ahead: row.ahead, behind: row.behind } : { upstream: files.upstream, ahead: 0, behind: 0 }),
-      stash: family.stash, pending, lastFetch: family.lastFetch, hasRemote: family.hasRemote, otherAhead: 0, integration: null,
+      stash: family.stash, pending, lastFetch: family.lastFetch, hasRemote: family.remotes.length > 0, ...(remote === undefined ? {} : { remote }), otherAhead: 0, integration: null,
     }, states, ref);
   }
 

@@ -9,6 +9,8 @@ import type { Context } from './write';
 export const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 export const remoteNames = async (path: string) => lines(await git(path, ['remote']));
+/** A quale remoto va un branch che non ne segue nessuno: origin, o l'unico che c'è. */
+export const defaultRemote = (remotes: readonly string[]): string | undefined => (remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0] : undefined);
 
 /** Riferimento del branch corrente, anche senza commit; null con HEAD staccato. */
 export async function currentRef(path: string): Promise<string | null> {

@@ -34,7 +34,7 @@ export const NEW_BRANCH_DIALOG = { panelClass: 'dialog', backdropClass: 'shade',
       @if (old(); as text) {
         <p class="aside"><app-icon name="wait" /><span>{{ text }} <button type="button" class="link" [disabled]="busy()" (click)="fetch()">{{ fetching() ? 'Fetch in corso…' : 'Fai fetch adesso' }}</button></span></p>
       }
-      @if (view.changes().unstaged.length + view.changes().staged.length) { <p class="aside"><app-icon name="edit" /><span>Le modifiche in corso ti seguono nel branch nuovo.</span></p> }
+      @if (view.changes().unstaged.length + view.changes().staged.length) { <p class="aside"><app-icon name="edit" /><span>Le modifiche in corso ti seguono nel branch nuovo; se git non può portarle, non cambia nulla.</span></p> }
       @if (failed(); as run) { <app-job-output [run]="run" [plain]="true" /> }
     </form>
     <footer class="dialog-foot">

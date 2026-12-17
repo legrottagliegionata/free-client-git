@@ -514,7 +514,7 @@ describe('lavorare nella tab di un repository', () => {
         expect(asked()).toEqual([{ op: 'forcePush', ref: REF, sha: sha(5), remoteSha: sha(9), destination: 'origin/feature/x' }]);
       });
 
-      it('se integrated è false avvisa che sono di altri, con i nomi, e chiede di confermarlo a parte', async () => {
+      it('il dialogo elenca i commit sostituiti e, se integrated è false, avvisa che sono di altri', async () => {
         amended({ integrated: false, commits: [commit(9, { author: 'Marco Riva' }), commit(8, { author: 'Sara Conti' }), commit(7, { author: 'Marco Riva' })], total: { added: 1, replaced: 3 } });
         await open();
         // Da qui il push normale non può riuscire: si spiega, e il push forzato si sceglie apposta.
@@ -524,7 +524,8 @@ describe('lavorare nella tab di un repository', () => {
         expect(textOf(page.all('.left [role=alert]')[0])).toContain('non sono mai passati da qui');
         await page.click(page.byText('.left button', 'Push forzato…'));
         await page.settle();
-        expect(textOf(dialog())).toMatch(/Marco Riva e Sara Conti|Marco Riva, Sara Conti/);
+        expect(textOf(dialog())).toMatch(/non sono mai passati dal tuo branch: sono di Marco Riva e Sara Conti/);
+        for (const subject of ['commit 9', 'commit 8', 'commit 7']) expect(textOf(dialog())).toContain(subject);
         const confirm = page.byText('[role=dialog] button', 'Sostituisci 3 commit') as HTMLButtonElement;
         expect(confirm.disabled).toBe(true);
         await page.click(dialog().querySelector('input')!);

@@ -20,6 +20,7 @@ export interface RepoStatus {
   upstream: string | null; ahead: number; behind: number; otherAhead: number;
   files: FileChange[]; stash: number; pending: Pending; lastFetch: number | null; hasRemote: boolean;
   integration: string | null;
+  remote?: string;                               // dove va un branch mai inviato; assente se non ci sono remoti, o se sono più d'uno e non si sa quale
   staged?: string;                               // impronta di ciò che è in stage; assente se non c'è nulla
   message?: string;                              // di un merge in sospeso: il messaggio che git ha preparato
 }

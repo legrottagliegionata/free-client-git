@@ -66,8 +66,6 @@ export async function readFiles(path: string): Promise<Files> {
   return parseStatus(await git(path, ['-c', 'status.renames=true', '-c', `diff.orderFile=${NULL_DEVICE}`, 'status', '--porcelain=v2', '--branch', '--untracked-files=all', '-z']));
 }
 
-export async function hasRemotes(path: string): Promise<boolean> { return (await git(path, ['remote'])).trim() !== ''; }
-
 export const STASH = 'refs/stash';
 /** Quante modifiche ci sono nello stash, che un repository ha in comune con i suoi worktree. */
 export async function countStash(path: string): Promise<number> { return Number(await git(path, ['rev-list', '--walk-reflogs', '--count', STASH, '--'])); }

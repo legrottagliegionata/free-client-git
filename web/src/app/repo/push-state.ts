@@ -36,10 +36,11 @@ export function pushState(status: RepoStatus, info: BranchInfo | undefined, repl
   if (state.why !== null || branch === null) return { ...state, count: branch === null ? 0 : ahead };
   // Che cosa segue davvero il branch lo dicono i branch, che arrivano un momento dopo lo stato.
   if (!info) return { ...state, why: 'Lettura del branch in corso' };
-  const own = `origin/${branch}`;
   if (info.upstream === null || info.gone) {
-    const destination = info.upstream === null ? own : refName(info.upstream);
-    return { ...state, kind: 'publish', label: 'Pubblica', count: 0, destination, shielded: isShielded(shortRef(`refs/remotes/${destination}`), integration), recreates: info.gone };
+    // Il remoto lo sceglie il server, con la regola del push vero.
+    const destination = info.upstream !== null ? refName(info.upstream) : status.remote === undefined ? null : `${status.remote}/${branch}`;
+    if (destination === null) return { ...state, kind: 'publish', label: 'Pubblica', count: 0, why: 'Ci sono più remoti e nessuno si chiama origin: scegli dal terminale quale seguire, con git branch --set-upstream-to' };
+    return { ...state, kind: 'publish', label: 'Pubblica', count: 0, destination, shielded: isShielded(info.upstream === null ? branch : shortRef(info.upstream), integration), recreates: info.gone };
   }
   const destination = refName(info.upstream);
   const target = shortRef(info.upstream);
