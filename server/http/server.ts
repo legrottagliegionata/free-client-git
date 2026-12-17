@@ -8,7 +8,7 @@ import { GitError } from '../git/run';
 import { createPresence } from '../lifetime';
 import { ConfigError } from '../workspace/config';
 import { allowedHosts, createAuth, loadToken, originAllowed } from './auth';
-import { createRoutes, HttpError, type Call, type Route, type Stream } from './routes';
+import { createRoutes, HttpError, type Call, type InstanceOptions, type Route, type Stream } from './routes';
 
 const TOKEN_HEADER = 'x-gitworkspaces-token';
 const DEFAULT_BODY = 1024 * 1024;
@@ -40,10 +40,8 @@ const TYPES: Record<string, string> = {
 export interface ServerOptions {
   port: number;
   webDir: string;
-  /** Segreto con cui un altro avvio di GitWorkspaces può chiedere una finestra nuova. */
-  secret?: string;
-  /** Un altro avvio sta per aprire una finestra. */
-  opened?(): void;
+  /** Come rispondere a un altro avvio di GitWorkspaces; senza, nessuno può farsi riconoscere. */
+  instance?: InstanceOptions;
   /** Finestra di sistema per scegliere una cartella: senza, l'interfaccia non mostra il pulsante. */
   chooser?: FolderChooser;
 }
@@ -133,7 +131,7 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
   const closeEventClients = () => { for (const c of clients) c.end(); clients.clear(); };
   const presence = createPresence();
   const { routes, jobs, close: closeRoutes } = createRoutes({
-    auth, emit, presence, closeEventClients, secret: o.secret, opened: o.opened, chooser: o.chooser,
+    auth, emit, presence, closeEventClients, instance: o.instance, chooser: o.chooser,
     addEventClient(stream) {
       clients.add(stream);
       stream.write({ type: 'alive' });
@@ -195,6 +193,7 @@ export async function startServer(o: ServerOptions): Promise<RunningServer> {
     const call: Call = {
       query: url.searchParams, body,
       stream() { streamed = true; return startStream(res); },
+      afterReply(listener) { res.once('close', listener); },
     };
     const result = await route.handler(call);
     if (!streamed) sendJson(res, 200, result);

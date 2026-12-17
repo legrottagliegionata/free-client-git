@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 rmSync(join(root, 'dist'), { recursive: true, force: true });
 
 await build({
@@ -16,6 +18,8 @@ await build({
   format: 'esm',
   platform: 'node',
   target: 'node22',
+  // Due build della stessa versione sono diverse: un server attivo si sostituisce quando cambia il programma su disco.
+  define: { BUILD_ID: JSON.stringify(`${version}+${randomBytes(6).toString('hex')}`) },
 });
 
 chmodSync(join(root, 'dist', 'cli.js'), 0o755);

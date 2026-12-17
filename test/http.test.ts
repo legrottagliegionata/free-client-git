@@ -504,10 +504,10 @@ describe('avvii successivi', () => {
   it('solo chi conosce il segreto ottiene un codice, e senza segreto nessuno', async () => {
     const ask = async (to: Running, body: object) => (await api(to)).raw({ method: 'POST', path: '/api/instance', headers: JSON_HEADERS, body: JSON.stringify(body), token: false });
     const closed = await start();
-    const guarded = await startServer({ port: 0, webDir, secret: 'a'.repeat(64) });
+    const guarded = await startServer({ port: 0, webDir, instance: { secret: 'a'.repeat(64), build: 'prova', opened() {}, stop() { throw new Error('non deve fermarsi'); } } });
     open.push(guarded);
     for (const target of [closed, guarded]) {
-      for (const body of [{}, { action: 'open' }, { action: 'token', nonce: 'n', proof: 'b'.repeat(64) }, { nonce: 'n', proof: 3 }]) {
+      for (const body of [{}, { action: 'open' }, { action: 'token', nonce: 'n', proof: 'b'.repeat(64) }, { action: 'stop', nonce: 'n', proof: 'b'.repeat(64) }, { nonce: 'n', proof: 3 }]) {
         const reply = await ask(target, body);
         expect(reply.status).toBe(401);
         expect(reply.body).toEqual({ error: expect.any(String) });

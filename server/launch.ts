@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { systemFolderChooser } from './desktop';
 import { git, GitError } from './git/run';
 import { startServer, type RunningServer } from './http/server';
-import { askRunning, forgetInstance, lastPort, LaunchError, newSecret, saveInstance, withStartLock, type Instance } from './instance';
+import { askRunning, forgetInstance, LaunchError, newSecret, saveInstance, stopRunning, usualPort, withStartLock, type Instance } from './instance';
 import { createLifetime, TIMES, type Lifetime } from './lifetime';
 import { configDir } from './workspace/config';
 
@@ -19,6 +19,7 @@ const IS_WINDOWS = process.platform === 'win32';
 
 /** Variabili che descrivono la shell interrogata, non l'ambiente dell'utente. */
 const SHELL_ONLY = ['_', 'SHLVL', 'PWD', 'OLDPWD'];
+const NO_ANSWER = 'La shell non ha dato il proprio ambiente';
 
 /**
  * L'ambiente che l'utente ha nel terminale: un programma aperto da un'icona non riceve PATH, SSH_AUTH_SOCK e il resto di ciò
@@ -32,25 +33,30 @@ export async function shellEnvironment(shell = process.env.SHELL || userInfo().s
   const found = await new Promise<Record<string, string>>((ok) => {
     const child = spawn(shell, ['-ilc', command], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
     let text = '';
-    const finish = (value: Record<string, string>) => {
+    let settled = false;
+    const finish = (value: Record<string, string> | string) => {
+      if (settled) return; // la chiusura della shell arriva anche dopo una risposta
+      settled = true;
       clearTimeout(timer);
       child.stdout.destroy();
       child.unref();
-      ok(value);
+      if (typeof value !== 'string') { ok(value); return; }
+      log(`${value}: si usa l'ambiente ridotto del sistema, e ad hook, firma o credenziali può mancare qualcosa.`);
+      ok({});
     };
     const timer = setTimeout(() => {
       try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* già finita */ }
-      finish({});
+      finish(`La shell non ha risposto in ${SHELL_MS / 1000} s`);
     }, SHELL_MS);
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
       text += chunk;
       const [, json, rest] = text.split(mark);
       if (rest === undefined) return;
       // Senza aspettare l'uscita: il profilo può aver lasciato in esecuzione altri programmi.
-      try { finish(JSON.parse(json!) as Record<string, string>); } catch { finish({}); }
+      try { finish(JSON.parse(json!) as Record<string, string>); } catch { finish(NO_ANSWER); }
     });
-    child.on('error', () => finish({}));
-    child.on('close', () => finish({}));
+    child.on('error', () => finish(NO_ANSWER));
+    child.on('close', () => finish(NO_ANSWER));
   });
   // La cartella della configurazione non cambia ad avvio iniziato: il secondo avvio non troverebbe più il server.
   for (const name of Object.keys(found)) if (SHELL_ONLY.includes(name) || name.startsWith('GITWORKSPACES_')) delete found[name];
@@ -69,21 +75,33 @@ async function checkGit(): Promise<void> {
   throw new LaunchError(`La versione di git installata è troppo vecchia (${text.trim().replace(/^git version /, '')}). ${advice}`);
 }
 
-async function listen(port: number | undefined, start: (port: number) => Promise<RunningServer>): Promise<RunningServer> {
-  // La stessa porta dell'ultima volta, se è libera: una finestra rimasta aperta si ricollega.
-  const usual = Array.from({ length: PORTS }, (_, n) => FIRST_PORT + n);
-  const ports = port === undefined ? new Set([await lastPort() ?? FIRST_PORT, ...usual]) : [port];
+/** La prima porta da provare; GITWORKSPACES_PORT ne indica un'altra, anche ai test, che non devono occupare quelle vere. */
+function firstPort(): number {
+  const chosen = Number(process.env.GITWORKSPACES_PORT);
+  return Number.isInteger(chosen) && chosen > 0 && chosen + PORTS <= 65_536 ? chosen : FIRST_PORT;
+}
+
+/** Prima quella indicata, se c'è: una finestra rimasta aperta si ricollega. */
+export function usualPorts(preferred: number | null): Set<number> {
+  const first = firstPort();
+  return new Set([preferred ?? first, ...Array.from({ length: PORTS }, (_, n) => first + n)]);
+}
+
+async function listen(port: number | undefined, replaced: number | undefined, start: (port: number) => Promise<RunningServer>): Promise<RunningServer> {
+  const ports = port === undefined || replaced !== undefined ? usualPorts(replaced ?? await usualPort()) : [port];
   for (const candidate of ports) {
     try { return await start(candidate); } catch (error) {
       if (!['EADDRINUSE', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
     }
   }
-  throw new LaunchError(port === undefined
-    ? `Le porte da ${FIRST_PORT} a ${FIRST_PORT + PORTS - 1} sono tutte occupate: indicane un'altra con --port.`
+  throw new LaunchError(port === undefined || replaced !== undefined
+    ? `Le porte da ${firstPort()} a ${firstPort() + PORTS - 1} sono tutte occupate: indicane un'altra con --port.`
     : `La porta ${port} è occupata o riservata al sistema: indicane un'altra con --port.`);
 }
 
 export interface LaunchOptions {
+  /** Identifica questa versione: un server attivo di un'altra versione si sostituisce. */
+  build: string;
   /** Cartella da cui creare i workspace, percorso completo. */
   folder?: string;
   port?: number;
@@ -98,39 +116,51 @@ export interface Launched {
   /** Codice monouso per la finestra. */
   code: string;
   /** Solo se il server è nato qui; altrimenti era già attivo in un altro processo. */
-  server?: { close(): Promise<void>; closed: Promise<void> };
+  server?: { close(): Promise<void>; /** Vero se ha lasciato il posto a un'altra versione. */ closed: Promise<boolean> };
+  /** Il server attivo è di un'altra versione ma ha un'operazione in corso: questa vale dal prossimo avvio. */
+  outdated?: boolean;
 }
 
 /** Trova il server attivo o ne avvia uno: in ogni istante ce n'è al massimo uno per utente. */
 export function launch(o: LaunchOptions): Promise<Launched> {
   return withStartLock(async () => {
-    const running = await askRunning({ action: 'open', folder: o.folder });
-    if (running) return running;
+    const running = await askRunning({ action: 'open', folder: o.folder }, ({ pid, port }) => {
+      log(`Il server già attivo (processo ${pid}, porta ${port}) non risponde: ne parte un altro.`);
+    });
+    const reuse = (outdated: boolean): Launched => ({ port: running!.instance.port, code: running!.reply.code!, outdated });
+    if (running?.reply.build === o.build) return reuse(false);
+    // Prima di fermare un'altra versione ci si assicura che questa possa partire.
     if (o.icon) Object.assign(process.env, await shellEnvironment());
     await checkGit();
+    if (running && !await stopRunning(running.instance)) return reuse(true);
+    const replaced = running?.instance.port;
 
     const secret = newSecret();
     let lifetime: Lifetime | undefined;
-    const server = await listen(o.port, (port) => startServer({
-      port, webDir: o.webDir, secret, chooser: systemFolderChooser(), opened: () => lifetime?.opened(),
+    let giveWay = () => {};
+    const server = await listen(o.port, replaced, (port) => startServer({
+      port, webDir: o.webDir, chooser: systemFolderChooser(),
+      instance: { secret, build: o.build, opened: () => lifetime?.opened(), stop: () => giveWay() },
     }));
-    const instance: Instance = { port: server.port, pid: process.pid, secret };
+    const usual = o.port === undefined && replaced === undefined ? server.port : await usualPort() ?? undefined;
+    const instance: Instance = { port: server.port, pid: process.pid, secret, usual };
     try { await saveInstance(instance); } catch (error) { await server.close(); throw error; }
 
-    let finished = () => {};
-    const closed = new Promise<void>((ok) => { finished = ok; });
+    let finished = (_replaced: boolean) => {};
+    const closed = new Promise<boolean>((ok) => { finished = ok; });
     let closing = false;
-    const close = async () => {
-      if (closing) return closed;
+    const close = async (byUpdate = false) => {
+      if (closing) { await closed; return; }
       closing = true;
       lifetime?.close();
       try {
         await server.close();
         await forgetInstance(instance).catch(() => {}); // resta un file vecchio, che il prossimo avvio riconosce
-      } finally { finished(); }
+      } finally { finished(byUpdate); }
     };
+    giveWay = () => void close(true);
     if (o.icon) lifetime = createLifetime({ windows: server.windows, jobs: server.jobs, stop: () => void close() }, o.times);
-    return { port: server.port, code: server.newCode(o.folder), server: { close, closed } };
+    return { port: server.port, code: server.newCode(o.folder), server: { close: () => close(), closed } };
   });
 }
 

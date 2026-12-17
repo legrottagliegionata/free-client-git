@@ -9,9 +9,12 @@ import { configDir, writeFileAtomic } from './workspace/config';
 /** Errore di avvio con un messaggio pensato per l'utente. */
 export class LaunchError extends Error {}
 
-export interface Instance { port: number; pid: number; secret: string }
-/** Ciò che un altro avvio chiede al server attivo: un codice per una finestra nuova, oppure di cambiare token. */
-export type InstanceAction = { action: 'open'; folder?: string } | { action: 'token' };
+/** usual: la porta di sempre, da riprendere al prossimo avvio; non è quella attuale se l'ha scelta --port. */
+export interface Instance { port: number; pid: number; secret: string; usual?: number }
+/** Ciò che un altro avvio chiede al server attivo: un codice per una finestra nuova, di cambiare token, oppure di lasciargli il posto. */
+export type InstanceAction = { action: 'open'; folder?: string } | { action: 'token' } | { action: 'stop' };
+/** code: per la finestra; build: quale versione è in esecuzione; stopped: falso se c'è un'operazione in corso o in coda. */
+export interface InstanceReply { code?: string; build?: string; stopped?: boolean }
 
 const REPLY_MS = 3_000;
 const CLOSING_MS = 10_000;
@@ -39,57 +42,73 @@ export async function saveInstance(instance: Instance): Promise<void> {
   await writeFileAtomic(stateFile(), JSON.stringify(instance), 0o600);
 }
 
-/** Resta solo la porta: al prossimo avvio si riusa, così una finestra rimasta aperta si ricollega. */
-export async function forgetInstance({ port, secret }: Instance): Promise<void> {
-  if ((await readState()).secret === secret) await writeFileAtomic(stateFile(), JSON.stringify({ port }), 0o600);
+/** Resta solo la porta di sempre: al prossimo avvio si riusa, così una finestra rimasta aperta si ricollega. */
+export async function forgetInstance({ usual, secret }: Instance): Promise<void> {
+  if ((await readState()).secret === secret) await writeFileAtomic(stateFile(), JSON.stringify({ usual }), 0o600);
 }
 
-export async function lastPort(): Promise<number | null> {
-  const { port } = await readState();
-  return isPort(port) ? port : null;
+export async function usualPort(): Promise<number | null> {
+  const { usual } = await readState();
+  return isPort(usual) ? usual : null;
 }
 
 // Nessuno dei due manda mai il segreto, solo la prova di conoscerlo: dopo un arresto brusco la porta può essere di un altro programma.
 const proof = (secret: string, ...parts: string[]) => createHmac('sha256', secret).update(JSON.stringify(parts)).digest('hex');
 
-/** Dal lato del server: se la richiesta viene da chi conosce il segreto restituisce la funzione con cui firmare la risposta. */
-export function verifyRequest(secret: string, body: Record<string, unknown>): ((code: string) => string) | null {
-  const { nonce, proof: given } = body;
-  if (typeof nonce !== 'string' || typeof given !== 'string' || !sameSecret(given, proof(secret, 'richiesta', nonce))) return null;
-  return (code) => proof(secret, 'risposta', nonce, code);
+/** Dal lato del server: se la richiesta viene da chi conosce il segreto restituisce la funzione che firma la risposta. */
+export function verifyRequest(secret: string, body: Record<string, unknown>): ((reply: InstanceReply) => { reply: string; proof: string }) | null {
+  const { nonce, action, proof: given } = body;
+  if (typeof nonce !== 'string' || typeof action !== 'string' || typeof given !== 'string') return null;
+  if (!sameSecret(given, proof(secret, 'richiesta', nonce, action))) return null;
+  return (value) => {
+    const reply = JSON.stringify(value);
+    return { reply, proof: proof(secret, 'risposta', nonce, reply) };
+  };
 }
 
-type Reply = { code: string } | 'busy' | null;
-
-async function send({ port, secret }: Instance, action: InstanceAction): Promise<Reply> {
+async function send({ port, secret }: Instance, action: InstanceAction): Promise<InstanceReply | 'busy' | null> {
   const nonce = randomUUID();
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/instance`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(REPLY_MS),
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ...action, nonce, proof: proof(secret, 'richiesta', nonce) }),
+      body: JSON.stringify({ ...action, nonce, proof: proof(secret, 'richiesta', nonce, action.action) }),
     });
     if (response.status === 503) return 'busy';
-    const { code, proof: given } = await response.json() as { code?: unknown; proof?: unknown };
-    if (typeof code !== 'string' || typeof given !== 'string' || !sameSecret(given, proof(secret, 'risposta', nonce, code))) return null;
-    return { code };
+    const { reply, proof: given } = await response.json() as { reply?: unknown; proof?: unknown };
+    if (typeof reply !== 'string' || typeof given !== 'string' || !sameSecret(given, proof(secret, 'risposta', nonce, reply))) return null;
+    return JSON.parse(reply) as InstanceReply;
   } catch (error) {
     return (error as Error).name === 'TimeoutError' ? 'busy' : null;
   }
 }
 
-/** Chiede qualcosa al server attivo; null se non ce n'è uno. Se si sta chiudendo o non risponde aspetta, ma non all'infinito. */
-export async function askRunning(action: InstanceAction): Promise<{ port: number; code: string } | null> {
+/** Chiede qualcosa al server attivo; null se non ce n'è uno. Se si sta chiudendo o non risponde aspetta, ma non all'infinito: poi lo dice a silent. */
+export async function askRunning(action: InstanceAction, silent?: (instance: Instance) => void): Promise<{ instance: Instance; reply: InstanceReply } | null> {
   const end = Date.now() + CLOSING_MS;
   for (;;) {
     const { port, pid, secret } = await readState();
     if (!isPort(port) || typeof pid !== 'number' || typeof secret !== 'string' || !alive(pid)) return null;
-    const reply = await send({ port, pid, secret }, action);
+    const instance = { port, pid, secret };
+    const reply = await send(instance, action);
     if (reply === null) return null;
-    if (reply !== 'busy') return { port, code: reply.code };
-    if (Date.now() > end) return null;
+    if (reply !== 'busy') return { instance, reply };
+    if (Date.now() > end) { silent?.(instance); return null; }
     await pause(100);
   }
+}
+
+/** Chiede al server di lasciare il posto e aspetta che abbia liberato la porta. Falso se ha un'operazione in corso o in coda: resta attivo. */
+export async function stopRunning(instance: Instance): Promise<boolean> {
+  const reply = await send(instance, { action: 'stop' });
+  if (reply !== null && reply !== 'busy' && !reply.stopped) return false;
+  const end = Date.now() + CLOSING_MS;
+  // Toglie il proprio segreto dal file solo dopo aver chiuso la porta.
+  while (alive(instance.pid) && (await readState()).secret === instance.secret) {
+    if (Date.now() > end) throw new LaunchError('La versione precedente di GitWorkspaces non si è ancora chiusa: riprova tra un minuto.');
+    await pause(50);
+  }
+  return true;
 }
 
 const readText = (file: string) => readFile(file, 'utf8').catch(() => null);

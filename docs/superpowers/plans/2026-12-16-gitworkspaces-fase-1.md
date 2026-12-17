@@ -41,9 +41,15 @@
 | `server/git/read.ts` | stato, riferimenti, log, commit, diff |
 | `server/git/branches.ts` | branch di integrazione, commit mancanti, stato dei branch |
 | `server/git/write.ts`, `queue.ts` | operazioni su un repository, una alla volta |
+| `server/git/{commit,branch-ops,sync}.ts` | stage e commit; creazione e cambio di branch; fetch, pull e push |
+| `server/git/last-fetch.ts` | data dell'ultimo fetch riuscito |
 | `server/workspace/{config,discover,tickets,group}.ts` | configurazione, scoperta, ticket, azioni di gruppo |
+| `server/workspace/autofetch.ts` | fetch periodico |
 | `server/http/{server,auth,routes}.ts` | HTTP, protezione, instradamento |
-| `server/{watch,cli,launch,icon}.ts` | osservatore, comando, finestra e ciclo di vita, icona |
+| `server/{watch,cli,launch,icon}.ts` | osservatore, comando, avvio del server, icona |
+| `server/desktop.ts` | finestra del browser, avvisi e scelta di una cartella |
+| `server/instance.ts` | un solo server: file di stato, richieste tra un avvio e l'altro |
+| `server/lifetime.ts` | finestre aperte e spegnimento automatico |
 | `web/src/app/` | Angular: `core/` (API e stato), `shell/`, `overview/`, `repo/` |
 | `test/` | `fixtures.ts` e test del server, che passano dalle API dove possibile |
 

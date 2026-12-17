@@ -39,7 +39,7 @@ NODE=${quote(node)}
 CLI=${quote(cli)}
 
 show_error() {
-  osascript -e 'on run argv' -e 'display alert "GitWorkspaces non si avvia" message (item 1 of argv) as critical' -e 'end run' "$1" >/dev/null 2>&1
+  osascript -e 'on run argv' -e 'display alert "GitWorkspaces non si avvia" message (item 1 of argv) as critical' -e 'end run' -- "$1" >/dev/null 2>&1
   exit 1
 }
 
