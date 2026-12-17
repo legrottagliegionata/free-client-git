@@ -9,6 +9,7 @@ import { gitIdentity, readCommit, readDiff, readLog, readLogState, readRefs, rea
 import { readOutgoing } from '../git/sync';
 import { perform, type Priority } from '../git/queue';
 import { GitError } from '../git/run';
+import { removeLeftovers } from '../git/scratch';
 import { insideRepo, parseOperation, type Context } from '../git/write';
 import { watchRepos, type Watching } from '../watch';
 import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../workspace/autofetch';
@@ -260,6 +261,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
 
   const autoFetch = createAutoFetch({ repos: reposOf, fetched: (ws, repo) => announce(ws, repo, 'shared').catch(() => {}) });
   void autoFetch.refresh();
+  void removeLeftovers();
 
   const uiFile = () => join(configDir(), 'ui.json');
   async function readUi(): Promise<Record<string, unknown>> {

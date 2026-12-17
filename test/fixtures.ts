@@ -66,14 +66,15 @@ function plainGit(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-export async function makeRepo(opts: { remote?: boolean; branch?: string; empty?: boolean } = {}): Promise<TestRepo> {
+export async function makeRepo(opts: { remote?: boolean; branch?: string; empty?: boolean; format?: string } = {}): Promise<TestRepo> {
   const base = ensureRoot();
   const branch = opts.branch ?? 'main';
   const dir = mkdtempSync(join(base, 'repo-'));
   const path = join(dir, 'work');
   mkdirSync(path);
   const run = (...args: string[]) => plainGit(path, args);
-  run('init', '--initial-branch', branch);
+  const format = `--object-format=${opts.format ?? 'sha1'}`;
+  run('init', format, '--initial-branch', branch);
   run('config', 'user.name', 'Prova');
   run('config', 'user.email', 'prova@example.com');
   run('config', 'commit.gpgsign', 'false');
@@ -81,7 +82,7 @@ export async function makeRepo(opts: { remote?: boolean; branch?: string; empty?
   let remote: string | null = null;
   if (opts.remote) {
     remote = join(dir, 'remote.git');
-    plainGit(dir, ['init', '--bare', '--initial-branch', branch, remote]);
+    plainGit(dir, ['init', '--bare', format, '--initial-branch', branch, remote]);
     run('remote', 'add', 'origin', remote);
   }
 

@@ -1,9 +1,10 @@
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { BranchInfo, RepoStatus, Workspace } from '../shared/api';
 import { completeStatus, integrationRef, isProtected, readBranches } from '../server/git/branches';
 import { git } from '../server/git/run';
+import { removeLeftovers } from '../server/git/scratch';
 import { configDir } from '../server/workspace/config';
 import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
 
@@ -22,7 +23,7 @@ function workspace(over: Partial<Workspace> = {}): Workspace {
   };
 }
 
-const develop = () => makeRepo({ remote: true, branch: 'develop' });
+const develop = (format?: string) => makeRepo({ remote: true, branch: 'develop', format });
 const head = (r: TestRepo, ref = 'HEAD') => r.git('rev-parse', ref).trim();
 
 async function branch(r: TestRepo, name: string, ws = workspace()): Promise<BranchInfo> {
@@ -452,7 +453,7 @@ describe('letture durante modifiche', () => {
     r.git('push');
     const original = vi.mocked(git).getMockImplementation()!;
     vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) =>
-      args[0] === 'show' && args.includes('--remerge-diff') ? Promise.reject(new Error('guasto')) : original(cwd, args, opts)) as typeof git);
+      args.includes('show') && args.includes('--remerge-diff') ? Promise.reject(new Error('guasto')) : original(cwd, args, opts)) as typeof git);
     try {
       expect((await branch(r, 'feature/fm')).missing).toBe(1); // nel dubbio non si conclude 0
     } finally {
@@ -479,7 +480,7 @@ describe('letture durante modifiche', () => {
       r.git('switch', '-c', 'feature/lunga');
       return { r, clean, own, last: merge(3) };
     }
-    const asked = () => vi.mocked(git).mock.calls.filter(([, args]) => args[0] === 'show' && args.includes('--remerge-diff')).map(([, , opts]) => opts?.input?.trim().split('\n') ?? []);
+    const asked = () => vi.mocked(git).mock.calls.filter(([, args]) => args.includes('show') && args.includes('--remerge-diff')).map(([, , opts]) => opts?.input?.trim().split('\n') ?? []);
 
     it('un merge si guarda una volta sola, anche se è in più branch, e più merge stanno in un processo', async () => {
       const { r, clean, own, last } = await manyMerges();
@@ -503,6 +504,75 @@ describe('letture durante modifiche', () => {
       expect((await branch(r, 'feature/lunga')).missing).toBe(2);
     });
   });
+  describe('una lettura non scrive nel repository', () => {
+    const scratch = () => readdirSync(join(configDir(), 'letture'));
+
+    /** Un branch con due merge: il primo risolto da .gitattributes, il secondo a mano. Con format il repository usa quegli hash. */
+    async function withMerges(format = 'sha1') {
+      const r = await develop(format);
+      r.commit('base', { '.gitattributes': 'elenco.txt merge=union\n', 'elenco.txt': 'uno\n', 'a.txt': 'a\n' });
+      r.git('push', 'origin', 'develop');
+      r.git('switch', '-c', 'feature/m');
+      r.commit('mio', { 'elenco.txt': 'uno\nmio\n', 'a.txt': 'mio\n' });
+      r.git('push', '-u', 'origin', 'feature/m');
+      const merge = (files: Record<string, string>) => { try { r.git('merge', '--no-ff', '-m', 'merge', 'develop'); } catch { for (const [name, text] of Object.entries(files)) r.write(name, text); r.git('add', '-A'); r.git('commit', '-m', 'merge risolto'); } };
+      for (const [text, files] of [['suo\n', null], [null, { 'a.txt': 'suo\n' }]] as const) {
+        r.git('switch', 'develop');
+        r.commit('di develop', files ?? { 'elenco.txt': `uno\n${text}` });
+        r.git('push', 'origin', 'develop');
+        r.git('switch', 'feature/m');
+        merge({ 'a.txt': 'risolto a mano\n' });
+      }
+      return r;
+    }
+
+    it.each(['sha1', 'sha256'])('neanche per un istante, nel formato %s: rifare un merge non tocca la cartella degli oggetti', async (format) => {
+      const r = await withMerges(format);
+      const wt = join(r.path, '..', 'wt');
+      r.git('worktree', 'add', '--detach', wt);
+      r.git('switch', 'develop');
+      const objects = join(r.path, '.git', 'objects');
+      for (const path of [r.path, wt]) {
+        const before = statSync(objects).mtimeMs;
+        // Uno dei due merge ha contenuto proprio, oltre al commit del branch.
+        expect((await readBranches(path, workspace())).find((b) => b.ref === 'refs/heads/feature/m')!.missing).toBe(2);
+        expect(statSync(objects).mtimeMs).toBe(before);
+        expect(scratch()).toEqual([]);
+        rmSync(join(configDir(), 'missing.json'));
+      }
+    });
+
+    it('anche in un clone superficiale o che prende gli oggetti da un altro', async () => {
+      const r = await withMerges();
+      for (const [name, ...options] of [['superficiale', '--depth=4', '--no-single-branch'], ['condiviso', '--shared']] as const) {
+        const path = join(r.path, '..', name);
+        r.git('clone', '-q', ...options, `file://${r.remote}`.slice(name === 'condiviso' ? 7 : 0), path);
+        r.git('-C', path, 'switch', '-q', '-c', 'feature/m', 'origin/feature/m');
+        // Il commit di merge c'è solo in locale: lo si porta qui.
+        r.git('-C', path, 'fetch', '-q', r.path, 'feature/m');
+        r.git('-C', path, 'reset', '-q', '--hard', 'FETCH_HEAD');
+        const before = statSync(join(path, '.git', 'objects')).mtimeMs;
+        expect([name, (await readBranches(path, workspace())).find((b) => b.ref === 'refs/heads/feature/m')!.missing]).toEqual([name, 2]);
+        expect(statSync(join(path, '.git', 'objects')).mtimeMs).toBe(before);
+        rmSync(join(configDir(), 'missing.json'));
+      }
+    });
+
+    it('se la lettura non riesce la cartella temporanea si toglie lo stesso, e ciò che lascia un server ucciso si toglie al prossimo avvio', async () => {
+      const r = await withMerges();
+      const original = vi.mocked(git).getMockImplementation()!;
+      vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: never) => (args.includes('--remerge-diff') ? Promise.reject(new Error('guasto')) : original(cwd, args, opts))) as typeof git);
+      try { await readBranches(r.path, workspace()); } finally { vi.mocked(git).mockImplementation(original); }
+      expect(scratch()).toEqual([]);
+      const dir = join(configDir(), 'letture');
+      for (const name of ['999999-resto', `${process.pid}-in-uso`, `${process.ppid}-di-un-altro`]) mkdirSync(join(dir, name, 'objects'), { recursive: true });
+      await removeLeftovers();
+      expect(scratch().sort()).toEqual([`${process.pid}-in-uso`, `${process.ppid}-di-un-altro`].sort());
+      rmSync(dir, { recursive: true });
+      await removeLeftovers();
+    });
+  });
+
   it('per l\'hint conta il merge più recente', async () => {
     const r = await develop();
     work(r, 'feature/hm', 1);
