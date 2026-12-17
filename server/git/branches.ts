@@ -123,18 +123,19 @@ export class MissingCache {
   private dirty = false;
   /** Merge già guardati durante questa lettura: vero se portano contenuto proprio. Non si salvano. */
   readonly merges = new Map<string, Promise<boolean | null>>();
-  private constructor(private entries: Map<string, CacheEntry>) {}
+  private constructor(private entries: Map<string, CacheEntry>, private readonly file: string) {}
 
   static async load(): Promise<MissingCache> {
     const entries = new Map<string, CacheEntry>();
+    const file = join(configDir(), 'missing.json');
     try {
-      const parsed = JSON.parse(await readFile(join(configDir(), 'missing.json'), 'utf8')) as { version?: number; entries?: Record<string, CacheEntry> };
-      if (parsed.version !== CACHE_VERSION) return new MissingCache(entries);
+      const parsed = JSON.parse(await readFile(file, 'utf8')) as { version?: number; entries?: Record<string, CacheEntry> };
+      if (parsed.version !== CACHE_VERSION) return new MissingCache(entries, file);
       for (const [key, e] of Object.entries(parsed.entries ?? {})) {
         if (e && typeof e.m === 'number' && typeof e.u === 'number' && (e.l === null || typeof e.l === 'string')) entries.set(key, e);
       }
     } catch { /* assente o corrotto: si ricostruisce */ }
-    return new MissingCache(entries);
+    return new MissingCache(entries, file);
   }
 
   get(key: string): CacheEntry | undefined {
@@ -159,7 +160,7 @@ export class MissingCache {
       for (const [key] of oldest) this.entries.delete(key);
     }
     try {
-      await writeFileAtomic(join(configDir(), 'missing.json'), JSON.stringify({ version: CACHE_VERSION, entries: Object.fromEntries(this.entries) }));
+      await writeFileAtomic(this.file, JSON.stringify({ version: CACHE_VERSION, entries: Object.fromEntries(this.entries) }));
       this.dirty = false;
     } catch { /* è solo una cache: non deve far fallire la lettura */ }
   }

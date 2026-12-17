@@ -14,7 +14,7 @@ import { insideRepo, parseOperation, type Context } from '../git/write';
 import { watchRepos, type Watching } from '../watch';
 import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../workspace/autofetch';
 import { committedDrafts, mergeDrafts } from '../workspace/drafts';
-import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
+import { ConfigError, configDir, loadWorkspaces, parseWorkspace, requested, saveWorkspaces, writeFileAtomic } from '../workspace/config';
 import { discover, propose, repositoryAt } from '../workspace/discover';
 import { outputTail, parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
 import { missedChanges, readStatuses, StatusMemory, unreadable } from '../workspace/status';
@@ -279,11 +279,11 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   let uiWriting: Promise<unknown> = Promise.resolve();
   /** Una modifica alla volta dello stato dell'interfaccia: ognuna parte da ciò che ha lasciato quella prima. */
   function updateUi(change: (saved: Record<string, unknown>) => Record<string, unknown>): Promise<Record<string, unknown>> {
-    const done = uiWriting.then(async () => {
+    const done = requested(uiWriting.then(async () => {
       const next = change(await readUi());
       await writeFileAtomic(uiFile(), JSON.stringify(next));
       return next;
-    });
+    }));
     uiWriting = done.catch(() => {});
     return done;
   }

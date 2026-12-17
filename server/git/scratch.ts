@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { configDir } from '../workspace/config';
+import { checkOpen, configDir } from '../workspace/config';
 
 const folder = () => join(configDir(), 'letture');
 const quoted = (path: string) => `"${path.replace(/["\\]/g, '\\$&')}"`;
@@ -12,6 +12,7 @@ const quoted = (path: string) => `"${path.replace(/["\\]/g, '\\$&')}"`;
  * di .git: gli oggetti nuovi vanno lì, quelli del repository si leggono e basta. File, attributi e configurazione restano i suoi.
  */
 export async function withScratch<T>(path: string, commonDir: string, sha: string, work: (options: string[]) => Promise<T>): Promise<T> {
+  checkOpen();
   const dir = join(folder(), `${process.pid}-${randomUUID()}`);
   try {
     for (const name of ['objects/info', 'refs', 'info']) await mkdir(join(dir, name), { recursive: true });
