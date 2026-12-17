@@ -1,5 +1,5 @@
 // Prova dell'interfaccia su repository finti: node scripts/demo.mjs <port> [--first-run] [--graph] [--commits <n>]
-// --graph aggiunge il workspace "Prove" con i casi scomodi del grafo e dei file; --commits anche un repository con tanti commit (20000 in pochi secondi).
+// --graph aggiunge il workspace "Prove" con i casi scomodi del grafo, dei file e del lavoro quotidiano (hook lenti o che falliscono, push forzati, merge a metà); --commits anche un repository con tanti commit (20000 in pochi secondi).
 // Crea tutto in una cartella temporanea, con la propria configurazione di git e di GitWorkspaces, e la cancella all'uscita.
 // Prima serve "pnpm build". Invio nel terminale stampa un indirizzo nuovo: il codice vale 60 secondi e una volta sola.
 import { execFileSync } from 'node:child_process';
@@ -31,9 +31,12 @@ const projects = join(base, 'progetti');
 let hours = 400;
 let files = 0;
 
+/** Chi firma i commit di un collega. */
+const as = (name) => ({ GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: `${name.split(' ')[0].toLowerCase()}@example.com`, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: `${name.split(' ')[0].toLowerCase()}@example.com` });
+let signer = {};
 function git(cwd, ...args) {
   const date = new Date(Date.now() - hours * 3_600_000).toISOString();
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, ...signer } });
 }
 
 function repository(path, { remote = true, main = 'develop', commits = 4 } = {}) {
@@ -60,6 +63,10 @@ function repository(path, { remote = true, main = 'develop', commits = 4 } = {})
       git(other, 'push');
       git(dir, 'fetch');
     },
+    /** Come receive, ma con il nome di chi li ha fatti. */
+    receiveFrom(name, branch, ...messages) { signer = as(name); try { repo.receive(branch, ...messages); } finally { signer = {}; } },
+    /** Git esegue questo prima di ogni commit fatto qui. */
+    beforeCommit(script) { const hook = join(dir, '.git', 'hooks', 'pre-commit'); mkdirSync(dirname(hook), { recursive: true }); writeFileSync(hook, `#!/bin/sh\n${script}\n`); chmodSync(hook, 0o755); },
     /** Un branch di altri: sul remoto c'è, qui no. */
     remoteOnly(name, ...messages) { repo.branch(name, ...messages); repo.push(name); git(dir, 'switch', main); git(dir, 'branch', '-D', name); },
     /** Un branch già arrivato nel branch di integrazione. */
@@ -224,6 +231,68 @@ function create() {
   }
 }
 
+/** Le situazioni del lavoro quotidiano in cui la tab di un repository deve dire la cosa giusta. I remoti sono cartelle qui accanto. */
+function createWork() {
+  const edit = (repo, ...files) => { for (const file of files) repo.write(file, `export const nome = '${file}';\nexport const pronto = true;\n`); };
+  const work = (name, branch, ...messages) => { const repo = repository(`prove/${name}`); repo.branch(branch, ...messages); repo.push(branch); return repo; };
+
+  const slow = work('controlli-lenti', 'feature/PIA-740-esportazione', 'PIA-740 esporta le righe scelte');
+  edit(slow, 'src/esportazione/righe.ts', 'src/esportazione/formato.ts', 'src/esportazione/colonne.ts', 'src/esportazione/intestazioni.ts', 'src/esportazione/valute.ts', 'docs/esportazione.md');
+  slow.git('add', 'src/esportazione/righe.ts', 'src/esportazione/formato.ts');
+  slow.beforeCommit('echo "lint-staged: 2 file"\nsleep 1\necho "  src/esportazione/righe.ts     ok"\necho "  src/esportazione/formato.ts   ok"\necho "test: esportazione"\nfor n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 1; echo "  $n/20 superati"; done');
+
+  const failing = work('controlli-falliti', 'feature/PIA-741-importi', 'PIA-741 importi con due decimali');
+  edit(failing, 'src/importi/arrotonda.ts', 'src/importi/somma.ts', 'src/importi/valuta.ts');
+  failing.git('add', 'src/importi/arrotonda.ts', 'src/importi/somma.ts');
+  failing.beforeCommit('echo "lint-staged: 2 file"\necho "  src/importi/arrotonda.ts"\necho "    2:14  errore  \'pronto\' non è usata  no-unused-vars"\necho "  src/importi/somma.ts      ok"\necho\necho "1 problema (1 errore, 0 avvisi)"\nexit 1');
+
+  // L'ultimo commit è stato corretto dopo averlo inviato: il remoto ha ancora la versione di prima.
+  const amended = work('corretto-dopo-il-push', 'feature/PIA-742-filtri', 'PIA-742 filtro per data', 'PIA-742 filtro per stato');
+  amended.write('src/filtri.ts', 'export const filtri = [\'data\', \'stato\'];\n');
+  amended.git('add', '-A');
+  amended.git('commit', '--amend', '-m', 'PIA-742 filtro per stato, anche archiviati');
+
+  // Sullo stesso branch hanno lavorato altri, e qui quei commit non sono mai passati.
+  const diverged = work('divergente', 'feature/PIA-743-stampe', 'PIA-743 modello della stampa');
+  diverged.receiveFrom('Marco Riva', 'feature/PIA-743-stampe', 'PIA-743 margini della pagina', 'PIA-743 numeri di pagina');
+  diverged.receiveFrom('Sara Conti', 'feature/PIA-743-stampe', 'PIA-743 corregge le etichette');
+  diverged.commit('PIA-743 anteprima della stampa');
+
+  const direct = repository('prove/branch-protetto');
+  direct.commit('Aggiorna il registro delle modifiche');
+  direct.commit('Versione 1.8.0');
+
+  const merged = work('merge-risolto', 'feature/PIA-744-ricerca', 'PIA-744 ricerca per codice');
+  merged.git('switch', 'develop');
+  merged.commit('Indice della ricerca');
+  merged.git('switch', 'feature/PIA-744-ricerca');
+  merged.git('merge', '--no-ff', '--no-commit', 'develop');
+
+  const rebased = work('rebase-a-meta', 'feature/PIA-745-menu', 'PIA-745 voci del menù');
+  rebased.commit('PIA-745 ordine delle voci', 'src/menu.ts', 'export const menu = [\'file\', \'modifica\'];\n');
+  rebased.git('switch', 'develop');
+  rebased.commit('Menù predefinito', 'src/menu.ts', 'export const menu = [\'apri\'];\n');
+  rebased.git('switch', 'feature/PIA-745-menu');
+  try { rebased.git('rebase', 'develop'); } catch { /* il conflitto è voluto: resta un rebase a metà */ }
+
+  // Passare a develop sovrascriverebbe le modifiche in corso.
+  const dirty = work('modifiche-in-corso', 'feature/PIA-746-profilo', 'PIA-746 pagina del profilo');
+  for (const file of ['src/profilo/dati.ts', 'src/profilo/foto.ts']) dirty.commit(`PIA-746 ${file}`, file, 'export const versione = 1;\n');
+  dirty.git('switch', 'develop');
+  for (const file of ['src/profilo/dati.ts', 'src/profilo/foto.ts']) dirty.commit(`Prepara ${file}`, file, 'export const versione = 2;\n');
+  dirty.git('switch', 'feature/PIA-746-profilo');
+  for (const file of ['src/profilo/dati.ts', 'src/profilo/foto.ts']) dirty.write(file, 'export const versione = 3;\n');
+  dirty.write('src/profilo/note.ts', 'export const note = [];\n');
+  for (const name of ['feature/PIA-731-anteprime', 'feature/PIA-712-tema-scuro']) { dirty.git('branch', name, 'develop~1'); dirty.git('push', '-q', '-u', 'origin', name); }
+  dirty.git('worktree', 'add', join(projects, 'prove', 'modifiche-PIA-731'), 'feature/PIA-731-anteprime');
+  dirty.receiveFrom('Marco Riva', 'feature/PIA-712-tema-scuro', 'PIA-712 colori del profilo');
+  dirty.git('push', '-q', 'origin', 'develop:refs/heads/feature/PIA-747-notifiche');
+  dirty.git('fetch');
+  // L'ultimo fetch è di tre giorni fa: un branch nuovo partirebbe da lì.
+  const old = new Date(Date.now() - 3 * 86_400_000);
+  utimesSync(join(dirty.dir, '.git', 'FETCH_HEAD'), old, old);
+}
+
 /** Le storie del grafo: quella della bozza sempre, i casi scomodi solo se chiesti. */
 function createHistories() {
   const places = { projects, remotes: join(base, 'remoti'), git };
@@ -234,6 +303,7 @@ function createHistories() {
   filesRepository(places, 'prove/file-di-ogni-tipo');
   emptyRepository(places, 'prove/appena-nato');
   shallowRepository(places, 'prove/clone-parziale', 'piattaforma/piattaforma-cache');
+  createWork();
   if (commits) longRepository(places, 'prove/storia-lunga', commits);
 }
 

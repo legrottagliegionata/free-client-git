@@ -1,7 +1,7 @@
 import { Service, signal } from '@angular/core';
 import type {
   BranchInfo, CommitDetail, DiffView, ErrorCode, GroupAction, GroupLine, GroupRow, GroupTarget, JobInfo, JobLine, LogPage, Operation, Replaced,
-  RepoId, RepoInfo, RepoStatus, ServerEvent, Ticket, Workspace,
+  RepoId, RepoInfo, RepoStatus, SavedDraft, ServerEvent, Ticket, Workspace,
 } from '../../../../shared/api';
 
 const TOKEN_KEY = 'gitworkspaces-token';
@@ -12,7 +12,9 @@ export interface LogQuery { ref?: string | null; skip?: number; limit?: number; 
 export type DiffSource = { sha: string } | { staged: boolean };
 
 /** Ciò che cambia dello stato dell'interfaccia: il server sostituisce solo le voci presenti, e dei workspace solo quelli indicati. */
-export interface UiChange { active?: string | null; sidebar?: boolean; layout?: { side: number | null; diff: number | null }; colors?: Record<string, number>; workspaces?: Record<string, unknown> }
+export interface UiChange { active?: string | null; sidebar?: boolean; layout?: { side: number | null; diff: number | null }; colors?: Record<string, number>; workspaces?: Record<string, unknown>; drafts?: DraftChange }
+/** Per repository e per finestra: la bozza, oppure quella da togliere, se è ancora quella di quell'istante. */
+export type DraftChange = Record<RepoId, Record<string, SavedDraft | { gone: number }>>;
 
 /** status 0: il server non ha risposto. Il messaggio è pensato per l'utente. */
 export class ApiError extends Error {
@@ -103,7 +105,7 @@ export class Api {
 
   ui(): Promise<Record<string, unknown>> { return this.json('GET', '/api/ui'); }
   /** keepalive: la richiesta arriva al server anche se la finestra si sta chiudendo. */
-  saveUi(change: UiChange, keepalive = false): Promise<unknown> { return this.json('PUT', '/api/ui', { body: change, keepalive }); }
+  saveUi(change: UiChange, keepalive = false): Promise<Record<string, unknown>> { return this.json('PUT', '/api/ui', { body: change, keepalive }); }
   events(signal: AbortSignal): AsyncIterable<ServerEvent> { return this.lines('GET', '/api/events', { signal }); }
 
   /** Risposta a righe NDJSON: un valore per riga, appena arriva. Chi smette di leggere chiude la connessione. */

@@ -2,7 +2,7 @@ import { afterRenderEffect, Component, computed, effect, input, output, signal, 
 import type { DiffView as Diff } from '../../../../shared/api';
 import { plural } from '../core/repos';
 import { Empty } from '../ui/empty';
-import { Icon } from '../ui/icon';
+import { Icon, type IconName } from '../ui/icon';
 import { RowWindow, WindowScroller } from '../ui/window';
 import { diffRows, partsOf, type LineRow } from './diff-rows';
 import { languageOf } from './syntax/languages';
@@ -43,7 +43,7 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
             @for (row of shown(); track row.index) {
               @if (row.hunk; as hunk) {
                 <div class="hunk" [class.first]="row.index === 0"><div class="title"><span class="range">{{ hunk.range }}</span><span class="where">{{ hunk.context }}</span>
-                  @if (hunkAction(); as action) { @if (diff().hunkable) { <button type="button" class="button small" [attr.aria-disabled]="busy() || null" (click)="choose(hunk.hunk)"><app-icon name="plus" />{{ action }}</button> } }
+                  @if (hunkAction(); as action) { @if (diff().hunkable) { <button type="button" class="button small" [attr.aria-disabled]="busy() || null" (click)="choose(hunk.hunk)"><app-icon [name]="hunkIcon()" />{{ action }}</button> } }
                 </div></div>
               } @else if (row.line; as line) {
                 <div class="line" [class]="line.kind"><span class="gutter"><i>{{ line.old }}</i><i>{{ line.now }}</i><b>{{ signs[line.kind] }}</b></span><code>@for (part of row.parts; track $index) {<span [class]="part.look">{{ part.text }}</span>}</code>@if (line.ending) {<em>{{ line.ending }}</em>}</div>
@@ -103,6 +103,7 @@ export class DiffView {
   readonly subject = input('');
   /** Azione offerta per ogni blocco, per esempio "Metti in stage il blocco"; senza, i blocchi si guardano soltanto. */
   readonly hunkAction = input<string | null>(null);
+  readonly hunkIcon = input<IconName>('plus');
   /** Adesso l'azione non si può usare: i pulsanti restano al loro posto, spenti. */
   readonly busy = input(false);
   /** Numero del blocco su cui si è scelta l'azione. */

@@ -1,7 +1,8 @@
 import { signal } from '@angular/core';
 import type {
-  BranchInfo, CommitDetail, DiffView, GroupAction, GroupLine, GroupResult, GroupRow, GroupTarget, JobInfo, LogPage, RepoInfo, RepoStatus, ServerEvent, Ticket, TicketBranch, Workspace,
+  BranchInfo, CommitDetail, DiffView, GroupAction, GroupLine, GroupResult, GroupRow, GroupTarget, JobInfo, JobLine, LogPage, Operation, Outcome as End, Replaced, RepoInfo, RepoStatus, ServerEvent, Ticket, TicketBranch, Workspace,
 } from '../../../../shared/api';
+import { mergeDrafts } from '../../../../server/workspace/drafts';
 import { ApiError, type Api, type LogQuery, type UiChange } from '../core/api';
 
 type Shape = { [K in keyof Api]: Api[K] };
@@ -82,6 +83,15 @@ export class FakeApi implements Shape {
   previews: { action: GroupAction; targets: GroupTarget[] }[] = [];
   runs: { action: GroupAction; targets: GroupTarget[] }[] = [];
   jobList: JobInfo[] = [];
+  /** Operazioni su un repository arrivate al server. Ognuna si può trattenere in corso con hold('end:<op>'). */
+  operations: { repo: string; operation: Operation }[] = [];
+  /** Com'è andata un'operazione, per tipo, e che cosa ha scritto git: le altre riescono in silenzio. */
+  ends = new Map<Operation['op'], Partial<End> & { output?: string }>();
+  /** Che cosa cambia nel repository un'operazione riuscita. */
+  effect: (repo: string, operation: Operation) => void = () => {};
+  /** La risposta di run si interrompe dopo l'output, mentre il lavoro continua. */
+  cutRun = false;
+  replacedBy = new Map<string, Partial<Replaced>>();
   /** Repository indicati da ogni lettura dei ticket; null: tutti. */
   ticketReads: (string[] | null)[] = [];
   bodies = new Map<string, string>();
@@ -182,8 +192,33 @@ export class FakeApi implements Shape {
     return { sha, parents: [], refs: [], author: nobody, committer: nobody, body: this.bodies.get(sha) ?? '', files: [] };
   }
   async diff(..._asked: Parameters<Api['diff']>): Promise<DiffView> { return { digest: '', binary: false, truncated: false, hunkable: false, header: '', hunks: [] }; }
-  async replaced() { return { remoteSha: '', commits: [], integrated: true }; }
-  async *run() {}
+  async replaced(_ws: string, _repo: string, ref: string): Promise<Replaced> {
+    await this.enter('replaced');
+    const name = ref.replace('refs/heads/', '');
+    return structuredClone({ remoteSha: 'c'.repeat(40), commits: [], integrated: true, sha: 'a'.repeat(40), added: [], total: { added: 0, replaced: 0 }, destination: `origin/${name}`, ...this.replacedBy.get(ref) });
+  }
+  async *run(ws: string, repo: string, operation: Operation): AsyncGenerator<JobLine, void, undefined> {
+    this.operations.push(structuredClone({ repo, operation }));
+    await this.enter(`op:${operation.op}`);
+    this.known(ws, repo);
+    const id = `op-${this.operations.length}`;
+    const { output = '', ...planned } = this.ends.get(operation.op) ?? {};
+    const job: JobInfo = { id, kind: operation.op, repos: [repo], started: Date.now(), output };
+    this.jobList.push(job);
+    const stop = new Promise<End>((ok) => { this.cancels.set(id, () => ok({ ok: false, code: 'cancelled', message: 'Operazione annullata' })); });
+    // Come sul server, il lavoro non dipende da chi ne legge la risposta.
+    const working = (async () => {
+      const end: End = await Promise.race([stop, (async () => { await this.gates.get(`end:${operation.op}`); return { ok: true, message: 'Fatto', ...planned }; })()]);
+      if (end.ok) this.effect(repo, operation);
+      const index = ['stage', 'unstage', 'hunk'].includes(operation.op);
+      if (index) this.jobList = this.jobList.filter((j) => j !== job); else { job.ended = Date.now(); job.outcome = end; }
+      return end;
+    })();
+    yield { type: 'start', job: id };
+    if (output) yield { type: 'output', text: output };
+    if (this.cutRun) throw new ApiError('GitWorkspaces non risponde', 0);
+    yield { type: 'end', ...await working };
+  }
   async jobs(ws: string) { await this.enter(`jobs:${ws}`); return structuredClone(this.jobList); }
   async cancel(job: string) {
     await this.enter('cancel');
@@ -240,8 +275,8 @@ export class FakeApi implements Shape {
   async saveUi(change: UiChange) {
     await this.enter('saveUi');
     this.uiChanges.push(structuredClone(change));
-    const { workspaces, ...general } = structuredClone(change);
-    this.saved = { ...this.saved, ...general, ...(workspaces ? { workspaces: { ...this.saved['workspaces'] as object, ...workspaces } } : {}) };
+    const { workspaces, drafts, ...general } = structuredClone(change);
+    this.saved = { ...this.saved, ...general, ...(drafts ? { drafts: mergeDrafts(this.saved['drafts'], drafts) } : {}), ...(workspaces ? { workspaces: { ...this.saved['workspaces'] as object, ...workspaces } } : {}) };
     return this.saved;
   }
   async *lines<T>(): AsyncGenerator<T, void, undefined> {}

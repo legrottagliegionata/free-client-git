@@ -353,6 +353,12 @@ export class Store {
     return this.restart();
   }
 
+  /** Dopo un'operazione: rilegge un repository di un workspace qualsiasi. Si risolve quando il suo stato nuovo si vede. */
+  reread(ws: string, repo: RepoId, what: 'files' | 'history'): Promise<void> {
+    this.suspect(ws, [repo], what);
+    return this.readSome(ws, [repo]);
+  }
+
   // I ticket sono una lettura unica per tutto il workspace: si rifà solo se qualcosa è cambiato e se qualcuno li sta guardando.
 
   /** Tiene aggiornati i ticket del workspace attivo finché non si chiama la funzione restituita. */

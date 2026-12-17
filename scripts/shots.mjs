@@ -70,7 +70,7 @@ const proposals = async (page, { projects }) => {
 };
 
 /** Nella pagina: il grafo, il file scelto e, se è di un linguaggio noto, i suoi colori ci sono. */
-const painted = (page) => page.until(() => document.querySelector('app-graph .row') && document.querySelector('app-diff-view :is(.keyword, .name, .value, .comment)') && !document.querySelector('app-repo-tab .bar > .bone'));
+const painted = (page) => page.until(() => document.querySelector('app-graph .row') && document.querySelector('app-diff-view :is(.keyword, .name, .value, .comment)') && !document.querySelector('app-repo-tab .bar .bone'));
 /** Tab di un repository; con un workspace, uno dei suoi: serve il server "graph". */
 const repository = async (page, name, workspace) => {
   await home(page);
@@ -85,12 +85,30 @@ const repository = async (page, name, workspace) => {
   await page.until(() => document.querySelector('app-graph .row, app-graph app-empty'));
 };
 const files = async (page, name) => { await page.until((n) => [...document.querySelectorAll('app-file-list .file')].some((f) => f.getAttribute('aria-label').includes(n)), name); await page.evaluate((n) => [...document.querySelectorAll('app-file-list .file')].find((f) => f.getAttribute('aria-label').includes(n)).click(), name); await page.until((n) => document.querySelector('app-file-diff h2')?.textContent.startsWith(n) && document.querySelector('app-diff-view :is(.line, app-empty)'), name.split('/').at(-1)); };
+/** Nella pagina: i pulsanti in alto sanno già che cosa segue il branch. */
+const settled = (page) => page.until(() => document.querySelector('app-repo-actions .primary') && !/Lettura del branch|Controllo che cosa/.test(document.querySelector('app-repo-actions').textContent) && !document.getAnimations().some((a) => a.effect.getTiming().iterations !== Infinity));
+const MESSAGE = 'feat: la cache segue la transazione corrente\n\nI valori letti dentro una transazione restano privati\nfino al commit.';
+const write = (page, text) => page.type('app-commit-form textarea', text);
+/** Come write, ma alla fine il campo non ha più il fuoco. */
+const written = async (page, text) => { await write(page, text); await page.evaluate(() => document.activeElement.blur()); };
+const unwritten = (page) => write(page, '');
+/** Un repository del workspace con le situazioni del lavoro quotidiano. */
+const work = async (page, name) => { await repository(page, name, 'prove'); await settled(page); };
+const button = (page, where, text) => page.evaluate((w, t) => { const all = [...document.querySelectorAll(`${w} button`)]; const found = all.find((b) => b.textContent.includes(t)); document.querySelector('[data-shot]')?.removeAttribute('data-shot'); if (!found) throw new Error(`Nessun pulsante "${t}" tra: ${all.map((b) => b.textContent.trim()).join(', ')}`); found.setAttribute('data-shot', ''); }, where, text).then(() => page.click('[data-shot]'));
+const outcome = (page, where = 'app-job-output') => page.until((w) => document.querySelector(`${w} .line:not(.running)`), where);
+const forcing = async (page, name) => {
+  await work(page, name);
+  if (name === 'divergente') { await button(page, 'app-repo-actions', 'Push'); await button(page, '.strangers', 'Push forzato'); } else await button(page, 'app-repo-actions', 'Push forzato');
+  await page.until(() => document.querySelector('.dialog section li'));
+  await read(page);
+};
 const cache = async (page) => {
   await home(page);
   for (const name of ['piattaforma-cache', 'portal in clienti', 'piattaforma-ui']) await page.click(row(name));
   await page.click('[role=tab][aria-label^="piattaforma-cache"]');
   await files(page, 'TransactionCache.java');
   await painted(page);
+  await settled(page);
 };
 const commitNamed = async (page, text) => {
   await page.until((t) => [...document.querySelectorAll('app-graph .row')].some((r) => r.textContent.includes(t)), text);
@@ -176,9 +194,58 @@ const SCENES = [
   { name: 'main-dark', dark: true, run: async (page) => { await main(page); await page.click('#tab-overview'); } },
   { name: 'repo-light', run: async (page) => { await main(page); await page.click('[role=tab][aria-label^="piattaforma-core feature"]'); } },
   { name: 'repo-dark', dark: true, run: async (page) => { await main(page); await page.click('[role=tab][aria-label^="piattaforma-core feature"]'); } },
-  { name: 'repository', run: async (page) => { await cache(page); } },
-  { name: 'repository-dark', dark: true, run: async (page) => { await cache(page); } },
-  { name: 'repository-small', size: SMALL, run: async (page) => { await cache(page); } },
+  { name: 'repository', run: async (page) => { await cache(page); await written(page, MESSAGE); }, after: unwritten },
+  { name: 'repository-dark', dark: true, run: async (page) => { await cache(page); await written(page, MESSAGE); }, after: unwritten },
+  { name: 'repository-small', size: SMALL, run: async (page) => { await cache(page); await written(page, MESSAGE); }, after: unwritten },
+  { name: 'staging-selection', server: 'graph', hover: true, run: async (page) => {
+    await work(page, 'controlli-lenti');
+    await files(page, 'colonne.ts');
+    await page.click('app-changes app-file-list .file:nth-child(1)');
+    await page.click('app-changes app-file-list .file:nth-child(3)', { shift: true });
+    await page.hover('app-changes app-file-list .file:nth-child(2) .act');
+    await page.until(() => document.querySelector('.hint'));
+  } },
+  { name: 'commit-running', server: 'graph', fresh: true, run: async (page) => {
+    await work(page, 'controlli-lenti');
+    await write(page, 'PIA-740 formato delle righe esportate');
+    await page.click('app-commit-form .primary');
+    await page.until(() => /3\/20 superati/.test(document.querySelector('app-changes pre')?.textContent));
+  } },
+  // Ricaricata durante il commit, la pagina lo ritrova con il suo output e il messaggio.
+  { name: 'commit-reloaded', server: 'graph', fresh: true, dark: true, run: async (page) => {
+    await work(page, 'controlli-lenti');
+    await write(page, 'PIA-740 formato delle righe esportate');
+    await page.click('app-commit-form .primary');
+    await page.until(() => /1\/20 superati/.test(document.querySelector('app-changes pre')?.textContent));
+    await page.reload();
+    await page.until(() => /5\/20 superati/.test(document.querySelector('app-changes pre')?.textContent) && document.querySelector('app-commit-form textarea').value.startsWith('PIA-740'));
+  } },
+  { name: 'commit-failed', server: 'graph', fresh: true, run: async (page) => {
+    await work(page, 'controlli-falliti');
+    await write(page, 'PIA-741 arrotonda gli importi\n\nDue decimali ovunque, anche nei totali.');
+    await page.click('app-commit-form .primary');
+    await outcome(page, 'app-changes');
+  } },
+  { name: 'commit-amend', server: 'graph', dark: true, run: async (page) => { await work(page, 'controlli-falliti'); await page.click('app-commit-form input'); await page.until(() => document.querySelector('app-commit-form textarea').value.includes('decimali') && /push forzato/.test(document.querySelector('app-commit-form').textContent)); }, after: (page) => page.click('app-commit-form input') },
+  { name: 'branches', server: 'graph', run: async (page) => { await work(page, 'modifiche-in-corso'); await page.click('app-branch-menu button'); await page.until(() => document.querySelectorAll('.panel .option').length > 3); } },
+  { name: 'new-branch', server: 'graph', run: async (page) => { await work(page, 'modifiche-in-corso'); await button(page, 'app-repo-actions', 'Nuovo branch'); await page.type('.dialog input', 'feature/PIA-748-avatar'); } },
+  { name: 'new-branch-invalid-dark', server: 'graph', dark: true, size: SMALL, run: async (page) => { await work(page, 'modifiche-in-corso'); await button(page, 'app-repo-actions', 'Nuovo branch'); await page.type('.dialog input', 'feature/PIA-746-profilo'); } },
+  { name: 'switch-dirty', server: 'graph', run: async (page) => {
+    await work(page, 'modifiche-in-corso');
+    await page.click('app-branch-menu button');
+    await page.type('.panel input', 'develop');
+    await page.press('Enter', 13);
+    await outcome(page);
+  } },
+  { name: 'push-diverged', server: 'graph', run: async (page) => { await work(page, 'divergente'); await button(page, 'app-repo-actions', 'Push'); await page.until(() => document.querySelector('.strangers')); } },
+  { name: 'force-push', server: 'graph', run: (page) => forcing(page, 'corretto-dopo-il-push') },
+  { name: 'force-push-dark', server: 'graph', dark: true, run: (page) => forcing(page, 'corretto-dopo-il-push') },
+  { name: 'force-push-others', server: 'graph', run: (page) => forcing(page, 'divergente') },
+  { name: 'force-push-others-dark', server: 'graph', dark: true, run: async (page) => { await forcing(page, 'divergente'); await page.click('.dialog input.check'); } },
+  { name: 'push-protected', server: 'graph', run: async (page) => { await work(page, 'branch-protetto'); await button(page, 'app-repo-actions', 'Push'); await page.until(() => document.querySelector('.dialog li')); } },
+  { name: 'push-rejected', run: async (page) => { await home(page); await page.click(row('piattaforma-dao')); await settled(page); await button(page, 'app-repo-actions', 'Push'); await outcome(page); } },
+  { name: 'merge-resolved', server: 'graph', run: async (page) => { await work(page, 'merge-risolto'); await page.until(() => document.querySelector('app-commit-form textarea').value); } },
+  { name: 'rebase-conflict-dark', server: 'graph', dark: true, run: async (page) => { await work(page, 'rebase-a-meta'); await page.until(() => document.querySelector('app-diff-view .line')); } },
   { name: 'commit-details', run: details },
   { name: 'commit-details-dark', dark: true, run: details },
   { name: 'commit-details-small', size: SMALL, run: details },
@@ -499,10 +566,10 @@ async function openPage(browser, { guest, dark, hover, hold, block, script, size
     has: (selector) => evaluate((s) => document.querySelector(s) !== null, selector),
     reload: () => send('Page.reload'),
     async hover(selector) { await mouse('mouseMoved', await point(selector)); },
-    async click(selector) {
+    async click(selector, { shift = false } = {}) {
       const at = await point(selector);
       await mouse('mouseMoved', at);
-      for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, at, { button: 'left', clickCount: 1 });
+      for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, at, { button: 'left', clickCount: 1, modifiers: shift ? 8 : 0 });
       await evaluate(() => new Promise((ok) => requestAnimationFrame(() => setTimeout(ok))));
     },
     /** Lo prende e lo sposta di lato, senza lasciarlo. */
@@ -554,7 +621,7 @@ function lowContrast() {
   };
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) if (walker.currentNode.data.trim()) check(walker.currentNode.parentElement, getComputedStyle(walker.currentNode.parentElement).color, walker.currentNode.data);
-  for (const field of document.querySelectorAll('input:not([type=checkbox], [type=radio])')) check(field, field.value ? getComputedStyle(field).color : getComputedStyle(field, '::placeholder').color, field.value || field.placeholder);
+  for (const field of document.querySelectorAll('input:not([type=checkbox], [type=radio]), textarea:placeholder-shown')) check(field, field.value ? getComputedStyle(field).color : getComputedStyle(field, '::placeholder').color, field.value || field.placeholder);
   return [...found.values()];
 }
 

@@ -19,6 +19,9 @@ export const SHORTCUTS: readonly { what: string; keys: readonly string[] }[] = [
   { what: 'Prima o ultima riga di un elenco', keys: ['Inizio', 'Fine'] },
   { what: 'Scorri il grafo di una pagina', keys: ['Pag ↑', 'Pag ↓'] },
   { what: 'Dal grafo ai file del commit', keys: ['Invio'] },
+  { what: 'Metti o togli dallo stage i file scelti', keys: ['Spazio'] },
+  { what: 'Scegli più file', keys: [MAC ? '⇧↑ ⇧↓' : 'Maiusc ↑ ↓', main('A')] },
+  { what: 'Fai il commit', keys: [main('Invio')] },
   { what: 'Sposta il separatore tra due riquadri', keys: ['← →', '↑ ↓'] },
   { what: 'Chiudi una finestra o un suggerimento', keys: ['Esc'] },
 ];

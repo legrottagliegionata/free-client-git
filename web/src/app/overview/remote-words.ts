@@ -8,7 +8,7 @@ const MAX_LINES = 8;
  * Ciò che il remoto ha scritto per spiegare perché rifiuta, una riga per ogni sua riga; vuoto se non ha scritto nulla.
  * Solo quando è stato lui a rifiutare: un hook locale può imitare le stesse righe.
  */
-export function remoteWords({ ok, code, output = '' }: GroupResult): string {
+export function remoteWords({ ok, code, output = '' }: Pick<GroupResult, 'ok' | 'code' | 'output'>): string {
   if (ok || (code !== 'rejected' && code !== 'auth')) return '';
   const said = output.split('\n').filter((line) => line.startsWith('remote: '))
     // Alcuni server colorano il testo.

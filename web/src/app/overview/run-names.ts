@@ -29,7 +29,9 @@ const inRepositories = (count: number) => plural(count, 'repository', 'repositor
 
 /** Nome di un'operazione trovata sul server: "Push di 1 repository". */
 export const jobName = ({ info }: FoundJob): string => `${KINDS[info.kind] ?? 'Operazione'} di ${inRepositories(info.repos.length)}`;
-export const jobState = (job: FoundJob): string => (job.ended ? `${jobName(job)}: ${UNKNOWN}` : jobName(job));
+/** Com'è finita, se il server lo ricorda. */
+const jobOutcome = ({ info: { outcome } }: FoundJob): string => (!outcome || outcome.check ? UNKNOWN : outcome.ok ? 'riuscito' : outcome.code === 'cancelled' ? 'annullato' : 'non riuscito');
+export const jobState = (job: FoundJob): string => (job.ended ? `${jobName(job)}: ${jobOutcome(job)}` : jobName(job));
 
 export const runTitle = (run: GroupRun): string => `${WORDS[run.action].name} · ${run.scope || inRepositories(new Set(run.rows.map((r) => r.target.repo)).size)}`;
 

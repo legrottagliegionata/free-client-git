@@ -97,8 +97,8 @@ describe('Api con il server vero', () => {
     expect([staged[0]!.type, staged.at(-1)]).toEqual(['start', expect.objectContaining({ type: 'end', ok: true })]);
     const amended = await collect<JobLine>(api.run('w1', id, { op: 'commit', message: 'S3-1 rifatto', amend: true }));
     expect(amended.at(-1)).toMatchObject({ ok: true });
-    expect(await api.replaced('w1', id, 'refs/heads/feature/S3-1-prova')).toMatchObject({ commits: [{ subject: 'S3-1 prova' }] });
-    expect(await api.jobs('w1')).toEqual([]);
+    expect(await api.replaced('w1', id, 'refs/heads/feature/S3-1-prova')).toMatchObject({ commits: [{ subject: 'S3-1 prova' }], added: [{ subject: 'S3-1 rifatto' }], destination: 'origin/feature/S3-1-prova' });
+    expect(await api.jobs('w1')).toEqual([expect.objectContaining({ kind: 'commit', outcome: expect.objectContaining({ ok: true }) })]);
     expect(await api.cancel('nessuno')).toEqual({ cancelled: false });
   });
 
@@ -246,6 +246,44 @@ describe.each(['vero', 'finto'])('comportamenti condivisi: server %s', (kind) =>
     // Finita, resta nell'elenco con gli stessi esiti: chi ha ricaricato la pagina li trova lì. Annullarla non ha più effetto.
     expect(await subject.jobs('c1')).toEqual([{ ...known, results: [lines[1]], ended: expect.any(Number) }]);
     expect(await subject.cancel(job)).toEqual({ cancelled: false });
+  });
+
+  it('un\'operazione in corso si ritrova con il suo output e si annulla; finita, ne resta l\'esito. Di quelle sull\'indice no', async () => {
+    if (subject instanceof FakeApi) {
+      subject.jobList = [];
+      subject.ends.set('commit', { output: 'controllo i file\n' });
+      subject.hold('end:commit');
+    } else {
+      core.write('.git/hooks/pre-commit', '#!/bin/sh\necho "controllo i file"\nsleep 30\n');
+      chmodSync(join(core.path, '.git/hooks/pre-commit'), 0o755);
+      core.write('nuovo.txt', 'x\n');
+    }
+    const before = (await subject.jobs('c1')).length;
+    expect(await collect<JobLine>(subject.run('c1', id, { op: 'stage', paths: ['nuovo.txt'] }))).toEqual([{ type: 'start', job: expect.any(String) }, { type: 'end', ok: true, message: expect.any(String) }]);
+    expect((await subject.jobs('c1')).length).toBe(before);
+    const lines: JobLine[] = [];
+    const running = (async () => { for await (const line of subject.run('c1', id, { op: 'commit', message: 'x', amend: false })) lines.push(line); })();
+    await vi.waitFor(() => expect(lines).toEqual([{ type: 'start', job: expect.any(String) }, { type: 'output', text: 'controllo i file\n' }]));
+    const { job } = lines[0] as { job: string };
+    const found = async () => (await subject.jobs('c1')).find((j) => j.id === job);
+    expect(await found()).toEqual({ id: job, kind: 'commit', repos: [id], started: expect.any(Number), output: expect.stringContaining('controllo i file') });
+    expect(await subject.cancel(job)).toEqual({ cancelled: true });
+    await running;
+    const { type, ...outcome } = lines.at(-1) as Extract<JobLine, { type: 'end' }>;
+    expect([type, outcome]).toEqual(['end', { ok: false, code: 'cancelled', message: 'Operazione annullata' }]);
+    expect(await found()).toEqual({ id: job, kind: 'commit', repos: [id], started: expect.any(Number), ended: expect.any(Number), output: expect.stringContaining('controllo i file'), outcome });
+  }, 20_000);
+
+  it('due finestre che scrivono bozze a turno non se le cancellano', async () => {
+    const draft = (text: string, at: number) => ({ text, at, amend: null });
+    await subject.saveUi({ drafts: { [id]: { a: draft('di a', 1) } } });
+    await subject.saveUi({ drafts: { [id]: { b: draft('di b', 2) } } });
+    await subject.saveUi({ workspaces: { c1: { tabs: ['z'] } } });
+    await subject.saveUi({ drafts: { [id]: { a: { gone: 99 } } } });
+    const saved = await subject.saveUi({ drafts: { [id]: { a: draft('di a, ancora', 3) } } });
+    expect(saved['drafts']).toEqual({ [id]: { a: draft('di a, ancora', 3), b: draft('di b', 2) } });
+    await subject.saveUi({ drafts: { [id]: { a: { gone: 3 }, b: { gone: 2 } } } });
+    expect((await subject.ui())['drafts']).toEqual({});
   });
 
   it('lo stato dell\'interfaccia si unisce un workspace alla volta', async () => {

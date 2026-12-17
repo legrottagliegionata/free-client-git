@@ -326,7 +326,7 @@ describe('tab di un repository', () => {
     expect(textOf(page.all('app-repo-tab .bar')[0])).toContain('origin/feature/x 4 non in main');
     page.store.activate('b');
     await page.settle();
-    expect(textOf(page.all('app-repo-tab .branch')[0])).toContain(`HEAD staccato su ${sha(5).slice(0, 8)}`);
+    expect(textOf(page.all('app-branch-menu button')[0])).toContain(`HEAD staccato su ${sha(5).slice(0, 8)}`);
     expect(rows()[0]!.textContent).toContain('HEAD');
   });
 
@@ -380,7 +380,6 @@ describe('tab di un repository', () => {
       expect(api.diffed.at(-1)).toEqual({ path: 'src/Uno.java', source: { staged: false } });
       await page.click(page.byText('app-changes [role=option]', 'dopo.ts'));
       expect(api.diffed.at(-1)).toEqual({ path: 'dopo.ts', old: 'prima.ts', source: { staged: true } });
-      expect(page.all('app-changes button').length).toBe(0);
     });
 
     it('se rileggere il file non riesce lo si dice, con Riprova, e i suoi blocchi non si possono usare', async () => {

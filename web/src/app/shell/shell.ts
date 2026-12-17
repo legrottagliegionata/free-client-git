@@ -2,6 +2,7 @@ import { Dialog } from '@angular/cdk/dialog';
 import { Component, computed, effect, inject, untracked, viewChild } from '@angular/core';
 import { Api } from '../core/api';
 import { PageVersion } from '../core/page-version';
+import { Ops } from '../core/ops';
 import { Runs } from '../core/runs';
 import { Store } from '../core/store';
 import { Overview } from '../overview/overview';
@@ -107,6 +108,7 @@ export class Shell {
   protected readonly store = inject(Store);
   protected readonly version = inject(PageVersion);
   private readonly runs = inject(Runs);
+  private readonly ops = inject(Ops);
   private readonly dialog = inject(Dialog);
   protected readonly sidebar = viewChild(Sidebar);
   private readonly search = viewChild(RepoSearch);
@@ -121,7 +123,7 @@ export class Shell {
     // Un'azione di gruppo conta finché qualcuno non ne ha visto l'esito: ricaricando si perderebbe.
     effect(() => {
       const build = this.store.build();
-      if (build !== null) untracked(() => this.version.compare(build, this.dialog.openDialogs.length > 0 || this.runs.mine().length > 0 || isWriting()));
+      if (build !== null) untracked(() => this.version.compare(build, this.dialog.openDialogs.length > 0 || this.runs.mine().length > 0 || this.ops.list().length > 0 || isWriting()));
     });
   }
 

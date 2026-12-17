@@ -23,11 +23,12 @@ import type { RepoView } from './repo-view';
         <span class="grow"></span>
         @if (count(); as n) { <span class="count" role="img" [attr.aria-label]="n.about">@if (n.added) { <span class="added">+{{ n.added }}</span> } @if (n.removed) { <span class="removed">−{{ n.removed }}</span> }</span> }
       </header>
+      <ng-content />
       @if (view().diff.stale(); as why) {
         <p class="strip" role="alert"><app-icon name="warn" /><span>Le differenze non sono aggiornate. {{ why }}</span><button type="button" class="button small" (click)="view().readDiff(true)"><app-icon name="reload" />Riprova</button></p>
       }
-      @if (view().diff.value(); as diff) {
-        <app-diff-view [diff]="diff.view" [path]="it.path" [subject]="it.subject" [hunkAction]="hunkAction()" [busy]="busy() || !view().diffReady()" (hunk)="hunk.emit($event)" [attr.aria-busy]="view().diff.busy() || null" />
+      @if (shown()) {
+        <app-diff-view [diff]="shown()!" [path]="it.path" [subject]="it.subject" [hunkAction]="hunkAction()" [hunkIcon]="staged() ? 'minus' : 'plus'" [busy]="busy() || !view().diffReady() || view().diff.busy()" (hunk)="hunk.emit($event)" [attr.aria-busy]="view().diff.busy() || null" />
       } @else if (view().diff.error(); as why) {
         <app-empty class="compact" icon="warn" heading="Le differenze non si riescono a leggere" role="alert"><p>{{ why }}</p><button type="button" class="button small again" (click)="view().readDiff()"><app-icon name="reload" />Riprova</button></app-empty>
       } @else {
@@ -71,6 +72,9 @@ export class FileDiff {
     const from = 'sha' in file.source ? file.source.sha : String(file.source.staged);
     return { ...file, ...splitPath(file.path), subject: `${from} ${file.path}`, hint: [file.path, file.word].join('\n') };
   });
+  /** Di una rinomina il server controllerebbe il blocco contro un'altra versione delle differenze: si mette in stage solo per intero. */
+  protected readonly shown = computed(() => { const diff = this.view().diff.value(); return diff && (diff.file.old === undefined ? diff.view : { ...diff.view, hunkable: false }); });
+  protected readonly staged = computed(() => { const source = this.file()?.source; return source !== undefined && 'staged' in source && source.staged; });
   protected readonly count = computed(() => {
     const diff = this.view().diff.value()?.view;
     if (!diff || !diff.hunks.length || diff.truncated) return null;

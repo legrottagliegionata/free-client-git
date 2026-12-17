@@ -43,7 +43,7 @@ export class GroupRun {
   }
 }
 
-/** Operazione su un solo repository che questa pagina non ha avviato: di questa non si conoscono gli esiti. */
+/** Operazione su un solo repository che questa pagina non ha avviato. Finita, il suo esito è in info.outcome, se il server lo ricorda. */
 export interface FoundJob { ws: string; info: JobInfo; ended: boolean }
 
 /** Ciò che basta a riconoscere dopo un ricaricamento un'azione avviata da questa scheda, e a rifarne l'anteprima. */
@@ -116,8 +116,9 @@ export class Runs {
   }
 
   private followSingle(jobs: readonly { ws: string; info: JobInfo }[]): void {
-    const running = jobs.filter((j) => j.info.started < this.loadedAt);
-    const over = this.others().filter((old) => !running.some((j) => j.info.id === old.info.id)).map((old) => ({ ...old, ended: true }));
+    const running = jobs.filter((j) => j.info.started < this.loadedAt && j.info.ended === undefined);
+    const over = this.others().filter((old) => !running.some((j) => j.info.id === old.info.id))
+      .map((old) => ({ ...old, info: jobs.find((j) => j.info.id === old.info.id)?.info ?? old.info, ended: true }));
     this.others.set([...running.map((j) => ({ ...j, ended: false })), ...over]);
   }
 

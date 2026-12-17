@@ -1,5 +1,5 @@
 import { computed, effect, inject, Service, signal } from '@angular/core';
-import type { BranchInfo, Commit, CommitDetail, DiffView, RepoId, RepoStatus } from '../../../../shared/api';
+import type { BranchInfo, Commit, CommitDetail, DiffView, Replaced, RepoId, RepoStatus } from '../../../../shared/api';
 import { Api } from '../core/api';
 import { Reader } from '../core/reader';
 import { Store } from '../core/store';
@@ -21,6 +21,8 @@ export class RepoView {
   /** Le differenze insieme al file di cui sono: durante il passaggio a un altro file non si scambiano. */
   readonly diff = new Reader<{ file: FileItem; view: DiffView }>();
   readonly branches = new Reader<BranchInfo[]>();
+  /** Che cosa cambierebbe sul remoto con un push del branch attivo. */
+  readonly outgoing = new Reader<Replaced>();
   /** Commit scelto. Può non essere nel grafo, se è più vecchio di ciò che si è letto. */
   readonly selected = signal<string | null>(null);
   /** null finché non si sa se ci sono modifiche. */
@@ -36,6 +38,7 @@ export class RepoView {
   /** Il repository non ha ancora nessun commit. */
   readonly unborn = computed(() => this.status()?.head === null && this.status()?.error === undefined);
   readonly changes = computed(() => changedFiles(this.status()?.files ?? []));
+  private readonly groups = computed(() => { const { conflicts, unstaged, staged } = this.changes(); return [conflicts, unstaged, staged]; });
   /** Il commit scelto come lo conosce il grafo, se c'è. */
   readonly row = computed<Commit | null>(() => this.log.rows()[this.log.indexOf(this.selected())]?.commit ?? null);
   /** I dettagli del commit scelto: mai quelli di un altro, anche mentre i suoi stanno arrivando. */
@@ -45,7 +48,7 @@ export class RepoView {
   /** Versione del grafo a cui risalgono i dettagli. */
   private detailVersion: string | null = null;
   readonly files = computed<FileItem[]>(() => { const detail = this.shown(); return detail ? commitFiles(detail.sha, detail.files) : []; });
-  private readonly listed = computed(() => (this.panel() === 'changes' ? [...this.changes().unstaged, ...this.changes().staged] : this.files()));
+  private readonly listed = computed(() => (this.panel() === 'changes' ? this.groups().flat() : this.files()));
   /** File di cui si vedono le differenze: quello scelto, se c'è ancora, o il primo. */
   readonly file = computed<FileItem | null>(() => {
     const panel = this.panel();
@@ -53,10 +56,18 @@ export class RepoView {
     const key = this.chosen()[panel];
     return this.listed().find((f) => f.key === key) ?? this.listed()[0] ?? null;
   }, { equal: sameFile });
+  private readonly picked = signal<ReadonlySet<string>>(new Set());
+  /** I file modificati scelti insieme, tutti dello stesso elenco: c'è sempre almeno quello di cui si vedono le differenze. */
+  readonly picks = computed<ReadonlySet<string>>(() => {
+    const lead = this.panel() === 'changes' ? this.file()?.key : undefined;
+    const group = this.groups().find((g) => g.some((f) => f.key === lead));
+    if (lead === undefined || !group) return new Set();
+    return this.picked().has(lead) ? new Set(group.map((f) => f.key).filter((key) => this.picked().has(key))) : new Set([lead]);
+  });
   /** Ciò che si vede è il file scelto, aggiornato all'ultima lettura: solo allora si può agire sui suoi blocchi. */
   readonly diffReady = computed(() => { const diff = this.diff.value(); return diff !== null && sameFile(diff.file, this.file()) && this.diff.stale() === null; });
 
-  constructor(private readonly api: Api, private readonly ws: string, readonly repo: RepoId) {
+  constructor(private readonly api: Api, readonly ws: string, readonly repo: RepoId) {
     this.log = new CommitLog((query, signal) => api.log(ws, repo, query, signal));
     this.log.replacing = (next, vanished) => this.replacing(next, vanished);
     this.log.chosen = () => this.selected();
@@ -73,8 +84,21 @@ export class RepoView {
   }
 
   follow(status: RepoStatus | null): void {
+    const before = this.groups();
+    const lead = this.chosen().changes ?? before.flat()[0]?.key;
     this.status.set(status);
-    if (status && this.panel() === null) this.panel.set(status.files.length || status.head === null ? 'changes' : 'commit');
+    this.stayNear(before, lead);
+    if (status && this.panel() === null) this.panel.set(status.files.length || status.pending || status.head === null ? 'changes' : 'commit');
+  }
+
+  /** Il file scelto è uscito dal suo elenco, perché lo si è messo in stage o perché un altro programma lo ha cambiato: si passa al vicino. */
+  private stayNear(before: readonly FileItem[][], lead: string | undefined): void {
+    if (lead === undefined || this.groups().flat().some((f) => f.key === lead)) return;
+    const at = before.findIndex((g) => g.some((f) => f.key === lead));
+    const old = before[at] ?? [];
+    const from = old.findIndex((f) => f.key === lead);
+    const next = [...old.slice(from + 1), ...old.slice(0, Math.max(0, from)).reverse()].find((f) => this.groups()[at]!.some((now) => now.key === f.key));
+    this.chosen.update((all) => ({ ...all, changes: next?.key ?? null }));
   }
 
   /** Sceglie un commit senza cambiare pannello. hurry: se ne stanno scorrendo molti. */
@@ -134,6 +158,12 @@ export class RepoView {
     if (panel) this.chosen.update((all) => ({ ...all, [panel]: key }));
   }
 
+  /** Sceglie più file modificati; lead è quello di cui si vedono le differenze. */
+  pickFiles(keys: Iterable<string>, lead: string): void {
+    this.picked.set(new Set(keys));
+    this.choose(lead);
+  }
+
   /** again: lo stesso file, che nel frattempo può essere cambiato. */
   readDiff(again = false): void {
     const file = this.file();
@@ -146,12 +176,18 @@ export class RepoView {
 
   readBranches(): void { void this.branches.read((signal) => this.api.branches(this.ws, this.repo, signal), { keep: true }); }
 
+  readOutgoing(ref: string | null): void {
+    if (ref === null) this.outgoing.clear();
+    else void this.outgoing.read((signal) => this.api.replaced(this.ws, this.repo, ref, signal), { keep: true });
+  }
+
   /** La tab non si vede più: le risposte in arrivo non servono. */
   leave(): void {
     this.log.stop();
     this.detail.stop();
     this.diff.stop();
     this.branches.stop();
+    this.outgoing.stop();
   }
 }
 

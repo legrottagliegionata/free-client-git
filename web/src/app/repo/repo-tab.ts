@@ -1,10 +1,8 @@
 import { Component, computed, DestroyRef, effect, ElementRef, inject, input, signal, untracked, viewChild } from '@angular/core';
 import type { RepoId } from '../../../../shared/api';
-import { missingText, shortRef } from '../core/branch-state';
-import { marksOf, titleOf } from '../core/repos';
+import { Ops } from '../core/ops';
+import { titleOf } from '../core/repos';
 import { Store } from '../core/store';
-import { Marks } from '../shell/marks';
-import { Badge } from '../ui/badge';
 import { Hint } from '../ui/hint';
 import { Icon } from '../ui/icon';
 import { Segments, type Segment } from '../ui/segments';
@@ -13,6 +11,10 @@ import { Changes } from './changes';
 import { CommitDetail } from './commit-detail';
 import { FileDiff } from './file-diff';
 import { Graph } from './graph';
+import { JobOutput } from './job-output';
+import { PendingBanner } from './pending-banner';
+import { pushState } from './push-state';
+import { RepoActions } from './repo-actions';
 import { RepoViews, type Panel } from './repo-view';
 
 const SIDE = { start: 396, min: 300 };
@@ -20,49 +22,44 @@ const DIFF = { start: 0.36, min: 110 };
 /** Ciò che deve restare al grafo. */
 const GRAPH = { width: 450, height: 130 };
 
+const names = new Intl.ListFormat('it');
 const within = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 
 /** Tab di un repository: il grafo, le differenze del file scelto e, a destra, le modifiche o i dettagli di un commit. */
 @Component({
   selector: 'app-repo-tab',
-  imports: [Badge, Changes, CommitDetail, FileDiff, Graph, Hint, Icon, Marks, Segments, Splitter],
+  imports: [Changes, CommitDetail, FileDiff, Graph, Hint, Icon, JobOutput, PendingBanner, RepoActions, Segments, Splitter],
   template: `
-    <header class="bar">
-      <h1 class="unseen">{{ title() }}</h1>
-      @if (head(); as it) {
-        <span class="branch" [class.detached]="!it.branch" [appHint]="it.about"><app-icon [name]="it.branch ? 'branch' : 'commit'" /><span>{{ it.name }}</span>@if (!it.branch) { <span class="unseen">{{ it.about }}</span> }</span>
-        @if (it.upstream) { <span class="upstream" appHint="Branch remoto seguito da questo"><app-icon name="cloud" /><span>{{ it.upstream }}</span></span> } @else if (it.branch) { <app-badge>solo locale</app-badge> }
-        @if (missing(); as text) { <app-badge>{{ text }}</app-badge> }
-      } @else if (status()?.error; as why) { <span class="error">{{ why }}</span> } @else { <span class="bone"></span> }
-      <span class="grow"></span>
-      <app-marks [marks]="marks()" role="img" [attr.aria-label]="facts()" [appHint]="facts()" />
-    </header>
+    <header class="bar"><h1 class="unseen">{{ title() }}</h1><app-repo-actions [view]="view()" [status]="status()" [branch]="branch()" (explain)="explained.set(situation())" /></header>
+    <p class="unseen spoken" role="status">{{ ops.spoken() }}</p>
     <div class="work" #work>
       <div class="left">
+        @if (status(); as it) { @if (it.pending) { <app-pending-banner [view]="view()" [status]="it" (message)="toMessage()" /> } }
+        @if (strangers(); as text) {
+          <div class="strangers" role="alert"><app-icon name="warn" /><p>{{ text }}</p><button type="button" class="button small" (click)="actions().force()">Push forzato…</button>
+            <button type="button" class="button bare small" aria-label="Chiudi l’avviso" appHint="Chiudi" (click)="explained.set('')"><app-icon class="small" name="x" /></button></div>
+        }
+        @if (top(); as run) { <app-job-output class="flat" [run]="run" /> }
         <app-graph [view]="view()" [branch]="status()?.branch ?? null" [head]="status()?.head ?? null" (scope)="scope($event)" (enter)="toFiles()" />
         @if (hasDiff()) {
           <app-splitter direction="horizontal" label="Altezza delle differenze" [value]="diffHeight()" [min]="diffLimits().min" [max]="diffLimits().max" (moved)="store.setLayout({ diff: $event })" />
-          <app-file-diff [view]="view()" [style.height.px]="diffHeight()" />
+          <app-file-diff [view]="view()" [hunkAction]="hunkAction()" [busy]="current() !== null" (hunk)="hunk($event)" [style.height.px]="diffHeight()">@if (block(); as run) { <app-job-output class="flat" [run]="run" /> }</app-file-diff>
         }
       </div>
       <app-splitter direction="vertical" label="Larghezza del riquadro a destra" [value]="sideWidth()" [min]="sideLimits().min" [max]="sideLimits().max" (moved)="store.setLayout({ side: $event })" />
       <aside [style.width.px]="sideWidth()" aria-label="Modifiche e dettagli">
         <app-segments label="Riquadro" [options]="panels()" [value]="view().panel() ?? 'changes'" (valueChange)="view().panel.set($any($event))" />
         @if (view().panel() === 'commit') { <app-commit-detail [view]="view()" [branch]="status()?.branch ?? null" (reach)="reach($event)" /> }
-        @else if (view().panel() === 'changes') { <app-changes [view]="view()" /> }
+        @else if (view().panel() === 'changes') { <app-changes [view]="view()" [status]="status()" [branch]="branch()" /> }
       </aside>
     </div>
   `,
   styles: `
     :host { display: flex; flex-direction: column; height: 100%; min-width: 0; background: var(--panel); }
-    .bar { display: flex; flex: none; align-items: center; gap: 8px; min-width: 0; height: 51px; padding: 9px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
-    .branch, .upstream { display: flex; align-items: center; min-width: 0; }
-    .branch { flex: 0 1 auto; gap: 8px; height: 32px; padding-right: 4px; font-weight: 620; }
-    .branch > app-icon { color: var(--accent); }
-    .branch.detached > app-icon { color: var(--mod); }
-    .upstream { flex: 0 2 auto; gap: 6px; color: var(--muted); font-size: 12px; }
-    .branch > span:not(.unseen), .upstream > span { overflow: hidden; text-overflow: ellipsis; }
-    .error { overflow: hidden; text-overflow: ellipsis; }
+    .bar { flex: none; min-width: 0; }
+    .strangers { display: flex; flex: none; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; border-bottom: 1px solid color-mix(in srgb, var(--mod) 30%, transparent); background: var(--mod-bg); font-size: 12px; }
+    .strangers p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .strangers > app-icon { align-self: flex-start; margin-top: 4px; color: var(--mod); }
     .work { display: flex; flex: 1; min-height: 0; }
     .left { display: flex; flex: 1; flex-direction: column; min-width: 0; }
     app-graph { flex: 1; }
@@ -73,37 +70,53 @@ const within = (value: number, min: number, max: number) => Math.max(min, Math.m
 export class RepoTab {
   readonly repo = input.required<RepoId>();
   protected readonly store = inject(Store);
+  protected readonly ops = inject(Ops);
   private readonly views = inject(RepoViews);
   private readonly work = viewChild.required<ElementRef<HTMLElement>>('work');
   private readonly graph = viewChild.required(Graph);
   private readonly detail = viewChild(CommitDetail);
+  private readonly changes = viewChild(Changes);
+  protected readonly actions = viewChild.required(RepoActions);
   private readonly size = signal({ width: 0, height: 0 });
 
   protected readonly view = computed(() => { const id = this.repo(); const ws = this.store.active()!.id; return untracked(() => this.views.of(ws, id)); });
-  private readonly info = computed(() => this.store.repos().find((r) => r.id === this.repo()));
   protected readonly status = computed(() => this.store.status().get(this.repo()) ?? null);
   protected readonly title = computed(() => { const { name, place } = titleOf(this.store.repos(), this.repo()); return `${name} ${place}`.trim(); });
-  protected readonly head = computed(() => {
-    const status = this.status();
-    if (!status || status.error !== undefined) return null;
-    const { branch, upstream, head } = status;
-    if (branch !== null) return { branch, upstream, name: branch, about: head === null ? 'Branch attivo, ancora senza commit' : 'Branch attivo' };
-    return { branch: null, upstream: null, name: `HEAD staccato su ${head?.slice(0, 8)}`, about: 'Nessun branch attivo: un commit fatto qui non starebbe in nessun branch' };
-  });
   // Da sola, perché rileggere i branch costa e lo stato cambia più spesso.
   private readonly integration = computed(() => this.status()?.integration);
-  /** Commit del branch che non sono in quello di integrazione. */
-  protected readonly missing = computed(() => {
-    const { branch, integration } = this.status() ?? {};
-    const info = this.view().branches.value()?.find((b) => b.ref === `refs/heads/${branch}`);
-    return !info || !integration || shortRef(integration) === branch ? '' : missingText(info, integration);
+  protected readonly branch = computed(() => { const branch = this.status()?.branch; return this.view().branches.value()?.find((b) => b.ref === `refs/heads/${branch}`); });
+
+  // --- Operazioni
+  protected readonly current = computed(() => this.ops.current(this.view().ws, this.view().repo));
+  private readonly shownAt = (place: 'top' | 'diff') => computed(() => { const run = this.ops.at(this.view().ws, this.view().repo, place); return run && (run.slow() || run.ended()) ? run : null; });
+  protected readonly top = this.shownAt('top');
+  protected readonly block = this.shownAt('diff');
+  /** Branch e remoto com'erano quando si è chiesto perché il push non parte: appena cambiano, la spiegazione non vale più. */
+  protected readonly situation = computed(() => { const s = this.status(); return s ? [s.branch, s.head, s.ahead, s.behind, this.view().outgoing.value()?.remoteSha].join() : ''; });
+  protected readonly explained = signal('');
+  protected readonly strangers = computed(() => {
+    const [status, plan] = [this.status(), this.view().outgoing.value()];
+    if (!status || !plan || this.explained() !== this.situation() || pushState(status, this.branch(), plan).kind !== 'diverged') return '';
+    const { replaced } = plan.total;
+    const who = names.format(new Set(plan.commits.map((c) => c.author)));
+    const what = replaced === 1 ? `un commit di ${who} che non è mai passato da qui` : `${replaced} commit di ${who} che non sono mai passati da qui`;
+    const how = replaced === 1 ? 'riportalo nel tuo branch, oppure sostituiscilo apposta' : 'riportali nel tuo branch, oppure sostituiscili apposta';
+    return `${plan.destination} ha ${what}. Il push non è partito: prima ${how}.`;
   });
-  // Gli altri contatori sono già nella barra laterale: qui quelli del branch, e l'operazione rimasta in sospeso.
-  protected readonly marks = computed(() => { const info = this.info(); return info ? marksOf(info, this.status() ?? undefined).filter((m) => m.kind === 'op' || m.kind === 'push' || m.kind === 'pull') : []; });
-  protected readonly facts = computed(() => this.marks().map((m) => m.title).join(', '));
+  /** Di che cosa serve sapere i commit: solo se c'è da scegliere o da confermare. */
+  private readonly toSend = computed(() => {
+    const [status, info] = [this.status(), this.branch()];
+    return status?.branch && info?.upstream && !info.gone && status.ahead ? `refs/heads/${status.branch} ${status.head} ${status.ahead} ${status.behind}` : null;
+  });
+  protected readonly hunkAction = computed(() => {
+    const file = this.view().file();
+    if (!file || !('staged' in file.source) || file.letter === '!') return null;
+    return file.source.staged ? 'Togli il blocco dallo stage' : 'Metti in stage il blocco';
+  });
+
   protected readonly panels = computed<Segment[]>(() => {
-    const { unstaged, staged } = this.view().changes();
-    const count = new Set([...unstaged, ...staged].map((f) => f.path)).size;
+    const { conflicts, unstaged, staged } = this.view().changes();
+    const count = new Set([...conflicts, ...unstaged, ...staged].map((f) => f.path)).size;
     return [{ key: 'changes' satisfies Panel, label: 'Modifiche', ...(count ? { count, tone: 'mod' as const } : {}) }, { key: 'commit' satisfies Panel, label: 'Dettagli commit' }];
   });
 
@@ -155,6 +168,12 @@ export class RepoTab {
       const view = this.view();
       if (view.log.version() !== null && this.integration() !== undefined) untracked(() => view.readBranches());
     });
+    effect(() => {
+      const view = this.view();
+      const toSend = this.toSend();
+      view.log.version();
+      untracked(() => view.readOutgoing(toSend && toSend.split(' ')[0]!));
+    });
     effect(() => { if (this.view().log.gone() !== null) untracked(() => this.store.setGraphRef(this.repo(), null)); });
   }
 
@@ -167,6 +186,19 @@ export class RepoTab {
 
   protected async reach(sha: string): Promise<void> {
     if (await this.view().reach(sha)) this.graph().reveal(sha);
+  }
+
+  /** Il blocco è quello che si vede: percorso, lato e impronta vengono dalle differenze mostrate, non dal file scelto nel frattempo. */
+  protected hunk(hunk: number): void {
+    const view = this.view();
+    const diff = view.diff.value();
+    if (!diff || !view.diffReady() || view.diff.busy() || !('staged' in diff.file.source)) return;
+    this.ops.start(view.ws, view.repo, { op: 'hunk', path: diff.file.path, staged: diff.file.source.staged, hunk, digest: diff.view.digest }, 'diff');
+  }
+
+  protected toMessage(): void {
+    this.view().panel.set('changes');
+    setTimeout(() => this.changes()?.focusMessage());
   }
 
   protected toFiles(): void {

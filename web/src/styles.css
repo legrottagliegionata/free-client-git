@@ -135,6 +135,11 @@ button { cursor: pointer; }
 .field:disabled { border-color: var(--line); background: var(--panel2); color: var(--faint); }
 .field::placeholder { color: var(--faint); opacity: 1; }
 input[type=checkbox] { width: 15px; height: 15px; margin: 0; }
+/* Casella di una frase da confermare: contorno vuoto finché non la si segna, come nei pannelli. */
+input.check { display: grid; flex: none; place-items: center; border: 1.5px solid var(--edge); border-radius: 4px; appearance: none; background: none; }
+input.check:checked { border-color: var(--solid-line); background: var(--solid); }
+input.check:checked::before { content: ""; width: 9px; height: 5px; border: solid var(--on-solid); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+input.check:disabled { border-color: var(--line); }
 
 .card { overflow: hidden; border-radius: var(--radius-card); background: var(--panel); box-shadow: var(--shadow), 0 0 0 1px var(--line); }
 /* Una scheda taglia ciò che esce: il fuoco di ciò che arriva al bordo si disegna dentro. */

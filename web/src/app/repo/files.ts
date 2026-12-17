@@ -29,17 +29,25 @@ export function commitFiles(sha: string, files: readonly CommitFile[]): FileItem
 // In un conflitto git scrive un codice per lato: U, o la stessa lettera due volte.
 const conflicting = ({ index, worktree }: FileChange) => index === 'U' || worktree === 'U' || (index === worktree && (index === 'A' || index === 'D'));
 
-/** I file modificati, divisi tra fuori e dentro lo stage: lo stesso file può stare in tutti e due. */
-export function changedFiles(files: readonly FileChange[]): { unstaged: FileItem[]; staged: FileItem[] } {
+export interface ChangedFiles { conflicts: FileItem[]; unstaged: FileItem[]; staged: FileItem[] }
+
+/** I file modificati, divisi tra fuori e dentro lo stage: lo stesso file può stare in tutti e due. Quelli in conflitto stanno a parte. */
+export function changedFiles(files: readonly FileChange[]): ChangedFiles {
   const item = (file: FileChange, code: string, staged: boolean): FileItem => ({
     key: `${staged ? 'stage' : 'worktree'} ${file.path}`, path: file.path, ...(file.old !== undefined && (code === 'R' || code === 'C') ? { old: file.old } : {}),
     source: { staged }, ...look(code), added: null, removed: null,
   });
   return {
-    unstaged: files.filter((f) => f.worktree !== '.' || conflicting(f)).map((f) => item(f, conflicting(f) ? 'conflict' : f.worktree, false)),
+    conflicts: files.filter(conflicting).map((f) => item(f, 'conflict', false)),
+    unstaged: files.filter((f) => f.worktree !== '.' && !conflicting(f)).map((f) => item(f, f.worktree, false)),
     staged: files.filter((f) => f.index !== '.' && f.index !== '?' && !conflicting(f)).map((f) => item(f, f.index, true)),
   };
 }
+
+/** Un repository dentro questo: git ne registrerebbe solo un riferimento, quindi da qui non si mette in stage. */
+export const isNested = (file: FileItem): boolean => file.path.endsWith('/');
+/** I percorsi da mandare al server: togliere dallo stage una rinomina riguarda tutti e due i nomi. */
+export const pathsOf = (files: readonly FileItem[]): string[] => files.filter((f) => !isNested(f)).flatMap((f) => (f.old !== undefined && f.letter === 'R' ? [f.path, f.old] : [f.path]));
 
 /** Nome e cartella di un percorso. Un repository annidato finisce con la barra. */
 export function splitPath(path: string): { name: string; folder: string } {
