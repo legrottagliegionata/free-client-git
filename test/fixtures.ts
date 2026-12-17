@@ -13,6 +13,13 @@ export interface TestRepo {
   commit(message: string, files?: Record<string, string>): string;
 }
 
+/**
+ * Testo di un hook che aspetta la comparsa di un file. Finisce da solo se la cartella del file sparisce, e comunque dopo 60 secondi:
+ * un test interrotto a metà non deve lasciare processi in giro.
+ */
+export const waitFor = (file: string) =>
+  `end=$(($(date +%s) + 60)); while [ ! -e "${file}" ] && [ -d "${dirname(file)}" ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.05; done`;
+
 const SAVED = ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CEILING_DIRECTORIES', 'GITWORKSPACES_HOME'] as const;
 const saved: Record<string, string | undefined> = {};
 let counter = 0;

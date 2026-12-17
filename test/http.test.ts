@@ -10,7 +10,7 @@ import { systemFolderChooser } from '../server/desktop';
 import { startServer } from '../server/http/server';
 import { configDir, saveWorkspaces } from '../server/workspace/config';
 import { api, type Api } from './api';
-import { cleanupFixtures, makeRepo, type TestRepo } from './fixtures';
+import { cleanupFixtures, makeRepo, waitFor, type TestRepo } from './fixtures';
 
 type Running = Awaited<ReturnType<typeof startServer>>;
 const IS_WINDOWS = process.platform === 'win32';
@@ -421,7 +421,7 @@ describe('operazioni finite', () => {
     const [info] = (await client.get('/api/repos?ws=w9')).body as RepoInfo[];
     const hook = join(repo.path, '.git', 'hooks', 'pre-commit');
     mkdirSync(join(repo.path, '.git', 'hooks'), { recursive: true });
-    writeFileSync(hook, `#!/bin/sh\necho "controllo i file"\nwhile [ ! -f "${join(base, 'vai')}" ]; do sleep 0.05; done\necho "manca un test"\nexit 1\n`, { mode: 0o755 });
+    writeFileSync(hook, `#!/bin/sh\necho "controllo i file"\n${waitFor(join(base, 'vai'))}\necho "manca un test"\nexit 1\n`, { mode: 0o755 });
     repo.write('a.txt', 'a\n');
     await client.lines('/api/run', { ws: 'w9', repo: info!.id, operation: { op: 'stage', paths: ['a.txt'] } });
     const jobs = async () => (await client.get('/api/jobs?ws=w9')).body as JobInfo[];

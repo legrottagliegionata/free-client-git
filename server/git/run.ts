@@ -140,6 +140,17 @@ function killTree(pid: number, force: boolean): void {
   } catch { /* il gruppo è già terminato */ }
 }
 
+const alive = new Set<number>();
+const LAST_WORDS_MS = 150;
+// Git sta in un gruppo di processi a parte, che non finisce con il server: se il server cade o esce senza aspettare, lo ferma qui.
+// Prima con le buone, perché git tolga i suoi file di blocco. Solo un server chiuso di forza non può farlo.
+process.on('exit', () => {
+  if (alive.size === 0) return;
+  for (const pid of alive) killTree(pid, false);
+  if (!IS_WINDOWS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LAST_WORDS_MS);
+  for (const pid of alive) killTree(pid, true);
+});
+
 export function git(cwd: string, args: string[], opts: GitOptions & { raw: true }): Promise<Buffer>;
 export function git(cwd: string, args: string[], opts?: GitOptions): Promise<string>;
 export async function git(cwd: string, args: string[], opts: GitOptions = {}): Promise<string | Buffer> {
@@ -162,6 +173,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
         windowsHide: true,
       });
       const pid = child.pid;
+      if (pid !== undefined) alive.add(pid);
       const out = new StringDecoder('utf8');
       const err = new StringDecoder('utf8');
       let stdout = '';
@@ -185,6 +197,7 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
       const settle = () => {
         if (settled) return;
         settled = true;
+        if (pid !== undefined) alive.delete(pid);
         clearTimeout(timer);
         clearTimeout(silence);
         clearTimeout(escalation);

@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
@@ -11,6 +11,7 @@ import { openWindow } from '../server/desktop';
 import { saveInstance, stopRunning, verifyRequest } from '../server/instance';
 import { launch, shellEnvironment, usualPorts, type Launched } from '../server/launch';
 import { createLifetime, createPresence } from '../server/lifetime';
+import { waitFor } from './fixtures';
 
 const IS_MAC = process.platform === 'darwin';
 const IS_WINDOWS = process.platform === 'win32';
@@ -27,6 +28,11 @@ let env: Record<string, string>;
 let saved: NodeJS.ProcessEnv;
 const pids = new Set<number>();
 const children = new Set<ChildProcess>();
+/** Commit lenti avviati dai test: il gruppo di processi di git e dei suoi hook, e il file che li fa finire. */
+const slow = new Map<number, string>();
+const listProcesses = () => execFileSync('ps', ['-axo', 'pid=,pgid=,command='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).split('\n').filter(Boolean)
+  .map((line) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)!).map(([, pid, group, command]) => ({ pid: Number(pid), group: Number(group), command: command! }));
+const inGroup = (group: number) => listProcesses().filter((p) => p.group === group).map((p) => p.command);
 
 function script(file: string, text: string): string {
   mkdirSync(dirname(file), { recursive: true });
@@ -92,8 +98,8 @@ const session = async (url: string) => {
   return { status: reply.status, body: await reply.json() as { token: string; folder?: string } };
 };
 
-/** Un repository con una modifica in stage e un hook che dura finché non compare il file "basta". */
-async function slowRepo(): Promise<string> {
+/** Un repository con una modifica in stage e un hook che dura finché non compare il file "basta". stubborn: non si ferma nemmeno se glielo si chiede. */
+async function slowRepo(stubborn = false): Promise<string> {
   const repo = join(home, '..', 'repo');
   mkdirSync(repo);
   const git = (...args: string[]) => new Promise<void>((ok, ko) => execFile('git', args, { cwd: repo, env }, (error) => (error ? ko(error) : ok())));
@@ -101,7 +107,7 @@ async function slowRepo(): Promise<string> {
   await git('config', 'user.name', 'Prova');
   await git('config', 'user.email', 'prova@example.com');
   await git('config', 'commit.gpgsign', 'false');
-  script(join(repo, '.git', 'hooks', 'pre-commit'), `echo $$ > "${repo}.hook"; while [ ! -e "${repo}.basta" ]; do sleep 0.1; done`);
+  script(join(repo, '.git', 'hooks', 'pre-commit'), `${stubborn ? 'trap "" TERM; ' : ''}echo $$ > "${repo}.hook"; ${waitFor(`${repo}.basta`)}`);
   writeFileSync(join(repo, 'a.txt'), 'a');
   await git('add', '-A');
   mkdirSync(home);
@@ -117,7 +123,9 @@ async function slowCommit(url: string, repo: string): Promise<{ token: string; h
   const [info] = await (await fetch(`${origin}/api/repos?ws=w1`, { headers })).json() as { id: string }[];
   const reply = fetch(`${origin}/api/run`, { method: 'POST', headers, body: JSON.stringify({ ws: 'w1', repo: info!.id, operation: { op: 'commit', message: 'prova', amend: false } }) })
     .then((r) => r.text()).catch(() => '');
-  return { token, hook: Number(await until(() => lines(`${repo}.hook`)[0])), reply };
+  const hook = Number(await until(() => lines(`${repo}.hook`)[0]));
+  slow.set(listProcesses().find((p) => p.pid === hook)!.group, `${repo}.basta`);
+  return { token, hook, reply };
 }
 
 const bundle = (outfile: string, id: string) => build({
@@ -166,6 +174,9 @@ afterEach(async () => {
   children.clear();
   for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* già chiuso */ } }
   pids.clear();
+  // Un server chiuso di forza non ferma ciò che ha avviato: qui sopra lo fanno i test, quindi ci pensano loro.
+  for (const [group, stop] of slow) { writeFileSync(stop, ''); await until(() => inGroup(group).length === 0); }
+  slow.clear();
   for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
   Object.assign(process.env, saved);
 });
@@ -340,16 +351,47 @@ describe.skipIf(IS_WINDOWS)('avvio', () => {
     expect(lines(opened)).toEqual([]);
   });
 
-  it('Ctrl+C interrompe le operazioni in corso e chiude senza lasciare processi', async () => {
-    const repo = await slowRepo();
+  it.each([['normale', false], ['che non vuole fermarsi', true]])('Ctrl+C interrompe le operazioni in corso e chiude senza lasciare processi: hook %s', async (_name, stubborn) => {
+    const repo = await slowRepo(stubborn);
     const run = start(['--port', String(await freePort())]);
     const url = await openedUrl(0);
     const { hook, reply: commit } = await slowCommit(url, repo);
     run.child.kill('SIGINT');
     expect(await run.code).toBe(0);
     expect(alive(hook)).toBe(false);
+    for (const group of slow.keys()) expect(inGroup(group)).toEqual([]);
     expect(run.err()).toBe('');
     await commit;
+  }, 20_000);
+
+  it('Annulla ferma git e anche un hook che non vuole fermarsi', async () => {
+    const repo = await slowRepo(true);
+    start(['--port', String(await freePort())]);
+    const url = await openedUrl(0);
+    const { token, reply } = await slowCommit(url, repo);
+    const headers = { 'x-gitworkspaces-token': token, 'content-type': 'application/json' };
+    const jobs = await (await fetch(`${new URL(url).origin}/api/jobs?ws=w1`, { headers })).json() as { id: string }[];
+    await fetch(`${new URL(url).origin}/api/cancel`, { method: 'POST', headers, body: JSON.stringify({ job: jobs[0]!.id }) });
+    expect(await reply).toContain('"code":"cancelled"');
+    for (const group of slow.keys()) expect(inGroup(group)).toEqual([]);
+  }, 20_000);
+
+  it('se il server cade per un errore, git e un hook che non vuole fermarsi non restano in giro', async () => {
+    const repo = await slowRepo(true);
+    const entry = join(base, 'dist', 'caduta.js');
+    await build({
+      absWorkingDir: root, outfile: entry, bundle: true, format: 'esm', platform: 'node', target: 'node22', logLevel: 'error',
+      stdin: { resolveDir: root, loader: 'ts', contents: `import { git } from './server/git/run';\nvoid git(process.argv[2]!, ['commit', '-m', 'x'], { mode: 'write' });\nprocess.on('SIGUSR2', () => { throw new Error('caduta'); });` },
+    });
+    const run = start([repo], {}, entry);
+    const hook = Number(await until(() => lines(`${repo}.hook`)[0]));
+    const { group } = listProcesses().find((p) => p.pid === hook)!;
+    slow.set(group, `${repo}.basta`);
+    run.child.kill('SIGUSR2');
+    expect(await run.code).not.toBe(0);
+    expect(run.err()).toContain('caduta');
+    await until(() => inGroup(group).length === 0, 2_000).catch(() => {});
+    expect(inGroup(group)).toEqual([]);
   }, 20_000);
 
   it('dopo un aggiornamento la versione nuova prende il posto di quella attiva, sulla stessa porta e con lo stesso token', async () => {
