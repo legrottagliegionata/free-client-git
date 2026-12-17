@@ -1,8 +1,8 @@
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Operation, RepoInfo } from '../../shared/api';
+import type { Operation, RepoInfo, Seen } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
-import { readDiff } from './read';
+import { readDiff, readSeen } from './read';
 import { git, GitError, LOCK_MESSAGE } from './run';
 import type { Context } from './write';
 
@@ -137,7 +137,7 @@ async function commitFailure(repo: RepoInfo, stderr: string): Promise<GitError> 
   if (signing && (failedToSign || noSshKey)) {
     return new GitError('auth', 'La firma del commit non è riuscita: controlla la chiave di firma (GPG o SSH) e riprova', stderr);
   }
-  return new GitError('failed', 'Il commit non è riuscito: leggi l\'output di git qui sopra (un hook potrebbe averlo rifiutato)', stderr);
+  return new GitError('failed', 'Il commit non è riuscito: leggi l\'output di git (un hook potrebbe averlo rifiutato)', stderr);
 }
 
 /** Hash abbreviato per i messaggi; se git non risponde resta quello intero. */
@@ -194,8 +194,19 @@ async function settleMovedHead(repo: RepoInfo, before: string | null, expectedPa
     : `${short}, ma il messaggio non è quello che hai scritto: un hook o un altro programma potrebbe averlo cambiato, controllalo`;
 }
 
+/** Si registra solo ciò che l'utente aveva davanti: nello stesso indice e sullo stesso branch possono lavorare anche altri programmi. */
+async function requireUnchanged(repo: RepoInfo, seen: Seen): Promise<void> {
+  const now = await readSeen(repo.path);
+  const stale = (what: string) => new GitError('stale', `${what} nel frattempo: non è stato registrato nulla. Ricontrolla e riprova`);
+  if (now.branch !== seen.branch) throw stale(`Il branch attivo è cambiato${now.branch === null ? '' : ` (adesso è ${now.branch})`}`);
+  if (now.head !== seen.head) throw stale('L\'ultimo commit è cambiato');
+  if (now.pending !== seen.pending) throw stale(now.pending ? `È cominciato un ${now.pending}` : `Il ${seen.pending} in sospeso si è concluso`);
+  if (now.staged !== seen.staged) throw stale('Ciò che è in stage è cambiato');
+}
+
 export async function commitOperation(ctx: Context, op: Extract<Operation, { op: 'commit' }>): Promise<string> {
   const { repo } = ctx;
+  if (op.seen) await requireUnchanged(repo, op.seen);
   const merging = await exists(join((await repoPaths(repo.path)).gitDir, 'MERGE_HEAD'));
   const conflicted = unmergedNames(await git(repo.path, ['ls-files', '-u', '-z']));
   if (conflicted.length) return invalid(`Ci sono file in conflitto (${conflicted.join(', ')}): risolvili e mettili in stage prima del commit`);
@@ -231,6 +242,7 @@ export async function commitOperation(ctx: Context, op: Extract<Operation, { op:
       throw error.code === 'cancelled' ? error : await commitFailure(repo, error.stderr);
     }
     outcome = await settleMovedHead(repo, before, expectedParents, op.message, error.stderr);
+    ctx.caution?.();
   }
   const label = op.amend ? 'Commit corretto' : 'Commit creato';
   if (outcome !== null) return `${label}: ${outcome}`;

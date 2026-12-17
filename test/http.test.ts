@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, u
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { RepoInfo, RepoStatus, Workspace } from '../shared/api';
+import type { JobInfo, RepoInfo, RepoStatus, Workspace } from '../shared/api';
 import { systemFolderChooser } from '../server/desktop';
 import { startServer } from '../server/http/server';
 import { configDir, saveWorkspaces } from '../server/workspace/config';
@@ -378,6 +378,63 @@ describe('letture', () => {
     });
     expect((await client.get('/api/ui')).body.workspaces.w1).toEqual({ tabs: ['a9'] });
     expect((await client.put('/api/ui', { workspaces: ['w1'] })).status).toBe(400);
+  });
+});
+
+describe('bozze dei messaggi', () => {
+  const draft = (text: string, at: number) => ({ text, at, amend: null });
+  const read = async () => (await client.get('/api/ui')).body.drafts;
+
+  it('si uniscono per repository e per finestra: nessuna finestra cancella la bozza di un\'altra', async () => {
+    const other = await api(server);
+    await Promise.all(Array.from({ length: 10 }, (_, n) => [
+      client.put('/api/ui', { drafts: { r1: { a: draft(`a${n}`, n + 1) } } }),
+      other.put('/api/ui', { drafts: { r1: { b: draft(`b${n}`, n + 1) }, r2: { b: draft('altro', 5) } } }),
+    ]).flat());
+    expect(await read()).toEqual({ r1: { a: draft('a9', 10), b: draft('b9', 10) }, r2: { b: draft('altro', 5) } });
+    // Salvare tab e filtri non le tocca.
+    await client.put('/api/ui', { active: 'w1', workspaces: { w1: { tabs: [] } } });
+    expect((await read()).r1.a.text).toBe('a9');
+  });
+
+  it('una bozza si toglie solo se è ancora quella che si è vista', async () => {
+    await client.put('/api/ui', { drafts: { r3: { a: draft('vecchia', 1), b: draft('b', 1) } } });
+    await client.put('/api/ui', { drafts: { r3: { a: draft('nuova', 2) } } });
+    await client.put('/api/ui', { drafts: { r3: { a: { gone: 1 } } } });
+    expect((await read()).r3.a.text).toBe('nuova');
+    await client.put('/api/ui', { drafts: { r3: { a: { gone: 2 }, b: { gone: 1 } } } });
+    expect((await read()).r3).toBeUndefined();
+  });
+
+  it('restano limitate: cinque finestre per repository, le più recenti', async () => {
+    for (let n = 1; n <= 7; n++) await client.put('/api/ui', { drafts: { r4: { [`f${n}`]: draft(`t${n}`, n) } } });
+    expect(Object.keys((await read()).r4).sort()).toEqual(['f3', 'f4', 'f5', 'f6', 'f7']);
+    expect((await client.put('/api/ui', { drafts: [] })).status).toBe(400);
+  });
+});
+
+describe('operazioni finite', () => {
+  it.skipIf(IS_WINDOWS)('chi ha perso la risposta trova l\'output mentre arriva e l\'esito vero; di quelle sull\'indice non resta nulla', async () => {
+    const repo = await makeRepo();
+    const mine = workspace([repo], { id: 'w9' });
+    await client.put('/api/workspaces', [ws, mine]);
+    const [info] = (await client.get('/api/repos?ws=w9')).body as RepoInfo[];
+    const hook = join(repo.path, '.git', 'hooks', 'pre-commit');
+    mkdirSync(join(repo.path, '.git', 'hooks'), { recursive: true });
+    writeFileSync(hook, `#!/bin/sh\necho "controllo i file"\nwhile [ ! -f "${join(base, 'vai')}" ]; do sleep 0.05; done\necho "manca un test"\nexit 1\n`, { mode: 0o755 });
+    repo.write('a.txt', 'a\n');
+    await client.lines('/api/run', { ws: 'w9', repo: info!.id, operation: { op: 'stage', paths: ['a.txt'] } });
+    const jobs = async () => (await client.get('/api/jobs?ws=w9')).body as JobInfo[];
+    expect(await jobs()).toEqual([]);
+    const { job } = (await client.lines('/api/run', { ws: 'w9', repo: info!.id, operation: { op: 'commit', message: 'x', amend: false } }, () => true))[0] as { job: string };
+    await vi.waitFor(async () => expect((await jobs())[0]).toMatchObject({ id: job, kind: 'commit', output: 'controllo i file' }));
+    expect((await jobs())[0]!.ended).toBeUndefined();
+    writeFileSync(join(base, 'vai'), '');
+    await vi.waitFor(async () => expect((await jobs())[0]).toEqual({
+      id: job, kind: 'commit', repos: [info!.id], started: expect.any(Number), ended: expect.any(Number),
+      outcome: { ok: false, code: 'failed', message: expect.stringContaining('commit non è riuscito') }, output: 'controllo i file\nmanca un test',
+    }), 5_000);
+    await client.put('/api/workspaces', [ws]);
   });
 });
 

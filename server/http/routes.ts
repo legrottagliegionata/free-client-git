@@ -1,14 +1,16 @@
 import { readFile, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { ChangeKind, ErrorCode, GroupLine, GroupResult, GroupTarget, JobInfo, JobLine, LogPage, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
+import type { ChangeKind, ErrorCode, GroupLine, GroupResult, GroupTarget, JobInfo, JobLine, LogPage, Operation, Outcome, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { completeStatus, integrationRef, pushStates, readBranches } from '../git/branches';
-import { readCommit, readDiff, readLog, readLogState, readRefs, readTrunk, readReplaced, readStatus } from '../git/read';
-import { parallel, perform, type Outcome, type Priority } from '../git/queue';
+import { readCommit, readDiff, readLog, readLogState, readRefs, readTrunk, readStatus } from '../git/read';
+import { readOutgoing } from '../git/sync';
+import { parallel, perform, type Priority } from '../git/queue';
 import { GitError } from '../git/run';
 import { insideRepo, parseOperation, type Context } from '../git/write';
 import { watchRepos, type Watching } from '../watch';
 import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../workspace/autofetch';
+import { mergeDrafts } from '../workspace/drafts';
 import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
 import { discover, propose } from '../workspace/discover';
 import { outputTail, parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
@@ -73,11 +75,13 @@ export interface Deps {
 }
 
 const UI_BODY = 256 * 1024;
+/** Mettere in stage tutto può voler dire decine di migliaia di percorsi. */
+const RUN_BODY = 16 * 1024 * 1024;
 const LOG_LIMIT = 300;
 /** Oltre le pagine, per rileggere in una volta ciò che è già nel grafo. */
 const MAX_LOG_LIMIT = 50_000;
 const STATUS_PARALLEL = 8;
-// Esiti delle azioni di gruppo finite: abbastanza per ritrovarli dopo aver ricaricato la finestra, non un archivio.
+// Esiti delle operazioni finite: abbastanza per ritrovarli dopo aver ricaricato la finestra, non un archivio.
 const KEEP_DONE_MS = 10 * 60_000;
 const MAX_DONE = 20;
 const REPO_IDS = /^(?:[0-9a-f]{16}(?:,[0-9a-f]{16})*)?$/;
@@ -190,8 +194,8 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     for (const id of new Set([repo.id, ...affected])) changed(id, what);
   }
 
-  const jobs = new Map<string, { info: JobInfo; ws: string; controller: AbortController }>();
-  /** Azioni di gruppo finite da poco, dalla più vecchia. */
+  const jobs = new Map<string, { info: JobInfo; ws: string; controller: AbortController; output?: () => string }>();
+  /** Operazioni finite da poco, dalla più vecchia. */
   let done: { info: JobInfo; ws: string }[] = [];
   const settling = new Set<Promise<unknown>>();
   let closing = false;
@@ -204,22 +208,29 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     return outcome;
   }
 
+  /** Di ogni tipo si ricordano le ultime: i commit di una giornata non devono far dimenticare un'azione di gruppo. */
+  function remember(job: (typeof done)[number]): void {
+    const group = (j: typeof job) => j.info.targets !== undefined;
+    const alike = [...done.filter((j) => group(j) === group(job)), job].slice(-MAX_DONE);
+    done = [...done.filter((j) => group(j) !== group(job)), ...alike];
+  }
+
   /** Avvia un lavoro che continua anche se il browser se ne va: la prima riga porta l'id con cui annullarlo. */
-  async function startJob(stream: () => Stream, { ws, ...about }: { ws: string } & Pick<JobInfo, 'kind' | 'repos' | 'targets' | 'results'>, work: (out: Stream, signal: AbortSignal) => Promise<JobLine | void>): Promise<void> {
+  async function startJob(stream: () => Stream, { ws, ...about }: { ws: string } & Pick<JobInfo, 'kind' | 'repos' | 'targets' | 'results'>, work: (out: Stream, signal: AbortSignal) => Promise<Outcome | void>, output?: () => string): Promise<void> {
     // Nessun await tra questo controllo e la registrazione: una richiesta in volo durante close() non deve partire.
     if (closing) throw new HttpError(503, 'Il server si sta chiudendo');
     const id = randomUUID();
     const controller = new AbortController();
     const info: JobInfo = { id, started: Date.now(), ...about };
-    jobs.set(id, { info, ws, controller });
+    jobs.set(id, { info, ws, controller, output });
     const out = stream();
     out.write({ type: 'start', job: id } satisfies JobLine);
     const finished = (async () => {
-      let last: JobLine | void = undefined;
+      let last: Outcome | void = undefined;
       try { last = await work(out, controller.signal); } finally {
         jobs.delete(id);
-        if (info.results) done = [...done, { info: { ...info, ended: Date.now() }, ws }].slice(-MAX_DONE);
-        if (last) out.write(last);
+        if (!INDEX_ONLY.has(info.kind as Operation['op'])) remember({ info: { ...info, ended: Date.now(), ...(last ? { outcome: last } : {}), ...(output ? { output: output() } : {}) }, ws });
+        if (last) out.write({ type: 'end', ...last } satisfies JobLine);
         out.end();
       }
     })();
@@ -444,35 +455,37 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     {
       method: 'GET', path: '/api/replaced',
       async handler({ query }) {
-        const { repo } = await context(query);
-        try { return await readReplaced(repo.path, required(query, 'ref')); } catch (error) {
+        const { ws, repo } = await context(query);
+        try { return await readOutgoing(repo.path, required(query, 'ref'), ws); } catch (error) {
           if (error instanceof GitError && error.code === 'invalid') throw new HttpError(400, error.message, 'invalid');
           throw error;
         }
       },
     },
     {
-      method: 'POST', path: '/api/run',
+      method: 'POST', path: '/api/run', maxBody: RUN_BODY,
       async handler({ body, stream }) {
         if (closing) throw new HttpError(503, 'Il server si sta chiudendo');
         if (!isRecord(body) || typeof body.ws !== 'string' || typeof body.repo !== 'string') throw new HttpError(400, 'Indica workspace, repository e operazione', 'invalid');
         const operation = parseOperation(body.operation);
         const ws = await workspaceOf(body.ws);
         const repo = await repoOf(ws, body.repo);
+        const tail = outputTail();
         await startJob(stream, { ws: ws.id, kind: operation.op, repos: [repo.id] }, async (out, signal) => {
-          const ctx: Context = { repo, ws, signal, onOutput: (text) => out.write({ type: 'output', text } satisfies JobLine) };
-          return { type: 'end', ...await runOperation(ctx, operation) };
-        });
+          const onOutput = (text: string) => { tail.add(text); out.write({ type: 'output', text } satisfies JobLine); };
+          return runOperation({ repo, ws, signal, onOutput }, operation);
+        }, tail.read);
         return undefined;
       },
     },
     {
-      // Serve a ritrovare, dopo aver ricaricato la finestra, i lavori in corso e in coda, e gli esiti delle azioni di gruppo finite da poco.
+      // Serve a ritrovare, dopo aver ricaricato la finestra, i lavori in corso e in coda, e gli esiti di quelli finiti da poco.
       method: 'GET', path: '/api/jobs',
       async handler({ query }) {
         const ws = await workspaceOf(required(query, 'ws'));
         done = done.filter((job) => Date.now() - job.info.ended! <= KEEP_DONE_MS);
-        return [...jobs.values(), ...done].filter((job) => job.ws === ws.id).map((job) => job.info);
+        const running = [...jobs.values()].map(({ info, output, ...job }) => ({ ...job, info: output ? { ...info, output: output() } : info }));
+        return [...running, ...done].filter((job) => job.ws === ws.id).map((job) => job.info);
       },
     },
     {
@@ -515,12 +528,12 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       // Ogni finestra manda solo ciò che ha cambiato: si unisce al contenuto salvato, un workspace alla volta e una richiesta dopo l'altra.
       method: 'PUT', path: '/api/ui', maxBody: UI_BODY,
       async handler({ body }) {
-        if (!isRecord(body) || (body.workspaces !== undefined && !isRecord(body.workspaces))) throw new HttpError(400, 'Atteso un oggetto JSON', 'invalid');
-        const { workspaces, ...general } = body;
+        if (!isRecord(body) || (body.workspaces !== undefined && !isRecord(body.workspaces)) || (body.drafts !== undefined && !isRecord(body.drafts))) throw new HttpError(400, 'Atteso un oggetto JSON', 'invalid');
+        const { workspaces, drafts, ...general } = body;
         const done = uiWriting.then(async () => {
           const saved = await readUi();
           const merged = workspaces === undefined ? {} : { workspaces: { ...(isRecord(saved.workspaces) ? saved.workspaces : {}), ...workspaces } };
-          const next = { ...saved, ...general, ...merged };
+          const next = { ...saved, ...general, ...merged, ...(drafts === undefined ? {} : { drafts: mergeDrafts(saved.drafts, drafts) }) };
           await writeFileAtomic(uiFile(), JSON.stringify(next));
           return next;
         });

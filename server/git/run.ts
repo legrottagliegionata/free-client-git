@@ -25,6 +25,8 @@ export interface GitOptions {
 }
 
 export class GitError extends Error {
+  /** Non si sa se sul remoto è cambiato qualcosa: l'utente deve controllare. */
+  uncertain = false;
   constructor(public code: ErrorCode, message: string, public stderr = '', public stdout = '') {
     super(message);
     this.name = 'GitError';

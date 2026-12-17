@@ -1,13 +1,13 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ErrorCode, Operation } from '../../shared/api';
+import type { ErrorCode, Operation, Replaced, Workspace } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
 import { configValues, currentRef, moveHead, remoteNames, requireIdle, SHA, shaOf } from './branch-ops';
 import { HEADS, integrationRef, isProtected, REMOTES, sentUpstream, shortName, type RefRow } from './branches';
 import { headOf, invalid, lines, lockFailure, shortHash, words } from './commit';
 import { lastFetch, noteFetch } from './last-fetch';
-import { readRefs, wasTipOf } from './read';
+import { readRefs, readReplaced, wasTipOf } from './read';
 import { git, GitError, SilentError } from './run';
 import type { Context } from './write';
 
@@ -182,6 +182,15 @@ export async function pushDestination(path: string, row: RefRow, integration: st
   return pushTarget(path, row, await trackingOf(path, row), integration);
 }
 
+/** Che cosa cambierebbe un push del branch, e dove. */
+export async function readOutgoing(path: string, ref: string, ws: Workspace): Promise<Replaced> {
+  const found = await readReplaced(path, ref);
+  const row = (await readRefs(path)).find((r) => r.ref === ref);
+  if (!row) return invalid('Il branch indicato non esiste');
+  const { remote, branch } = await pushDestination(path, row, await integrationRef(path, ws));
+  return { ...found, destination: `${remote}/${branch}` };
+}
+
 interface PushLine { flag: string; summary: string }
 
 /** Righe di --porcelain del nostro refspec. Un hook può imitarle: con un solo indirizzo vale l'ultima, scritta da git dopo l'hook; con più indirizzi solo se sono quante ci si aspetta. */
@@ -240,7 +249,8 @@ async function settlePush(ctx: Context, { op, target, refspec, urls, trace, forc
   const { path } = ctx.repo;
   const name = `${target.remote}/${target.branch}`;
   const fail = (code: ErrorCode, message: string) => new GitError(code, message, error.stderr);
-  const uncertain = () => fail('cancelled', `Push annullato, ma ${name} potrebbe averlo già ricevuto: fai fetch per controllare`);
+  const doubt = (found: GitError) => Object.assign(found, { uncertain: true });
+  const uncertain = () => doubt(fail('cancelled', `Push annullato, ma ${name} potrebbe averlo già ricevuto: fai fetch per controllare`));
   if (error.code === 'cancelled') throw uncertain();
   const end = await pushEnd(trace);
   const tips = await Promise.all(urls.map((url) => remoteTip(ctx, target, url)));
@@ -260,9 +270,9 @@ async function settlePush(ctx: Context, { op, target, refspec, urls, trace, forc
     : `${name} non è a questo commit`;
 
   if (accepted === urls.length && arrived === urls.length) return own;
-  if (accepted > arrived) throw fail('failed', `Git ha segnalato che ${name} ha ricevuto il commit, ma non è stato possibile confermarlo: fai fetch per controllare${several ? `. ${state}` : ''}`);
+  if (accepted > arrived) throw doubt(fail('failed', `Git ha segnalato che ${name} ha ricevuto il commit, ma non è stato possibile confermarlo: fai fetch per controllare${several ? `. ${state}` : ''}`));
   if (end === 'hook') throw fail('failed', `L'hook pre-push ha fermato il push: leggi l'output. ${state}`);
-  if (several) throw fail('failed', `Il push su ${name} non risulta confermato da tutti gli indirizzi: leggi l'output di git. ${state}${pending}`);
+  if (several) throw doubt(fail('failed', `Il push su ${name} non risulta confermato da tutti gli indirizzi: leggi l'output di git. ${state}${pending}`));
   if (own.some((r) => /^\[(?:remote )?rejected\]/.test(r.summary))) {
     const refused = `Il push su ${name} è stato rifiutato: leggi l'output di git. `;
     if (arrived || unread) throw fail('failed', refused + state);
@@ -275,7 +285,7 @@ async function settlePush(ctx: Context, { op, target, refspec, urls, trace, forc
     throw fail('rejected', refused + state);
   }
   if (accessDenied(error.stderr)) throw fail('auth', `Push su ${name} non riuscito: ${DENIED}. ${state}`);
-  throw fail('failed', `Il push su ${name} si è interrotto: leggi l'output di git. ${state}${arrived ? '' : pending}`);
+  throw doubt(fail('failed', `Il push su ${name} si è interrotto: leggi l'output di git. ${state}${arrived ? '' : pending}`));
 }
 
 /** Come git push -u, che però non funziona quando si invia un hash. */
@@ -304,6 +314,7 @@ export async function pushOperation(ctx: Context, op: Extract<Operation, { op: '
   }
   const target = await pushTarget(path, row, tracked, integration);
   const name = `${target.remote}/${target.branch}`;
+  if (op.destination !== undefined && op.destination !== name) throw new GitError('stale', `Nel frattempo è cambiata la destinazione, che adesso è ${name}: nulla è stato inviato. Ricontrolla e riprova`);
   // on-demand e only invierebbero anche i submodule: di quella configurazione si tiene solo il controllo.
   const submodules = ['check', 'on-demand', 'only'].includes((await configValues(path, 'push.recurseSubmodules')).at(-1) ?? '') ? 'check' : 'no';
   const urls = lines(await git(path, ['remote', 'get-url', '--push', '--all', target.remote]));
@@ -346,6 +357,7 @@ export async function pushOperation(ctx: Context, op: Extract<Operation, { op: '
   if (existed && created) {
     note += urls.length === 1 ? `. ${name} non esisteva più sul remoto ed è stato ricreato` : `. ${name} non esisteva su ${created} indirizzi di ${urls.length} ed è stato creato`;
   }
+  if (note) ctx.caution?.();
   if (results.length === urls.length && results.every((r) => r.flag === '=')) return `${name} è già aggiornato: ${short}${note}`;
   return `${op.op === 'forcePush' ? 'Push forzato' : 'Push'} su ${name}: ${short}${note}`;
 }

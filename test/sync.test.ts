@@ -771,6 +771,9 @@ describe('push', () => {
     const MISSING = `${X} contiene commit che qui mancano: fai fetch e integrali prima di riprovare`;
     const MOVED = `${X} non è più al commit mostrato: fai fetch e ricontrolla prima di sostituirlo`;
 
+    /** Dove git non ha detto com'è finita, o il remoto lo smentisce, l'esito è da controllare: né riuscito né fallito. */
+    const doubtful = (message: string) => ([CONFIRMED, STOPPED, 'Il push su origin/lavoro non risulta confermato'].some((start) => message.startsWith(start)) ? { check: true } : {});
+
     /** Cosa risponde il remoto dopo il push. "fermo": com'era prima che git lo leggesse. */
     type Tip = 'nostro' | 'altro' | 'assente' | 'illeggibile' | 'fermo';
     interface World { repo: TestRepo; /** Comando che porta il remoto nello stato voluto. */ become: string; tip: Tip }
@@ -870,9 +873,9 @@ describe('push', () => {
       if (tip === 'altro') expect(actual).toBe(start);
       if (tip === 'assente') expect(actual).toBeUndefined();
       if (code === null) {
-        expect(end).toMatchObject({ ok: true });
+        expect(end).toMatchObject({ ok: true, check: true });
         expect(end.message).toMatch(/connessione/);
-      } else expect(end).toEqual({ type: 'end', ok: false, code, message });
+      } else expect(end).toEqual({ type: 'end', ok: false, code, message, ...doubtful(message) });
       if (!force) expect(upstreamOf(repo, 'lavoro')).toBe(code === null ? 'refs/remotes/origin/lavoro' : '');
     });
 
@@ -915,7 +918,7 @@ describe('push', () => {
       setup(repo, second);
       const end = await push(repo, 'lavoro');
       if (message === null) expect(end).toMatchObject({ ok: true });
-      else expect(end).toEqual({ type: 'end', ok: false, code: 'failed', message });
+      else expect(end).toEqual({ type: 'end', ok: false, code: 'failed', message, ...doubtful(message) });
       expect(upstreamOf(repo, 'lavoro')).toBe(message === null ? 'refs/remotes/origin/lavoro' : '');
     });
 
@@ -1012,7 +1015,7 @@ describe('push', () => {
       expect(existsSync(asked)).toBe(true);
       cancelledAt = Date.now();
       await client.post('/api/cancel', { job });
-      expect(last(await running)).toMatchObject({ ok: false, code: 'cancelled' });
+      expect(last(await running)).toMatchObject({ ok: false, code: 'cancelled', check: true });
       expect(Date.now() - cancelledAt).toBeLessThan(5000);
     }, 40_000);
   });
@@ -1102,7 +1105,7 @@ describe('push', () => {
       if (line.type === 'output' && line.text.includes('ricevuto')) void client.post('/api/cancel', { job });
     }));
     expect(refsOf(repo.remote!)['refs/heads/main']).toBe(mine);
-    expect(end).toMatchObject({ ok: false, code: 'cancelled' });
+    expect(end).toMatchObject({ ok: false, code: 'cancelled', check: true });
     expect(end.message).toMatch(/potrebbe/);
     expect(end.message).toMatch(/fetch/);
   });
@@ -1129,6 +1132,24 @@ describe('push', () => {
     expect(end).toMatchObject({ ok: false, code: 'failed' });
     expect(end.message).toMatch(/più indirizzi/);
     expect(end.message).toMatch(/main è a questo commit su 1 di 2, 1 non controllabile/);
+  });
+});
+
+describe('un push va solo dove l\'utente ha visto', () => {
+  it('con una destinazione diversa da quella mostrata dà "stale" e non invia nulla', async () => {
+    const repo = await withDevelop();
+    repo.git('switch', '-q', '-c', 'feature/S3-9');
+    repo.commit('mio');
+    const before = refsOf(repo.remote!);
+    const at = { ref: 'refs/heads/feature/S3-9', sha: sha(repo) };
+    expect(await result(repo, { op: 'push', ...at, destination: 'origin/altro' })).toMatchObject({ ok: false, code: 'stale', message: expect.stringContaining('origin/feature/S3-9') });
+    expect(refsOf(repo.remote!)).toEqual(before);
+    expect(await result(repo, { op: 'push', ...at, destination: 'origin/feature/S3-9' })).toMatchObject({ ok: true });
+    const old = sha(repo);
+    repo.git('commit', '-q', '--amend', '-m', 'corretto');
+    const force = { op: 'forcePush', ref: at.ref, sha: sha(repo), remoteSha: old };
+    expect(await result(repo, { ...force, destination: 'origin/altro' })).toMatchObject({ ok: false, code: 'stale' });
+    expect(await result(repo, { ...force, destination: 'origin/feature/S3-9' })).toMatchObject({ ok: true });
   });
 });
 
@@ -1247,7 +1268,17 @@ describe('commit sostituiti da un push forzato', () => {
   it('con il remoto già contenuto nel branch non c\'è nulla da sostituire', async () => {
     const { repo, old } = await shared();
     repo.commit('sopra');
-    expect(await readReplaced(repo.path, 'refs/heads/feature/S3-4-d')).toEqual({ remoteSha: old, commits: [], integrated: true });
+    expect(await readReplaced(repo.path, 'refs/heads/feature/S3-4-d')).toMatchObject({ remoteSha: old, commits: [], integrated: true });
+  });
+
+  it('dice anche che cosa prende il posto, da quale commit, verso dove e quanti sono in tutto', async () => {
+    const { repo, old } = await shared();
+    repo.git('commit', '-q', '--amend', '-m', 'corretto');
+    const top = repo.commit('in più');
+    const reply = await client.get(`/api/replaced?ws=w1&repo=${await repoId(repo.path)}&ref=refs/heads/feature/S3-4-d`);
+    const found = reply.body as Replaced;
+    expect(found).toMatchObject({ sha: top, remoteSha: old, destination: 'origin/feature/S3-4-d', total: { added: 2, replaced: 1 } });
+    expect([found.commits.map((c) => c.subject), found.added.map((c) => c.subject)]).toEqual([['mio'], ['in più', 'corretto']]);
   });
 
   it('elenca al massimo 100 commit', async () => {
@@ -1258,6 +1289,7 @@ describe('commit sostituiti da un push forzato', () => {
     const found = await readReplaced(repo.path, 'refs/heads/feature/S3-4-d');
     expect(found.remoteSha).toBe(tip);
     expect(found.commits).toHaveLength(100);
+    expect(found.total).toEqual({ added: 0, replaced: 105 });
     expect(found.integrated).toBe(false);
   });
 

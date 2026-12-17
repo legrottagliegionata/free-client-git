@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { JobLine, Operation, Workspace } from '../shared/api';
+import type { JobLine, Operation, RepoStatus, Workspace } from '../shared/api';
 import { startServer } from '../server/http/server';
 import { repoId } from '../server/workspace/discover';
 import { saveWorkspaces } from '../server/workspace/config';
@@ -418,6 +418,63 @@ describe('blocchi sulle righe giuste', () => {
 });
 
 describe('commit', () => {
+  describe('si registra solo ciò che l\'utente ha visto', () => {
+    /** Ciò che mostra l'interfaccia: lo stato letto adesso. */
+    const seen = async (repo: TestRepo) => {
+      const { head, branch, pending, staged: mark } = (await client.lines(`/api/status?ws=w1&repo=${await idOf(repo.path)}`))[0] as RepoStatus;
+      return { head, branch, pending, staged: mark ?? null };
+    };
+    const commit = async (repo: TestRepo, view: unknown, amend = false) => last(await run(repo, { op: 'commit', message: 'mio', amend, seen: view }));
+
+    it('se nulla è cambiato il commit si fa', async () => {
+      const repo = await fresh();
+      repo.write('a.txt', 'a\n');
+      repo.git('add', 'a.txt');
+      const view = await seen(repo);
+      repo.write('b.txt', 'fuori dallo stage\n');
+      expect(await commit(repo, view)).toMatchObject({ ok: true });
+      expect(repo.git('show', '--name-only', '--format=%s', 'HEAD').split('\n').filter(Boolean)).toEqual(['mio', 'a.txt']);
+    });
+
+    it('un file messo in stage da altri dopo l\'ultima lettura, o un contenuto diverso dello stesso file, dà "stale" e non registra nulla', async () => {
+      for (const [file, text] of [['di-un-agente.txt', 'x\n'], ['a.txt', 'altro contenuto\n']] as const) {
+        const repo = await fresh();
+        repo.write('a.txt', 'a\n');
+        repo.git('add', 'a.txt');
+        const view = await seen(repo);
+        repo.write(file, text);
+        repo.git('add', file);
+        const before = snapshot(repo);
+        expect(await commit(repo, view), file).toMatchObject({ ok: false, code: 'stale', message: expect.stringContaining('stage') });
+        expect(snapshot(repo)).toEqual(before);
+      }
+    });
+
+    it('un amend non corregge il commit che un altro ha fatto nel frattempo', async () => {
+      const repo = await fresh();
+      const view = await seen(repo);
+      const other = repo.commit('di un agente');
+      expect(await commit(repo, view, true)).toMatchObject({ ok: false, code: 'stale' });
+      expect(repo.git('rev-parse', 'HEAD').trim()).toBe(other);
+    });
+
+    it('non finisce su un altro branch, anche se è fermo sullo stesso commit', async () => {
+      const repo = await fresh();
+      repo.write('a.txt', 'a\n');
+      repo.git('add', 'a.txt');
+      const view = await seen(repo);
+      repo.git('switch', '-q', '-c', 'altro');
+      expect(await commit(repo, view)).toMatchObject({ ok: false, code: 'stale', message: expect.stringContaining('branch') });
+    });
+
+    it('la forma di "seen" si controlla', async () => {
+      const repo = await fresh();
+      for (const wrong of [1, {}, { head: 1, branch: null, pending: null, staged: null }, { head: null, branch: null, pending: 'boh', staged: null }, { head: null, branch: null, pending: null, staged: null, altro: 1 }]) {
+        expect((await client.post('/api/run', { ws: 'w1', repo: await idOf(repo.path), operation: { op: 'commit', message: 'x', amend: false, seen: wrong } })).status).toBe(400);
+      }
+    });
+  });
+
   it('il messaggio conserva una riga che inizia con #', async () => {
     const repo = await fresh();
     repo.write('a.txt', 'a\n');
@@ -630,6 +687,7 @@ describe('commit, esiti veri', () => {
     const end = last(lines);
     expect(end).toMatchObject({ ok: true });
     expect(end.message).toMatch(/hook finale/);
+    expect(end.check).toBe(true); // riuscito, ma da leggere
     expect(repo.git('rev-parse', 'HEAD').trim()).not.toBe(head);
     expect(repo.git('log', '-1', '--format=%s').trim()).toBe('nuovo');
   });

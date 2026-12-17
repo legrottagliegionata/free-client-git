@@ -1,4 +1,4 @@
-import type { ErrorCode, Operation } from '../../shared/api';
+import type { Operation, Outcome } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
 import { cancelled, GitError, MAX_NETWORK } from './run';
 import { execute, type Context } from './write';
@@ -118,7 +118,7 @@ export async function parallel<T>(items: T[], limit: number, work: (item: T) => 
 
 export const UNREADABLE = 'Impossibile leggere il repository: controlla che la cartella esista ancora';
 
-export interface Outcome { ok: boolean; code?: ErrorCode; message: string }
+export type { Outcome };
 
 const NETWORK_OPERATIONS: ReadonlySet<Operation['op']> = new Set(['fetch', 'pull', 'push', 'forcePush']);
 
@@ -132,6 +132,7 @@ export async function perform(
   const { signal } = ctx;
   const order = ++requests; // subito: leggere il percorso può durare di più per chi ha chiesto prima
   let started = false;
+  let caution = false;
   try {
     if (signal.aborted) throw cancelled();
     let key: string;
@@ -142,15 +143,15 @@ export async function perform(
       await check?.();
       if (signal.aborted) throw cancelled();
       started = true;
-      return execute(ctx, operation);
+      return execute({ ...ctx, caution: () => { caution = true; } }, operation);
     };
     background.get(key)?.abort();
     // Lo strumento di merge resta aperto finché l'utente lo usa: in coda bloccherebbe tutto il resto.
     const message = operation.op === 'mergetool' ? await unqueued(key, work)
       : await inTurn({ key, priority: NETWORK_OPERATIONS.has(operation.op) ? priority : null, order, signal }, work);
-    return { ok: true, message, started };
+    return { ok: true, message, started, ...(caution ? { check: true as const } : {}) };
   } catch (error) {
-    if (error instanceof GitError) return { ok: false, code: error.code, message: error.message, started };
+    if (error instanceof GitError) return { ok: false, code: error.code, message: error.message, started, ...(error.uncertain ? { check: true as const } : {}) };
     process.stderr.write(`Errore di un'operazione: ${error instanceof Error ? error.message : String(error)}\n`);
     return { ok: false, code: 'failed', message: 'Operazione non riuscita per un errore interno', started };
   }

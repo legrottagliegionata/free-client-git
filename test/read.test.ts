@@ -270,6 +270,47 @@ describe('letture', () => {
     }
   });
 
+  it('una sola riga oltre il limite si taglia senza spezzare un carattere fatto di due unità', async () => {
+    for (const [name, lead] of [['pari.txt', ''], ['dispari.txt', 'x']] as const) {
+      const repo = await makeRepo();
+      repo.write(name, `${lead}${'😀'.repeat(1_100_000)}\n`);
+      const { truncated, hunks } = await readDiff(repo.path, { staged: false }, { path: name });
+      const line = hunks[0]!.lines[0]!;
+      expect([truncated, !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(line), line.endsWith('😀'), line.length > 1_999_990], name).toEqual([true, true, true, true]);
+    }
+  });
+
+  it('l\'impronta di ciò che è in stage cambia con contenuto, modo e nomi; non con i file fuori dallo stage', async () => {
+    const repo = await makeRepo();
+    repo.commit('base', { 'a.txt': 'a\n', 'b.txt': 'b\n' });
+    const mark = async () => (await readStatus(await info(repo))).staged;
+    expect(await mark()).toBeUndefined();
+    repo.write('a.txt', 'uno\n');
+    expect(await mark()).toBeUndefined();
+    repo.git('add', 'a.txt');
+    const one = await mark();
+    expect(one).toMatch(/^[0-9a-f]{64}$/);
+    repo.write('a.txt', 'due\n');
+    repo.write('nuovo.txt', 'n\n');
+    expect(await mark()).toBe(one);
+    repo.git('add', 'a.txt');
+    const two = await mark();
+    expect(two).not.toBe(one);
+    repo.git('mv', 'b.txt', 'c.txt');
+    expect(await mark()).not.toBe(two);
+  });
+
+  it('di un merge in sospeso dà il messaggio che git ha preparato, senza i commenti', async () => {
+    const repo = await makeRepo();
+    repo.git('switch', '-q', '-c', 'altro');
+    repo.commit('altro', { 'a.txt': 'altro\n' });
+    repo.git('switch', '-q', 'main');
+    repo.commit('mio', { 'a.txt': 'mio\n' });
+    expect((await readStatus(await info(repo))).message).toBeUndefined();
+    try { repo.git('merge', 'altro'); } catch { /* il conflitto è voluto */ }
+    expect(await readStatus(await info(repo))).toMatchObject({ pending: 'merge', message: 'Merge branch \'altro\'' });
+  });
+
   it('nessuna lettura modifica l\'index', async () => {
     const repo = await makeRepo({ remote: true });
     repo.commit('uno', { 'tracciato.txt': 'a\n' });

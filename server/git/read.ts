@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, open, readFile, readlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Commit, CommitDetail, CommitFile, DiffView, FileChange, Pending, Replaced, RepoInfo, RepoStatus, Signature } from '../../shared/api';
+import type { Commit, CommitDetail, CommitFile, DiffView, FileChange, Pending, Replaced, RepoInfo, RepoStatus, Seen, Signature } from '../../shared/api';
 import { repoPaths } from '../workspace/discover';
 import { lastFetch } from './last-fetch';
 import { git, GitError } from './run';
@@ -25,11 +25,12 @@ export async function pendingOperation(gitDir: string): Promise<Pending> {
   return null;
 }
 
-interface Parsed { head: string | null; branch: string | null; upstream: string | null; ahead: number; behind: number; stash: number; files: FileChange[] }
+interface Parsed { head: string | null; branch: string | null; upstream: string | null; ahead: number; behind: number; stash: number; files: FileChange[]; staged?: string }
 
 function parseStatus(out: string): Parsed {
   const s: Parsed = { head: null, branch: null, upstream: null, ahead: 0, behind: 0, stash: 0, files: [] };
   const tokens = out.split('\0');
+  const staged: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
     const fields = (n: number) => t.split(' ').slice(n).join(' '); // i percorsi possono contenere spazi
@@ -44,19 +45,39 @@ function parseStatus(out: string): Parsed {
     else if (t.startsWith('2 ')) s.files.push({ path: fields(9), old: tokens[++i]!, index: t[2]!, worktree: t[3]! });
     else if (t.startsWith('u ')) s.files.push({ path: fields(10), index: t[2]!, worktree: t[3]! });
     else if (t.startsWith('? ')) s.files.push({ path: t.slice(2), index: '?', worktree: '?' });
+    // "1 XY sub mH mI mW hH hI percorso": modo e contenuto nell'indice, più i nomi.
+    if (/^[12] [^.]/.test(t)) { const [, , , , mode, , , blob] = t.split(' '); const { path, old = '' } = s.files.at(-1)!; staged.push([t[2], mode, blob, path, old].join('\0')); }
   }
+  if (staged.length) s.staged = sha256(staged.join('\0\0'));
   return s;
+}
+
+const STATUS = ['-c', 'status.renames=true', '-c', `diff.orderFile=${NULL_DEVICE}`, 'status', '--porcelain=v2', '--branch', '-z'];
+
+/** Ciò che un commit registrerebbe adesso, nella stessa forma dello stato. */
+export async function readSeen(path: string): Promise<Seen> {
+  const [out, { gitDir }] = await Promise.all([git(path, [...STATUS, '--untracked-files=no']), repoPaths(path)]);
+  const { head, branch, staged = null } = parseStatus(out);
+  return { head, branch, staged, pending: await pendingOperation(gitDir) };
+}
+
+const MAX_MESSAGE = 8_000;
+/** Il messaggio preparato da git per il commit che conclude un merge. */
+async function mergeMessage(gitDir: string): Promise<string | undefined> {
+  const text = await readFile(join(gitDir, 'MERGE_MSG'), 'utf8').catch(() => '');
+  return text.split('\n').filter((line) => !line.startsWith('#')).join('\n').trim().slice(0, MAX_MESSAGE) || undefined;
 }
 
 export async function readStatus(repo: RepoInfo): Promise<RepoStatus> {
   const [out, remotes, paths] = await Promise.all([
-    git(repo.path, ['-c', 'status.renames=true', '-c', `diff.orderFile=${NULL_DEVICE}`, 'status', '--porcelain=v2', '--branch', '--show-stash', '--untracked-files=all', '-z']),
+    git(repo.path, [...STATUS, '--show-stash', '--untracked-files=all']),
     git(repo.path, ['remote']),
     repoPaths(repo.path),
   ]);
   const [pending, fetchedAt] = await Promise.all([pendingOperation(paths.gitDir), lastFetch(paths)]);
+  const message = pending === 'merge' ? await mergeMessage(paths.gitDir) : undefined;
   return {
-    id: repo.id, ...parseStatus(out), otherAhead: 0, pending,
+    id: repo.id, ...parseStatus(out), otherAhead: 0, pending, ...(message === undefined ? {} : { message }),
     lastFetch: fetchedAt,
     hasRemote: remotes.trim() !== '',
     integration: null,
@@ -160,18 +181,22 @@ export async function wasTipOf(path: string, ref: string, sha: string): Promise<
 }
 
 /**
- * Commit che un push forzato del branch toglierebbe dal remoto, secondo l'ultimo fetch.
+ * Commit che un push forzato del branch toglierebbe dal remoto, e quelli che vi porterebbe, secondo l'ultimo fetch.
  * integrated: il commit remoto è già passato dal branch locale, quindi non si perde il lavoro di altri.
  */
-export async function readReplaced(path: string, ref: string): Promise<Replaced> {
+export async function readReplaced(path: string, ref: string): Promise<Omit<Replaced, 'destination'>> {
   const refs = await readRefs(path);
   const local = ref.startsWith('refs/heads/') ? refs.find((r) => r.ref === ref) : undefined;
   if (!local) throw new GitError('invalid', 'Il branch indicato non esiste');
   const remote = local.upstream?.startsWith('refs/remotes/') ? refs.find((r) => r.ref === local.upstream) : undefined;
   if (!remote) throw new GitError('invalid', 'Il branch non segue un branch remoto esistente');
-  const { commits } = await readLog(path, { ref: `${local.sha}..${remote.sha}`, skip: 0, limit: MAX_REPLACED });
+  const only = async (of: string, not: string) => (await readLog(path, { ref: `${not}..${of}`, skip: 0, limit: MAX_REPLACED })).commits;
+  const [commits, added, counts] = await Promise.all([
+    only(remote.sha, local.sha), only(local.sha, remote.sha), git(path, ['rev-list', '--left-right', '--count', `${local.sha}...${remote.sha}`]),
+  ]);
+  const [ahead = 0, behind = 0] = counts.trim().split(/\s+/).map(Number);
   const integrated = commits.length === 0 || await wasTipOf(path, ref, remote.sha);
-  return { remoteSha: remote.sha, commits, integrated };
+  return { remoteSha: remote.sha, commits, integrated, sha: local.sha, added, total: { added: ahead, replaced: behind } };
 }
 
 // Opzioni che rendono l'output indipendente dalla configurazione dell'utente e impediscono di scrivere l'index.
@@ -322,7 +347,10 @@ function firstPart(hunks: DiffView['hunks']): { hunks: DiffView['hunks']; trunca
       chars += hunk.lines[n]!.length + 1;
       lines++;
       if (chars <= MAX_DIFF_CHARS && lines <= MAX_DIFF_LINES) continue;
-      const kept = lines === 1 ? [hunk.lines[0]!.slice(0, MAX_DIFF_CHARS)] : hunk.lines.slice(0, n);
+      const only = hunk.lines[0]!;
+      // Un carattere può occupare due unità: se il taglio cade in mezzo si torna indietro di una.
+      const end = MAX_DIFF_CHARS - Number(/[\uD800-\uDBFF]/.test(only[MAX_DIFF_CHARS - 1] ?? ''));
+      const kept = lines === 1 ? [only.slice(0, end)] : hunk.lines.slice(0, n);
       return { hunks: [...hunks.slice(0, h), ...(kept.length ? [{ ...hunk, lines: kept }] : [])], truncated: true };
     }
   }

@@ -20,6 +20,8 @@ export interface RepoStatus {
   upstream: string | null; ahead: number; behind: number; otherAhead: number;
   files: FileChange[]; stash: number; pending: Pending; lastFetch: number | null; hasRemote: boolean;
   integration: string | null;
+  staged?: string;                               // impronta di ciò che è in stage; assente se non c'è nulla
+  message?: string;                              // di un merge in sospeso: il messaggio che git ha preparato
 }
 export type BranchState = 'new' | 'unpublished' | 'diverged' | 'ahead' | 'behind' | 'done' | 'check' | 'pushed';
 export interface BranchInfo {
@@ -45,22 +47,32 @@ export interface CommitFile { code: string; path: string; old?: string; added: n
 export interface CommitDetail { sha: string; parents: string[]; refs: string[]; author: Signature; committer: Signature; body: string; files: CommitFile[] }
 export interface DiffView { digest: string; binary: boolean; truncated: boolean; hunkable: boolean; // hunkable: i blocchi si possono mettere in stage uno a uno
   header: string; hunks: { header: string; lines: string[] }[] }
-export interface Replaced { remoteSha: string; commits: Commit[]; integrated: boolean }
+/** Che cosa cambierebbe sul remoto con un push del branch, secondo l'ultimo fetch. commits: quelli che un push forzato toglierebbe. */
+export interface Replaced {
+  remoteSha: string; commits: Commit[]; integrated: boolean;
+  sha: string; added: Commit[];                  // il branch locale, e i suoi commit che il remoto non ha
+  total: { added: number; replaced: number };    // gli elenchi hanno al massimo 100 voci
+  destination: string;                           // dove andrebbe il push: "origin/x"
+}
+/** Ciò che mostrava l'interfaccia quando l'utente ha chiesto il commit: se non è più così, il commit non si fa. */
+export interface Seen { head: string | null; branch: string | null; pending: Pending; staged: string | null }
 
 export type Operation =
   | { op: 'stage' | 'unstage'; paths: string[] }
   | { op: 'hunk'; path: string; staged: boolean; hunk: number; digest: string }
-  | { op: 'commit'; message: string; amend: boolean }
+  | { op: 'commit'; message: string; amend: boolean; seen?: Seen }
   | { op: 'fetch' } | { op: 'pull' }
-  | { op: 'push'; ref: string; sha: string }
-  | { op: 'forcePush'; ref: string; sha: string; remoteSha: string }
+  | { op: 'push'; ref: string; sha: string; destination?: string }  // destination: quella che l'utente ha visto
+  | { op: 'forcePush'; ref: string; sha: string; remoteSha: string; destination?: string }
   | { op: 'createBranch'; name: string; from: string }
   | { op: 'switch'; ref: string }
   | { op: 'mergetool' };
 export type ErrorCode = 'locked' | 'stale' | 'rejected' | 'diverged' | 'protected' | 'dirty' | 'auth' | 'noRemote' | 'cancelled' | 'invalid' | 'failed';
+/** check: l'esito va letto e controllato. È riuscito con una riserva, oppure non si sa se sul remoto è cambiato qualcosa. */
+export interface Outcome { ok: boolean; code?: ErrorCode; message: string; check?: true }
 export type JobLine =
   | { type: 'start'; job: string } | { type: 'output'; text: string }
-  | { type: 'end'; ok: boolean; code?: ErrorCode; message: string };
+  | { type: 'end' } & Outcome;
 
 export type GroupAction = 'fetch' | 'pull' | 'push';
 export interface GroupTarget {
@@ -77,12 +89,14 @@ export interface GroupResult {
 }
 export type GroupLine = { type: 'start'; job: string } | GroupResult; // la prima riga porta l'id per /api/cancel
 /**
- * Lavoro in corso o in coda. started, ended: millisecondi. Solo per le azioni di gruppo: targets e results, gli esiti arrivati
- * finora; e restano nell'elenco per qualche minuto anche finite (ended), per chi nel frattempo ha perso la risposta.
+ * Lavoro in corso o in coda. started, ended: millisecondi. Resta nell'elenco per qualche minuto anche finito (ended), per chi nel
+ * frattempo ha perso la risposta; non quelli che toccano solo l'indice. targets e results, gli esiti arrivati finora, solo per le
+ * azioni di gruppo; output, la fine di ciò che ha scritto git, e outcome solo per le altre.
  */
 export interface JobInfo {
   id: string; kind: Operation['op'] | `group-${GroupAction}`; repos: RepoId[]; started: number;
   targets?: GroupTarget[]; results?: GroupResult[]; ended?: number;
+  output?: string; outcome?: Outcome;
 }
 /**
  * Quanto è ampio un cambiamento. index: solo l'indice o un'operazione in sospeso di quel repository. refs: riferimenti, HEAD o
@@ -91,3 +105,7 @@ export interface JobInfo {
 export type ChangeKind = 'index' | 'refs' | 'worktrees';
 /** what assente: può essere cambiato tutto. */
 export type ServerEvent = { type: 'changed'; repo: RepoId; what?: ChangeKind } | { type: 'workspaces' } | { type: 'alive'; build?: string };
+/** Il messaggio di commit che si sta scrivendo. amend: quello con cui si corregge il commit head, se lo si è cominciato; on: la correzione è attiva. */
+export interface SavedDraft { text: string; at: number; amend: { head: string; text: string; on: boolean } | null }
+/** Bozze per repository e per finestra: due finestre sullo stesso repository non si cancellano a vicenda. */
+export type Drafts = Record<RepoId, Record<string, SavedDraft>>;

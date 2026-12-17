@@ -1,5 +1,5 @@
 import { isAbsolute, posix } from 'node:path';
-import type { Operation, RepoInfo, Workspace } from '../../shared/api';
+import type { Operation, RepoInfo, Seen, Workspace } from '../../shared/api';
 import { createBranchOperation, mergetoolOperation, switchOperation } from './branch-ops';
 import { commitOperation, hunkOperation, invalid, pathspecOperation } from './commit';
 import { fetchOperation, pullOperation, pushOperation } from './sync';
@@ -11,6 +11,8 @@ export interface Context {
   onOutput(text: string): void;
   /** Da chiamare se l'output serve anche quando l'esito è positivo. */
   keepOutput?(): void;
+  /** Da chiamare se l'operazione riesce con una riserva che l'utente deve leggere. */
+  caution?(): void;
   /** Nessuno ha chiesto l'operazione: git non deve aprire richieste di credenziali. */
   unattended?: boolean;
 }
@@ -41,6 +43,20 @@ function text(value: Record<string, unknown>, name: string): string {
   return typeof found === 'string' && found !== '' && !found.includes('\0') ? found : invalid(`Il campo "${name}" dell'operazione non è valido`);
 }
 
+const PENDING: readonly unknown[] = ['rebase', 'merge', 'cherry-pick', 'revert', null] satisfies Seen['pending'][];
+
+function seenOf(value: unknown): Seen {
+  const wrong = () => invalid('Il campo "seen" dell\'operazione non è valido');
+  if (!isRecord(value)) return wrong();
+  exact(value, ['head', 'branch', 'pending', 'staged']);
+  const { head, branch, pending, staged } = value;
+  if ([head, branch, staged].some((part) => part !== null && typeof part !== 'string') || !PENDING.includes(pending)) return wrong();
+  return value as unknown as Seen;
+}
+
+/** La destinazione di un push che l'utente ha visto, se indicata. */
+const shown = (value: Record<string, unknown>) => (value.destination === undefined ? {} : { destination: text(value, 'destination') });
+
 /** Controlla con rigore la forma di un'operazione ricevuta dal browser. */
 export function parseOperation(value: unknown): Operation {
   if (!isRecord(value)) return invalid('Operazione mancante o non valida');
@@ -67,10 +83,10 @@ export function parseOperation(value: unknown): Operation {
       return { op: 'hunk', path, staged: value.staged, hunk: value.hunk, digest: text(value, 'digest') };
     }
     case 'commit': {
-      exact(value, ['op', 'message', 'amend']);
+      exact(value, ['op', 'message', 'amend', 'seen']);
       if (typeof value.amend !== 'boolean') return invalid('Il campo "amend" deve essere vero o falso');
       if (typeof value.message !== 'string' || value.message.trim() === '' || value.message.includes('\0')) return invalid('Scrivi il messaggio del commit');
-      return { op: 'commit', message: value.message, amend: value.amend };
+      return { op: 'commit', message: value.message, amend: value.amend, ...(value.seen === undefined ? {} : { seen: seenOf(value.seen) }) };
     }
     case 'fetch':
     case 'pull':
@@ -78,11 +94,11 @@ export function parseOperation(value: unknown): Operation {
       exact(value, ['op']);
       return { op: value.op };
     case 'push':
-      exact(value, ['op', 'ref', 'sha']);
-      return { op: 'push', ref: text(value, 'ref'), sha: text(value, 'sha') };
+      exact(value, ['op', 'ref', 'sha', 'destination']);
+      return { op: 'push', ref: text(value, 'ref'), sha: text(value, 'sha'), ...shown(value) };
     case 'forcePush':
-      exact(value, ['op', 'ref', 'sha', 'remoteSha']);
-      return { op: 'forcePush', ref: text(value, 'ref'), sha: text(value, 'sha'), remoteSha: text(value, 'remoteSha') };
+      exact(value, ['op', 'ref', 'sha', 'remoteSha', 'destination']);
+      return { op: 'forcePush', ref: text(value, 'ref'), sha: text(value, 'sha'), remoteSha: text(value, 'remoteSha'), ...shown(value) };
     case 'createBranch':
       exact(value, ['op', 'name', 'from']);
       return { op: 'createBranch', name: text(value, 'name'), from: text(value, 'from') };

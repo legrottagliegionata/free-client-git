@@ -82,6 +82,7 @@ export async function moveHead(ctx: Context, move: Move): Promise<string> {
   if (await move.arrived() && (created || move.creates === undefined)) {
     if (!failure) return '';
     ctx.keepOutput?.();
+    ctx.caution?.();
     return ' (un hook finale è stato interrotto o è fallito: controlla l\'output)';
   }
   if (!failure) throw new GitError('failed', 'Git non ha segnalato errori ma il branch non è quello atteso: controlla lo stato del repository');
