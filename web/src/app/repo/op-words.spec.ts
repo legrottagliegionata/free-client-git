@@ -40,6 +40,12 @@ describe('che cosa si dice di un\'operazione finita', () => {
     expect(say(push, { ok: false, code: 'failed', message: 'Si è interrotto', check: true })).toMatchObject({ tone: 'doubt', fetch: true });
   });
 
+  it('se in stage è rimasto un testo non visto lo si dice, con i file, e non si propone un fetch', () => {
+    const said = say({ op: 'stage', paths: ['a.ts'] }, { ok: false, code: 'stale', files: ['a.ts'], check: true, message: 'In stage c\'è un testo che non hai visto' });
+    expect(said).toMatchObject({ tone: 'doubt', text: expect.stringContaining('un testo che non hai visto'), files: ['a.ts'], fetch: false });
+    expect(said.title).not.toContain('non messo in stage');
+  });
+
   it('di un esito ignoto si dice che non si sa, e che cosa controllare', () => {
     expect(say(push, null)).toMatchObject({ tone: 'doubt', title: 'Push: esito non noto', fetch: true });
     expect(say(commit, null)).toMatchObject({ tone: 'doubt', title: 'Commit: esito non noto', next: expect.stringContaining('ultimi commit'), retry: false });

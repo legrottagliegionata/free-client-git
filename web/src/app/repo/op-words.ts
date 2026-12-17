@@ -102,7 +102,7 @@ export function describeRun(about: About, outcome: Outcome | null, output: strin
   if (outcome.ok) return { ...said, tone: outcome.check ? 'doubt' : 'ok', title: outcome.message, openOutput: outcome.check === true && output !== '', next: outcome.check ? 'È riuscito, ma leggi com’è andata.' : '' };
   const remote = remoteWords({ ok: false, code: outcome.code, output });
   // Né riuscito né fallito: lo sa solo il remoto.
-  if (outcome.check) return { ...said, tone: 'doubt', title: `${nameOf(about)}: esito da controllare`, text: sentence(outcome.message), files: outcome.files ?? [], fetch: true, remote };
+  if (outcome.check) return { ...said, tone: 'doubt', title: `${nameOf(about)}: esito da controllare`, text: sentence(outcome.message), files: outcome.files ?? [], fetch: SENDS.has(about.kind), remote };
   const found = { ...said, ...failure(about, outcome, output), remote };
   return { ...found, retry: found.retry && !FROM_BUTTON.has(about.kind), openOutput: found.openOutput && output !== '' && remote === '' };
 }

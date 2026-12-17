@@ -219,6 +219,28 @@ describe('stage e unstage', () => {
       expect([only, staged(repo)]).toEqual([{ type: 'end', ok: false, code: 'stale', files: ['nuovo.txt'], message: 'È cambiato dopo che l\'hai visto: controllalo e riprova' }, ['a.txt', 'b.txt']]);
     });
 
+    it.skipIf(IS_WINDOWS).each([['libero dopo un po\'', 0.7], ['occupato a lungo', 4]])('se per rimettere ciò che c\'era l\'indice è %s', async (_name, secs) => {
+      const repo = await fresh();
+      repo.commit('base', { 'a.txt': 'a\n', '.gitattributes': 'a.txt filter=agente\n' });
+      repo.write('a.txt', 'visto\n');
+      const filter = join(repo.path, '.git', 'agente');
+      writeFileSync(filter, '#!/bin/sh\necho agente > "$1"\ncat "$1"\n', { mode: 0o755 });
+      const marks = await listed(repo);
+      repo.git('config', 'filter.agente.clean', `'${filter}' %f`);
+      // Appena git add ha scritto l'indice, un altro programma lo prende.
+      const lock = join(repo.path, '.git', 'index.lock');
+      hook(repo, 'post-index-change', `[ -f .git/gia ] && exit 0\ngit diff --cached --quiet -- a.txt && exit 0\n: > .git/gia\n: > '${lock}'\n(sleep ${secs}; rm -f '${lock}') >/dev/null 2>&1 &`);
+      const start = performance.now();
+      const end = last(await run(repo, { op: 'stage', paths: ['a.txt'], seen: [{ path: 'a.txt', mark: marks['a.txt'] }] }));
+      if (secs < 2) expect([end.ok, end.code, end.files, index(repo, 'a.txt')]).toEqual([false, 'stale', ['a.txt'], 'a\n']);
+      else {
+        // Il testo nuovo è rimasto in stage: dire "non messo in stage", o solo "riprova", sarebbe falso.
+        expect([end.ok, end.check, end.files, index(repo, 'a.txt')]).toEqual([false, true, ['a.txt'], 'agente\n']);
+        expect(end.message).toMatch(/in stage c'è un testo che non hai visto.*prima del commit/i);
+        expect(performance.now() - start).toBeLessThan(4_000);
+      }
+    }, 15_000);
+
     it('un file riscritto uguale, come fa un editor che salva, non si rifiuta; con la data rimessa com\'era si vede lo stesso che è cambiato', async () => {
       const repo = await fresh();
       repo.commit('base', { 'a.txt': 'a\n', 'b.txt': 'b\n' });

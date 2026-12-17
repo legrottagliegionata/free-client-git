@@ -60,6 +60,24 @@ const CHANGED = (files: readonly string[]) => (files.length === 1 ? 'È cambiato
 const pathsOf = (files: readonly SeenFile[]) => files.flatMap((f) => [f.path, ...(f.old === undefined ? [] : [f.old])]);
 const changedError = (files: readonly SeenFile[]) => { const names = files.map((f) => f.path); return Object.assign(new GitError('stale', CHANGED(names)), { files: names }); };
 
+/** Per quanto si riprova a rimettere in stage ciò che c'era, se un altro programma sta usando l'indice. In millisecondi. */
+const PUT_BACK_MS = 2_000;
+const PUT_BACK_EVERY_MS = 100;
+
+/** Ciò che non si riesce a rimettere com'era va detto: in stage c'è un testo che l'utente non ha visto, e finirebbe nel commit. */
+async function putBack(path: string, lines: readonly string[], moved: readonly SeenFile[]): Promise<void> {
+  const until = performance.now() + PUT_BACK_MS;
+  for (;;) {
+    try { await git(path, ['update-index', '-z', '--index-info'], { mode: 'write', input: `${lines.join('\0')}\0` }); return; } catch (error) {
+      if (!(error instanceof GitError)) throw error;
+      if (error.code === 'locked' && performance.now() < until) { await new Promise((ok) => setTimeout(ok, PUT_BACK_EVERY_MS)); continue; }
+      const files = moved.map((f) => f.path);
+      const what = files.length === 1 ? 'il file è cambiato mentre ci entrava, e non si è riusciti a rimetterlo com\'era. Controllalo' : 'i file sono cambiati mentre ci entravano, e non si è riusciti a rimetterli com\'erano. Controllali';
+      throw Object.assign(new GitError('stale', `In stage c'è un testo che non hai visto: ${what} prima del commit`, error.stderr), { files, uncertain: true });
+    }
+  }
+}
+
 /**
  * Mette in stage solo il contenuto controllato: un file che cambia mentre git lo aggiunge torna, in stage, com'era prima.
  * Restituisce quelli rimasti fuori per questo.
@@ -75,7 +93,7 @@ async function addChecked(path: string, files: readonly SeenFile[], marks: Reado
   const back = new Set(pathsOf(moved));
   const none = '0'.repeat((await git(path, ['hash-object', '--stdin'], { input: '' })).trim().length);
   const lines = [...[...back].map((name) => `0 ${none}\t${name}`), ...entries.filter((line) => back.has(line.slice(line.indexOf('\t') + 1)))];
-  await git(path, ['update-index', '-z', '--index-info'], { mode: 'write', input: `${lines.join('\0')}\0` });
+  await putBack(path, lines, moved);
   return moved;
 }
 
