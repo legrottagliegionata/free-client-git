@@ -121,6 +121,34 @@ describe('osservatore', () => {
       watching.close();
     }, 15_000);
 
+    it('i file temporanei di git e degli editor non dicono nulla, e uno sconosciuto riguarda solo la cartella in cui sta', async () => {
+      const { repo, path, wt, quiet, watching } = await watched();
+      const gitDir = wt('rev-parse', '--absolute-git-dir').toString().trim();
+      for (const name of ['COMMIT_EDITMSG', '.COMMIT_EDITMSG.swp', '.COMMIT_EDITMSG.swx', '4913', 'COMMIT_EDITMSG~', '#COMMIT_EDITMSG#', '.#COMMIT_EDITMSG', 'index.stash.4242', '.DS_Store', 'TAG_EDITMSG']) {
+        writeFileSync(join(gitDir, name), 'x');
+      }
+      expect(await quiet()).toEqual([]);
+      writeFileSync(join(gitDir, 'uno-strumento'), 'x');
+      expect(await quiet()).toEqual(['wt index']);
+      repo.git('worktree', 'lock', path);
+      expect(await quiet()).toEqual(['wt index']);
+      writeFileSync(join(repo.path, '.git', 'config.worktree'), '');
+      expect(await quiet()).toEqual(['main refs', 'wt refs']);
+      watching.close();
+    }, 15_000);
+
+    it('uno stash cambia i file solo dove è fatto', async () => {
+      const { path, wt, quiet, watching } = await watched();
+      writeFileSync(join(path, 'b.txt'), '1');
+      wt('add', '-A');
+      await quiet();
+      wt('stash', 'push', '-q');
+      expect(new Set(await quiet())).toEqual(new Set(['main shared', 'wt refs']));
+      wt('stash', 'pop', '-q');
+      expect(new Set(await quiet())).toEqual(new Set(['main shared', 'wt refs']));
+      watching.close();
+    }, 15_000);
+
     it('l\'elenco dei worktree cambia quando se ne aggiunge, sposta o toglie uno', async () => {
       const { repo, path, quiet, watching } = await watched();
       repo.git('worktree', 'add', '-b', 'terzo', `${path}-3`);

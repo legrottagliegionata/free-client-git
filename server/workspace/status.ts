@@ -1,17 +1,31 @@
 import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { RepoId, RepoInfo, RepoStatus, Workspace } from '../../shared/api';
+import type { ChangeKind, RepoId, RepoInfo, RepoStatus, Workspace } from '../../shared/api';
 import { completeStatus, HEADS, integrationChoices, integrationFrom, pushStates, REMOTES, type RefRow } from '../git/branches';
 import { lastFetch } from '../git/last-fetch';
 import { parallel } from '../git/queue';
-import { countStash, hasRemotes, pendingOperation, readFiles, readRefs, STASH, type Files } from '../git/read';
+import { countStash, gitIdentity, hasRemotes, pendingOperation, readFiles, readRefs, STASH, type Files } from '../git/read';
 import { repoPaths } from './discover';
 import { Memory } from './memory';
 
 const PARALLEL = 8;
 
 /** Ciò che solo git status sa dire di una cartella: HEAD e i file cambiati. Vale finché non cambiano il suo indice o il suo HEAD. */
-export class StatusMemory extends Memory<{ turn: number; path: string; gitDir: string; commonDir: string; files: Files }> {}
+export class StatusMemory extends Memory<{ turn: number; path: string; identity: string; gitDir: string; commonDir: string; stamp: string; files: Files }> {}
+
+/** Cambia a ogni scrittura dell'indice o di HEAD, che git sostituisce ogni volta con un file nuovo. */
+const stampOf = async (gitDir: string) => (await Promise.all(['index', 'HEAD'].map((name) => stat(join(gitDir, name)).then((s) => `${s.ino} ${s.mtimeMs}`, () => '-')))).join();
+
+/**
+ * Chi ha cambiato indice o HEAD dopo l'ultima lettura, e con lui chi ne condivide i riferimenti. Guarda solo le date dei file: serve a
+ * ritrovare gli avvisi persi senza rileggere tutti.
+ */
+export async function missedChanges(memory: StatusMemory): Promise<Map<RepoId, ChangeKind>> {
+  const kept = [...memory.all()];
+  const moved = await Promise.all(kept.map(async ([, { path, gitDir, stamp }]) => await stampOf(gitDir) !== stamp && await stat(path).then(() => true, () => false)));
+  const families = new Set(kept.filter((_, n) => moved[n]).map(([, { commonDir }]) => commonDir));
+  return new Map(kept.flatMap(([id, { commonDir }], n): [RepoId, ChangeKind][] => (moved[n] ? [[id, 'refs']] : families.has(commonDir) ? [[id, 'shared']] : [])));
+}
 
 /** Ciò che un repository e i suoi worktree hanno in comune: si legge una volta per tutti. */
 interface Family {
@@ -66,7 +80,7 @@ export async function readStatuses(
 ): Promise<void> {
   // Chi legge mentre questa è in corso non si fida più di ciò che si sapeva: la sua risposta vale più di questa.
   const turn = memory.touch(full.map((r) => r.id));
-  const families = new Map<string, Promise<Family>>();
+  let families = new Map<string, Promise<Family>>();
   const familyOf = (path: string, commonDir: string, again = false) => {
     const known = again ? undefined : families.get(commonDir);
     const family = known ?? readFamily(path, commonDir);
@@ -75,11 +89,15 @@ export async function readStatuses(
   };
 
   async function line({ id, path }: RepoInfo): Promise<RepoStatus> {
+    // Prima dei file: se la cartella cambia nel frattempo, la prossima lettura se ne accorge.
+    const identity = await gitIdentity(path);
     let kept = memory.peek(id);
-    let family = kept?.path === path ? await familyOf(path, kept.commonDir) : null;
+    let family = kept?.path === path && kept.identity === identity ? await familyOf(path, kept.commonDir) : null;
     if (!kept || !family || !matches(kept.files, family)) {
-      const [files, paths] = await Promise.all([readFiles(path), repoPaths(path)]);
-      kept = { turn, path, ...paths, files };
+      const paths = await repoPaths(path);
+      const stamp = await stampOf(paths.gitDir);
+      const files = await readFiles(path);
+      kept = { turn, path, identity, ...paths, stamp, files };
       memory.keep(id, kept);
       family = await familyOf(path, paths.commonDir);
       // Un commit arrivato tra le due letture: si rileggono i riferimenti.
@@ -98,6 +116,10 @@ export async function readStatuses(
   await parallel([...full, ...shared], PARALLEL, async (repo) => {
     if (stopped()) return;
     try { await stat(repo.path); } catch { return write(unreadable(repo.id, 'La cartella del repository non esiste più')); }
+    const used = families;
+    try { return write(await line(repo)); } catch { /* sotto */ }
+    // Un branch o uno stash può sparire tra un comando e l'altro: si riparte da capo, una volta sola e insieme a chi ha letto le stesse cose.
+    if (families === used) families = new Map();
     try { write(await line(repo)); } catch { write(unreadable(repo.id, 'Impossibile leggere lo stato del repository')); }
   });
 }

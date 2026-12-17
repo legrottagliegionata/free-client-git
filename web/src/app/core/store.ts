@@ -464,8 +464,8 @@ export class Store {
         state.again = false;
         await this.readList(ws, signal);
         const { repos, status } = this.data().get(ws) ?? NO_DATA;
-        const unread = (repos ?? []).filter((r) => !status.has(r.id)).map((r) => r.id);
-        if (unread.length) await this.readStatus(ws, unread, signal);
+        // Se uno è già stato tolto l'elenco si rilegge subito: altrimenti resterebbe come errore.
+        await this.readSome(ws, (repos ?? []).filter((r) => !status.has(r.id)).map((r) => r.id));
       } while (state.again);
     } catch (error) {
       if (!signal.aborted && ws === this.selected()) this.report(error);
@@ -539,7 +539,7 @@ export class Store {
       if (what.status || repos?.some((r) => !status.has(r.id))) {
         const failing = await this.readStatus(ws, undefined, signal);
         this.readAt.set(ws, Date.now());
-        if (failing && !list) await this.readList(ws, signal);
+        if (failing) await this.readList(ws, signal);
       }
       this.stale.delete(ws);
     } catch (error) {
@@ -731,10 +731,12 @@ export class Store {
     if (Date.now() - (whole ?? this.ticketsAt) >= wait) this.touchTickets(ws, null);
     const tab = this.activeTab();
     const list = this.old(this.listedAt, ws);
+    // Un file modificato senza git add non dà avvisi: qualunque tab sia aperta, ogni minuto si rileggono tutti.
+    const all = tab === 'overview' || this.old(this.readAt, ws);
     // Anche i commit: un avviso può perdersi.
-    if (tab !== 'overview') { this.suspect(ws, [tab]); void this.readSome(ws, [tab]); }
-    if (tab !== 'overview' && !list) return;
-    this.mark(ws, { repos: list, status: tab === 'overview' });
+    if (!all) { this.suspect(ws, [tab]); void this.readSome(ws, [tab]); }
+    if (!all && !list) return;
+    this.mark(ws, { repos: list, status: all });
     void this.restart();
   }
 

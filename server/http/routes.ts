@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { ChangeKind, ErrorCode, GroupLine, GroupResult, GroupTarget, JobInfo, JobLine, LogPage, Operation, RepoId, RepoInfo, RepoStatus, ServerEvent, Workspace } from '../../shared/api';
 import { touchesBranches, touchesFiles } from '../../shared/change';
 import { integrationRef, readBranches } from '../git/branches';
-import { readCommit, readDiff, readLog, readLogState, readRefs, readTrunk, readReplaced } from '../git/read';
+import { gitIdentity, readCommit, readDiff, readLog, readLogState, readRefs, readTrunk, readReplaced } from '../git/read';
 import { perform, type Outcome, type Priority } from '../git/queue';
 import { GitError } from '../git/run';
 import { insideRepo, parseOperation, type Context } from '../git/write';
@@ -13,7 +13,7 @@ import { createAutoFetch, MAX_MINUTES, MIN_MINUTES, validInterval } from '../wor
 import { ConfigError, configDir, loadWorkspaces, parseWorkspace, saveWorkspaces, writeFileAtomic } from '../workspace/config';
 import { discover, propose } from '../workspace/discover';
 import { outputTail, parseGroup, preview, runGroup, type RunOperation } from '../workspace/group';
-import { readStatuses, StatusMemory, unreadable } from '../workspace/status';
+import { missedChanges, readStatuses, StatusMemory, unreadable } from '../workspace/status';
 import { buildTickets, ScanMemory } from '../workspace/tickets';
 import type { FolderChooser } from '../desktop';
 import { verifyRequest } from '../instance';
@@ -81,6 +81,8 @@ const MAX_LOG_LIMIT = 50_000;
 // Esiti delle azioni di gruppo finite: abbastanza per ritrovarli dopo aver ricaricato la finestra, non un archivio.
 const KEEP_DONE_MS = 10 * 60_000;
 const MAX_DONE = 20;
+// Più del tempo in cui si raccolgono gli avvisi e se ne legge lo stato.
+const RECHECK_MS = 1_000;
 const REPO_IDS = /^(?:[0-9a-f]{16}(?:,[0-9a-f]{16})*)?$/;
 // Operazioni che toccano solo l'indice del loro repository.
 const INDEX_ONLY = new Set<Operation['op']>(['stage', 'unstage', 'hunk']);
@@ -106,17 +108,19 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
   const discovered = new Map<string, { config: string; list: RepoInfo[] }>();
   let watcher: Watching | null = null;
   let watched = '';
-  let watchedIds = new Set<RepoId>();
   let watching: Promise<void> = Promise.resolve();
   /** I branch già letti, per workspace. */
   const scans = new Map<string, ScanMemory>();
   /** Lo stato dei file già letto, di qualunque workspace. */
   const statuses = new StatusMemory();
+  let recheck: NodeJS.Timeout | undefined;
 
-  function changed(repo: RepoId, what: ChangeKind): void {
+  /** family: chi ha in comune i riferimenti. Un worktree nuovo può comparire anche in un workspace che mostra solo altri di loro. */
+  function changed(repo: RepoId, what: ChangeKind, family: readonly RepoId[] = [repo]): void {
     if (touchesBranches(what)) for (const memory of scans.values()) memory.touch([repo]);
     if (touchesFiles(what)) statuses.touch([repo]);
-    deps.emit({ type: 'changed', repo, what });
+    const shown = what === 'worktrees' ? [...discovered.values()].flatMap(({ list }) => family.find((id) => list.some((r) => r.id === id)) ?? []) : [];
+    for (const id of new Set([repo, ...shown])) deps.emit({ type: 'changed', repo: id, what });
   }
 
   /** I cambiamenti si vedono davvero: solo allora ci si può fidare di ciò che si era letto. */
@@ -127,7 +131,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
     watching = watching.then(async () => {
       const all = new Map<RepoId, RepoInfo>();
       for (const { list } of discovered.values()) for (const repo of list) all.set(repo.id, repo);
-      const key = [...all.values()].map((r) => `${r.id}=${r.path}`).sort().join('\n');
+      const key = (await Promise.all([...all.values()].map(async (r) => `${r.id}=${r.path} ${await gitIdentity(r.path).catch(() => '')}`))).sort().join('\n');
       if (key === watched && !watcher?.failed()) return;
       watched = key;
       // Prima si apre il nuovo, poi si chiude il vecchio: ciò che cambia in mezzo lo vede almeno uno dei due.
@@ -135,11 +139,12 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       const next = watchRepos([...all.values()], changed);
       watcher = next;
       try { await next.ready; } finally { old?.flush(); old?.close(); }
-      // Di chi non si osservava non si sa che cosa è successo nel frattempo.
-      const blind = [...all.keys()].filter((id) => old === null || old.failed() || !watchedIds.has(id));
-      for (const memory of [statuses, ...scans.values()]) memory.touch(blind);
+      // Aprendo e chiudendo osservatori il sistema può perdere gli avvisi di tutti, non solo dei nuovi: non ci si fida più di nessuno.
+      for (const memory of [statuses, ...scans.values()]) memory.touch([...all.keys()]);
+      clearTimeout(recheck);
+      // Chi si è mosso proprio allora si segnala lo stesso; un momento dopo, perché può ancora arrivare il suo avviso.
+      recheck = setTimeout(async () => { for (const [id, what] of await missedChanges(statuses)) if (!closing) changed(id, what); }, RECHECK_MS);
       statuses.retain(new Set(all.keys()));
-      watchedIds = new Set(all.keys());
     }).catch(() => {});
     return watching;
   }
@@ -173,7 +178,10 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
 
   const context = async (query: URLSearchParams) => {
     const ws = await workspaceOf(required(query, 'ws'));
-    return { ws, repo: await repoOf(ws, required(query, 'repo')) };
+    const repo = await repoOf(ws, required(query, 'repo'));
+    // Senza la cartella git non parte neanche: non è un errore del server.
+    try { await stat(repo.path); } catch { throw new HttpError(404, 'La cartella del repository non esiste più'); }
+    return { ws, repo };
   };
 
   // I riferimenti sono di tutti quelli che condividono la cartella comune di git, il repository principale e i suoi worktree; l'indice no.
@@ -542,6 +550,7 @@ export function createRoutes(deps: Deps): { routes: Route[]; jobs(): number; clo
       deps.chooser?.close();
       await autoFetch.close();
       await Promise.allSettled([...settling]);
+      clearTimeout(recheck);
       watcher?.close();
       watcher = null;
     },

@@ -8,15 +8,16 @@ const GROUP_MS = 300;
 const RETRY_MS = 1_000;
 const RETRIES = 5;
 const IGNORED = new Set(['objects', 'logs', 'gc.pid', 'gc.log']);
+// File di passaggio di git e degli editor che scrivono i messaggi: il testo in corso, .COMMIT_EDITMSG.swp, 4913 di vim, index.stash.<pid>.
+const TEMPORARY = /^\.|^#|~$|^\d+$|_EDITMSG$|^index\./;
 
 /** Che cosa cambia per ogni voce di refs; le altre non interessano a nessuno. */
 const REFS = new Map<string, ChangeKind>([['heads', 'shared'], ['remotes', 'shared'], ['stash', 'shared'], ['tags', 'tags']]);
 
-// Ciò che nella cartella git riguarda solo lo stato di quel repository: l'indice e le operazioni in sospeso.
-const OWN_STATE = /^(?:index|COMMIT_EDITMSG|ORIG_HEAD|AUTO_MERGE|MERGE_(?:HEAD|MSG|MODE|RR)|SQUASH_MSG|(?:CHERRY_PICK|REVERT|REBASE)_HEAD|rebase-(?:merge|apply)|sequencer)$/;
-// Ciò che cambia solo i riferimenti in comune, come un fetch. Tutto il resto, anche ciò che non si conosce, può cambiare lo stato dei
-// file di ognuno (configurazione, file da ignorare): nel dubbio si rilegge di più.
-const SHARED = new Set(['FETCH_HEAD', 'packed-refs', 'packed-refs.new', 'refs', 'shallow']);
+// Nella cartella git: ciò che cambia solo i riferimenti in comune, come un fetch, e ciò che può cambiare lo stato dei file di ognuno.
+// Tutto il resto, dall'indice a un'operazione in sospeso a ciò che non si conosce, riguarda al più la cartella in cui sta.
+const SHARED = new Set(['FETCH_HEAD', 'packed-refs', 'packed-refs.new', 'refs', 'reftable', 'shallow']);
+const EVERYONE = new Set(['config', 'config.worktree', 'info']);
 
 type Kind = 'gitdir' | 'refs' | 'worktrees';
 
@@ -25,7 +26,7 @@ function ignored(kind: Kind, name: string | null): boolean {
   if (name === null) return false;
   if (name.endsWith('.lock')) return true;
   const first = name.split(/[\\/]/)[0]!;
-  return kind === 'gitdir' ? IGNORED.has(first) : kind === 'refs' && !REFS.has(first);
+  return kind === 'gitdir' ? IGNORED.has(first) || TEMPORARY.test(first) : kind === 'refs' && !REFS.has(first);
 }
 
 function worktreeNames(commonDir: string): string {
@@ -57,9 +58,10 @@ export interface Watching {
 /**
  * Segue la cartella git di ogni repository e di ogni worktree (senza scendere), l'elenco dei worktree, e i riferimenti: branch, branch remoti, tag e stash.
  * Le modifiche ravvicinate dello stesso repository diventano una notifica sola, che le comprende tutte.
+ * onChange riceve anche tutti quelli che hanno in comune i riferimenti: un cambiamento dell'elenco dei worktree si segnala su uno solo di loro.
  * `ready` si risolve quando gli osservatori sono attivi.
  */
-export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: ChangeKind) => void): Watching {
+export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: ChangeKind, family: readonly RepoId[]) => void): Watching {
   const watchers: FSWatcher[] = [];
   const families: Family[] = [];
   const retries = new Set<NodeJS.Timeout>();
@@ -78,7 +80,7 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: Chang
     }
     const pending = [...family.pending];
     family.pending.clear();
-    if (!closed) for (const [id, what] of pending) onChange(id, what);
+    if (!closed) for (const [id, what] of pending) onChange(id, what, family.ids);
   };
 
   const note = (family: Family, ids: RepoId[], what: ChangeKind | null) => {
@@ -95,10 +97,11 @@ export function watchRepos(repos: RepoInfo[], onChange: (id: RepoId, what: Chang
     if (kind === 'worktrees' || name === 'worktrees') return note(family, [], null);
     if (name === null) { note(family, family.ids, 'refs'); return note(family, [], null); }
     if (name === 'gitdir') return note(family, [family.ids[0]!], 'worktrees'); // dice dov'è la cartella di un worktree
-    if (OWN_STATE.test(name)) return note(family, own, 'index');
     if (SHARED.has(name)) return note(family, family.ids, 'shared');
-    if (name === 'HEAD' && own.length) return note(family, own, 'refs');
-    note(family, family.ids, 'refs');
+    if (EVERYONE.has(name)) return note(family, family.ids, 'refs');
+    // HEAD dice anche quale branch è in uso, che si vede nei ticket.
+    if (name === 'HEAD') return note(family, own.length ? own : family.ids, 'refs');
+    note(family, own, 'index');
   };
 
   const observe = (dir: string, kind: Kind, family: Family) => {
