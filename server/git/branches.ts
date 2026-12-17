@@ -11,6 +11,8 @@ const MAX_CACHE_ENTRIES = 5000;
 const CACHE_VERSION = 2;
 // Una voce usata di recente non si riscrive a ogni lettura: si aggiorna solo quando è invecchiata.
 const TOUCH_AFTER_MS = 24 * 60 * 60 * 1000;
+// Un processo per merge costa troppo, uno solo per tutti non sfrutta gli altri posti.
+const MERGES_PER_PROCESS = 16;
 const PROTECTED_NAMES = new Set(['develop', 'master', 'main']);
 
 export const HEADS = 'refs/heads/';
@@ -118,6 +120,8 @@ interface CacheEntry { m: number; l: string | null; h?: string | null; hn?: stri
 /** Commit di un branch non ancora in integrazione, per coppia di hash. Si può sempre ricalcolare. */
 export class MissingCache {
   private dirty = false;
+  /** Merge già guardati durante questa lettura: vero se portano contenuto proprio. Non si salvano. */
+  readonly merges = new Map<string, Promise<boolean | null>>();
   private constructor(private entries: Map<string, CacheEntry>) {}
 
   static async load(): Promise<MissingCache> {
@@ -206,6 +210,37 @@ async function checkedOut(path: string): Promise<Map<string, string>> {
   return map;
 }
 
+/** Quali di questi merge portano contenuto proprio. Di quelli che git non riesce a rifare non dice nulla. */
+async function readMerges(path: string, merges: string[]): Promise<Map<string, boolean>> {
+  let out: string;
+  try {
+    out = await git(path, ['show', '--stdin', '--remerge-diff', '--no-ext-diff', '--no-textconv', '--format=%x00%H'], { input: `${merges.join('\n')}\n` });
+  } catch {
+    if (merges.length === 1) return new Map();
+    // Uno che non si riesce a rifare non deve rendere incerti gli altri.
+    return new Map((await Promise.all(merges.map((m) => readMerges(path, [m])))).flatMap((found) => [...found]));
+  }
+  // Nel contenuto di un file può esserci un carattere nullo: ogni parte comincia dove segue uno degli hash chiesti.
+  const found = new Map<string, boolean>();
+  for (const part of out.split('\0')) {
+    const sha = part.split('\n', 1)[0]!;
+    if (merges.includes(sha)) found.set(sha, part.slice(sha.length).trim() !== '');
+  }
+  return found;
+}
+
+/** content: nullo se non si è potuto sapere. Un merge si guarda una volta sola, anche se è in più branch. */
+async function checkMerges(path: string, merges: string[], cache: MissingCache): Promise<{ merge: string; content: boolean | null }[]> {
+  const key = (merge: string) => `${path}\0${merge}`;
+  const unread = merges.filter((m) => !cache.merges.has(key(m)));
+  for (let n = 0; n < unread.length; n += MERGES_PER_PROCESS) {
+    const some = unread.slice(n, n + MERGES_PER_PROCESS);
+    const read = readMerges(path, some);
+    for (const m of some) cache.merges.set(key(m), read.then((found) => found.get(m) ?? null));
+  }
+  return Promise.all(merges.map(async (merge) => ({ merge, content: await cache.merges.get(key(merge))! })));
+}
+
 /**
  * Commit del branch non in integrazione e l'ultimo di essi. Come git cherry, riconosce i commit con hash diverso; ai merge non
  * guarda, e quindi un merge che porta contenuto proprio (risoluzioni, modifiche) conta come lavoro mancante.
@@ -219,11 +254,10 @@ async function missingOf(path: string, integrationSha: string, sha: string, ahea
   const own = (await git(path, ['rev-list', '--cherry-mark', '--right-only', '--parents', `${integrationSha}...${sha}`])).split('\n').filter(Boolean)
     .map((line) => { const [commit, ...parents] = line.slice(1).split(' '); return { commit: commit!, merge: parents.length > 1, same: line.startsWith('=') }; });
   const plus = own.filter((c) => !c.merge && !c.same).map((c) => c.commit);
-  let uncertain = false;
-  const withContent = (await Promise.all(own.filter((c) => c.merge).map(async ({ commit: merge }) => {
-    // Se il controllo non riesce non si conclude che il merge sia vuoto, e il risultato non si conserva.
-    try { return (await git(path, ['show', '--remerge-diff', '--no-ext-diff', '--no-textconv', '--format=', merge])).trim() !== '' ? merge : null; } catch { uncertain = true; return merge; }
-  }))).filter((m): m is string => m !== null);
+  const merges = await checkMerges(path, own.filter((c) => c.merge).map((c) => c.commit), cache);
+  // Se il controllo non riesce non si conclude che il merge sia vuoto, e il risultato non si conserva.
+  const uncertain = merges.some((m) => m.content === null);
+  const withContent = merges.filter((m) => m.content !== false).map((m) => m.merge);
   // rev-list elenca dal più recente.
   const value = { m: plus.length + withContent.length, l: plus[0] ?? withContent[0] ?? null };
   return { key, entry: uncertain ? { ...value, u: 0 } : cache.set(key, value) };

@@ -460,6 +460,49 @@ describe('letture durante modifiche', () => {
     }
     expect((await branch(r, 'feature/fm')).missing).toBe(0);
   });
+  describe('controllo di molti merge', () => {
+    /** feature/lunga contiene tutti i merge di feature/corta, più uno; "con" è l'unico che porta contenuto proprio. */
+    async function manyMerges() {
+      const r = await develop();
+      const merge = (n: number, own = false) => {
+        r.git('switch', 'develop');
+        r.commit(`develop ${n}`);
+        r.git('push', 'origin', 'develop');
+        r.git('switch', '-');
+        r.git('merge', '--no-commit', '--no-ff', 'develop');
+        if (own) { r.write('solo-nel-merge.txt', 'lavoro mio\n'); r.git('add', '-A'); }
+        r.git('commit', '-m', `merge ${n}`);
+        return head(r);
+      };
+      work(r, 'feature/corta', 1);
+      const [clean, own] = [merge(1), merge(2, true)];
+      r.git('switch', '-c', 'feature/lunga');
+      return { r, clean, own, last: merge(3) };
+    }
+    const asked = () => vi.mocked(git).mock.calls.filter(([, args]) => args[0] === 'show' && args.includes('--remerge-diff')).map(([, , opts]) => opts?.input?.trim().split('\n') ?? []);
+
+    it('un merge si guarda una volta sola, anche se è in più branch, e più merge stanno in un processo', async () => {
+      const { r, clean, own, last } = await manyMerges();
+      vi.mocked(git).mockClear();
+      const found = await readBranches(r.path, workspace());
+      expect(asked().flat().sort()).toEqual([clean, own, last].sort());
+      expect(asked().length).toBeLessThanOrEqual(2);
+      // Il commit del branch e il merge con contenuto proprio.
+      expect(found.filter((b) => b.ref !== 'refs/heads/develop').map((b) => b.missing)).toEqual([2, 2]);
+    });
+    it('uno che non si riesce a controllare conta come lavoro mancante, gli altri no', async () => {
+      const { r, clean } = await manyMerges();
+      const original = vi.mocked(git).getMockImplementation()!;
+      vi.mocked(git).mockImplementation(((cwd: string, args: string[], opts?: { input?: string }) =>
+        args.includes('--remerge-diff') && opts?.input?.includes(clean) ? Promise.reject(new Error('guasto')) : original(cwd, args, opts)) as typeof git);
+      try {
+        expect((await branch(r, 'feature/lunga')).missing).toBe(3);
+      } finally {
+        vi.mocked(git).mockImplementation(original);
+      }
+      expect((await branch(r, 'feature/lunga')).missing).toBe(2);
+    });
+  });
   it('per l\'hint conta il merge più recente', async () => {
     const r = await develop();
     work(r, 'feature/hm', 1);
