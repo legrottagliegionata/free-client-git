@@ -495,6 +495,27 @@ describe('Store', () => {
     expect(store.status().get('a')?.ahead).toBe(9);
   });
 
+  it('un server che non torna entro 30 secondi non tornerà da solo: lo si dice, finché non torna davvero', async () => {
+    const store = await started(api);
+    api.down = true;
+    api.drop();
+    await settle(1_000);
+    expect([store.offline(), store.unreachable()]).toEqual([true, false]);
+    await settle(28_000);
+    expect(store.unreachable()).toBe(false);
+    await settle(2_000);
+    expect(store.unreachable()).toBe(true);
+    api.down = false;
+    await settle(31_000);
+    expect([store.offline(), store.unreachable()]).toEqual([false, false]);
+    // Un'interruzione breve non lascia un conto alla rovescia.
+    api.drop();
+    await settle(5_000);
+    expect(store.offline()).toBe(false);
+    await pass(40_000);
+    expect(store.unreachable()).toBe(false);
+  });
+
   it('un flusso di eventi muto per troppo tempo vale come disconnesso', async () => {
     await started(api);
     const first = api.count('events');
@@ -719,10 +740,15 @@ describe('Store', () => {
       expect(api.ticketReads.map((ids) => ids?.toSorted())).toEqual([['a'], ['b', 'c']]);
     });
 
-    it('"Aggiorna" e il ritorno alla finestra rileggono tutto; dopo una lettura parziale anche il tempo, ma non più di una volta al minuto', async () => {
+    it('"Aggiorna" rilegge tutto, e così il ritorno alla finestra dopo un minuto; dopo una lettura parziale anche il tempo, ma non più di una volta al minuto', async () => {
       await store.refresh();
       await settle(5_000);
       expect(api.ticketReads.splice(0)).toEqual([null]);
+      // Tornando alla finestra solo se l'ultima lettura completa ha più di un minuto: chi va e viene non la rifà ogni volta.
+      for (let n = 0; n < 5; n++) { await pass(8_000); window.dispatchEvent(new Event('focus')); }
+      await settle(5_000);
+      expect(api.ticketReads.splice(0)).toEqual([]);
+      await pass(25_000);
       window.dispatchEvent(new Event('focus'));
       await settle(5_000);
       expect(api.ticketReads.splice(0)).toEqual([null]);

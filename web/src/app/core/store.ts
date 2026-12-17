@@ -14,6 +14,8 @@ const CHANGED_MS = 150;
 const RELOAD_MS = 50;
 const FIRST_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 30_000;
+// Un riavvio dura pochi secondi: dopo questi il server è stato chiuso, e tocca all'utente riaprirlo.
+const UNREACHABLE_MS = 30_000;
 // Il server manda "alive" ogni 20 s: dopo due mancati la connessione è persa anche se nessuno l'ha chiusa.
 const SILENCE_MS = 45_000;
 // Oltre questa età si rileggono l'elenco dei repository, che nessun evento segnala, e lo stato dei workspace non attivi.
@@ -72,6 +74,8 @@ export class Store {
   readonly failure = signal<string | null>(null);
   /** Errore da mostrare senza interrompere il lavoro. */
   readonly notice = signal<string | null>(null);
+  /** Il server manca da troppo per aspettare che torni da solo. */
+  readonly unreachable = signal(false);
   readonly offline = signal(false);
   /** Lettura del workspace attivo in corso. */
   readonly refreshing = signal(false);
@@ -124,7 +128,7 @@ export class Store {
   private foregroundAt = 0;
 
   constructor() {
-    inject(DestroyRef).onDestroy(() => { this.life.abort(); this.round?.abort(); this.leaveTickets(); clearTimeout(this.ticketTimer); this.wake(); });
+    inject(DestroyRef).onDestroy(() => { this.life.abort(); this.round?.abort(); this.leaveTickets(); clearTimeout(this.ticketTimer); clearTimeout(this.lostTimer); this.wake(); });
   }
 
   async start(): Promise<void> {
@@ -690,7 +694,7 @@ export class Store {
       if (this.life.signal.aborted || this.api.expired()) return;
       this.missed = true;
       if (connection.signal.reason === HIDDEN) continue;
-      this.offline.set(true);
+      this.lost();
       await pause(delay);
       delay = Math.min(delay * 2, MAX_RETRY_MS);
     }
@@ -700,9 +704,18 @@ export class Store {
   private catchUp(): void {
     this.missed = false;
     this.offline.set(false);
+  private lost(): void {
+    if (this.offline()) return;
+    this.offline.set(true);
+    this.lostTimer = setTimeout(() => this.unreachable.set(true), UNREACHABLE_MS);
+  }
+  private lostTimer: ReturnType<typeof setTimeout> | undefined;
+
     if (this.outage) { this.outage = false; this.notice.set(null); }
     for (const { id } of this.workspaces()) { this.mark(id, { repos: true, status: true }); this.touchTickets(id, null); }
     this.reload();
+    this.unreachable.set(false);
+    clearTimeout(this.lostTimer);
     if (this.unsaved.size || this.generalUnsaved || this.colorsUnsaved) this.scheduleSave();
   }
 
@@ -775,7 +788,7 @@ export class Store {
       const status = id === this.selected() || this.old(this.readAt, id);
       const repos = this.old(this.listedAt, id);
       if (status || repos) this.mark(id, { repos, status });
-      this.touchTickets(id, null);
+      if (Date.now() - (this.wholeTicketsAt.get(id) ?? 0) >= WHOLE_TICKETS_MS) this.touchTickets(id, null);
     }
     void this.restart();
   }

@@ -76,7 +76,7 @@ function isWriting(): boolean {
     }
     <div role="status">
       @if (store.offline() && !api.expired()) {
-        <p class="strip"><app-icon name="offline" /><span><strong>Server non raggiungibile, nuovo tentativo tra poco.</strong> Ciò che vedi è l’ultimo stato letto.</span></p>
+        <p class="strip"><app-icon name="offline" /><span>@if (store.unreachable()) { <strong>Server non raggiungibile: riapri GitWorkspaces dalla sua icona.</strong> Questa finestra si ricollega da sola. } @else { <strong>Server non raggiungibile, nuovo tentativo tra poco.</strong> } Ciò che vedi è l’ultimo stato letto.</span></p>
       }
       @if (version.outdated()) {
         <p class="strip news"><app-icon name="reload" /><span><strong>GitWorkspaces è stato aggiornato.</strong> Questa finestra mostra ancora la versione di prima.</span> <button type="button" class="button" (click)="version.reload()">Ricarica</button></p>

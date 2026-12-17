@@ -275,6 +275,10 @@ describe('Shell', () => {
     await page.settle();
     expect(textOf(page.all('[role=status]').find((e) => textOf(e).includes('Server non raggiungibile')))).toBeTruthy();
     expect(page.all('[role=tab]').length).toBeGreaterThan(0);
+    expect(textOf(page.el)).not.toContain('icona');
+    page.store.unreachable.set(true);
+    await page.settle();
+    expect(textOf(page.all('[role=status]').find((e) => textOf(e).includes('Server non raggiungibile')))).toContain('riapri GitWorkspaces dalla sua icona');
   });
 
   it('se l\'avvio non riesce mostra il motivo e permette di riprovare', async () => {
