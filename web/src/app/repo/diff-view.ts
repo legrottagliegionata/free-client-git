@@ -44,7 +44,7 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
             @for (row of shown(); track row.index) {
               @if (row.hunk; as hunk) {
                 <div class="hunk" [class.first]="row.index === 0"><div class="title"><span class="range">{{ hunk.range }}</span><span class="where">{{ hunk.context }}</span>
-                  @if (hunkAction(); as action) { @if (diff().hunkable) { <button type="button" class="button small" [attr.aria-disabled]="busy() || null" (click)="choose($event, hunk.hunk)" (keydown)="held($event)"><app-icon [name]="hunkIcon()" />{{ action }}</button> } }
+                  @if (hunkAction(); as action) { @if (diff().hunkable) { <button type="button" class="button small" [class.settling]="still.waits(placeOf(hunk.hunk))" [attr.aria-disabled]="busy() || null" (click)="choose($event, hunk.hunk)" (keydown)="held($event)"><app-icon [name]="hunkIcon()" />{{ action }}</button> } }
                 </div></div>
               } @else if (row.line; as line) {
                 <div class="line" [class]="line.kind"><span class="gutter"><i>{{ line.old }}</i><i>{{ line.now }}</i><b>{{ signs[line.kind] }}</b></span><code>@for (part of row.parts; track $index) {<span [class]="part.look">{{ part.text }}</span>}</code>@if (line.ending) {<em>{{ line.ending }}</em>}</div>
@@ -92,6 +92,7 @@ function whyEmpty(diff: Diff): { heading: string; text: string } {
     .title { position: sticky; left: 0; display: flex; align-items: center; gap: 12px; width: var(--seen); height: 26px; padding: 0 8px 0 14px; color: var(--muted); font-size: 11px; white-space: pre; }
     .range { flex: none; }
     .where { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .title .button.settling { opacity: .45; }
     .title .button { height: 22px; padding: 0 8px; font: 600 11.5px var(--font); }
   `,
   host: { '[style.--seen.px]': 'rows.width()' },
@@ -190,11 +191,13 @@ export class DiffView {
     if (!this.still.ready(this.placeOf(hunk), event)) return;
     if (!this.busy()) this.send(hunk);
     else if (this.acting() && lines !== this.sent && !this.waiting.includes(lines)) this.waiting.push(lines);
+    else return;
+    this.still.accepted([lines], event);
   }
   private send(hunk: number): void { this.sent = this.hunks()[hunk]!; this.hunk.emit(hunk); }
 
   protected top(): number { return this.sheet()?.nativeElement.getBoundingClientRect().top ?? 0; }
   /** Di due blocchi uguali conta anche dove stanno. */
-  private placeOf(hunk: number): string { return `${this.rows.offsetOf(this.model().hunks[hunk]!)} ${this.hunks()[hunk]}`; }
-  private place(): void { this.still.placed(this.top(), this.hunks().map((_, n) => [this.placeOf(n), 0] as const)); }
+  protected placeOf(hunk: number): string { return `${this.rows.offsetOf(this.model().hunks[hunk]!)} ${this.hunks()[hunk]}`; }
+  private place(): void { this.still.placed(this.top(), this.hunks().map((_, n) => [this.placeOf(n), 0, this.hunks()[n]!] as const)); }
 }

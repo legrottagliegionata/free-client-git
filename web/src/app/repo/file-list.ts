@@ -33,7 +33,7 @@ export interface FileAction { icon: IconName; /** "Metti in stage". */ verb: str
               <span class="what" [appHint]="row.hint"><app-file-letter [letter]="row.letter" [tone]="row.tone" /><span class="name">{{ row.name }}</span><span class="folder">{{ row.folder }}</span></span>
               @if (row.added !== null) { <span class="count">@if (row.added) { <span class="added">+{{ row.added }}</span> } @if (row.removed) { <span class="removed">−{{ row.removed }}</span> }</span> }
               @if (action(); as it) { @if (!row.nested) {
-                <button type="button" class="act" tabindex="-1" [attr.aria-label]="it.verb + ' ' + many(row)" [appHint]="locked() || it.verb + ' ' + many(row)" [attr.aria-disabled]="locked() ? true : null" (click)="press($event, row.key)"><app-icon [name]="it.icon" /></button>
+                <button type="button" class="act" [class.settling]="still.waits(row.key)" tabindex="-1" [attr.aria-label]="it.verb + ' ' + many(row)" [appHint]="locked() || it.verb + ' ' + many(row)" [attr.aria-disabled]="locked() ? true : null" (click)="press($event, row.key)"><app-icon [name]="it.icon" /></button>
               } }
             </div>
           }
@@ -63,6 +63,8 @@ export interface FileAction { icon: IconName; /** "Metti in stage". */ verb: str
     .act { display: grid; flex: none; place-items: center; width: 22px; height: 22px; margin: 0 -5px 0 auto; padding: 0; border: 1px solid var(--line); border-radius: var(--radius-small); background: var(--surface); color: var(--text); opacity: 0; }
     .file:hover .act, .scroller:focus-visible .lead .act { opacity: 1; }
     .act:hover { border-color: var(--accent-line); background: var(--panel); color: var(--accent); }
+    /* Si è appena spostata qui: un clic non vale ancora. */
+    .file:hover .act.settling { opacity: .35; }
     .act app-icon { width: 13px; height: 13px; }
     .act[aria-disabled=true], .act[aria-disabled=true]:hover { border-color: transparent; background: none; color: var(--faint); cursor: default; }
   `,
@@ -87,7 +89,7 @@ export class FileList {
   readonly act = output<{ keys: string[]; typed: boolean }>();
   protected readonly id = `files-${++lists}`;
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
-  private readonly still = new Stillness();
+  protected readonly still = new Stillness(HEIGHT);
   private readonly sheet = viewChild.required<ElementRef<HTMLElement>>('sheet');
   private readonly scroller = viewChild.required(WindowScroller);
   protected readonly rows = new RowWindow(() => this.files().length, (n) => n * HEIGHT);
@@ -154,7 +156,9 @@ export class FileList {
   protected press(event: MouseEvent, key: string): void {
     event.stopPropagation();
     if (this.locked() || !this.still.ready(key, event)) return;
-    this.act.emit({ keys: this.keysFor(key), typed: false });
+    const keys = this.keysFor(key);
+    this.still.accepted(keys, event);
+    this.act.emit({ keys, typed: false });
   }
 
   protected key(event: KeyboardEvent): void {

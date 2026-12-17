@@ -1,4 +1,4 @@
-import { DestroyRef, effect, inject, Service, signal, untracked } from '@angular/core';
+import { computed, DestroyRef, effect, inject, Service, signal, untracked } from '@angular/core';
 import type { JobInfo, Operation, Outcome, RepoId } from '../../../../shared/api';
 import { Api, ApiError } from './api';
 import { Drafts } from './drafts';
@@ -43,6 +43,10 @@ export class OpRun {
   /** L'output si vede; null: come conviene di solito. */
   readonly open = signal<boolean | null>(null);
   readonly kind: string;
+  /** Riuscita, e ciò che è cambiato si vede già da sé: sparisce appena lo stato nuovo è letto. */
+  readonly plain = computed(() => { const outcome = this.outcome(); return outcome?.ok === true && !outcome.check && INDEX_ONLY.includes(this.kind); });
+  /** C'è qualcosa da leggere: dura, oppure è finita e non da sé. Un avviso di un istante sposterebbe ciò che c'è sotto il puntatore. */
+  readonly shown = computed(() => this.slow() || (this.ended() && !this.plain()));
   /** Il branch attivo quando la si è chiesta; assente se non si sa. */
   from?: string | null;
 
@@ -152,8 +156,8 @@ export class Ops {
 
   private async finish(run: OpRun, outcome: Outcome | null): Promise<void> {
     if (run.ended()) return;
-    run.ended.set(true);
     run.outcome.set(outcome);
+    run.ended.set(true);
     const { operation } = run;
     if (outcome?.ok && operation?.op === 'commit') this.drafts.committed(run.repo, operation.message, operation.amend);
     const to = outcome?.ok ? branchAfter(operation) : undefined;
@@ -162,7 +166,7 @@ export class Ops {
     await Promise.race([reading, new Promise((ok) => setTimeout(ok, REREAD_MS))]).catch(() => {});
     run.busy.set(false);
     if (outcome?.ok) this.spoken.set(outcome.message);
-    if (outcome?.ok && !outcome.check && INDEX_ONLY.includes(run.kind)) this.dismiss(run);
+    if (run.plain()) this.dismiss(run);
   }
 
   cancel(run: OpRun): void {

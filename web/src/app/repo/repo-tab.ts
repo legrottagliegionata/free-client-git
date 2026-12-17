@@ -94,7 +94,7 @@ export class RepoTab {
   // --- Operazioni
   protected readonly current = computed(() => this.ops.current(this.view().ws, this.view().repo));
   protected readonly staging = computed(() => INDEX_ONLY.includes(this.current()?.kind ?? ''));
-  private readonly shownAt = (place: 'top' | 'diff') => computed(() => { const run = this.ops.at(this.view().ws, this.view().repo, place); return run && (run.slow() || run.ended()) ? run : null; });
+  private readonly shownAt = (place: 'top' | 'diff') => computed(() => { const run = this.ops.at(this.view().ws, this.view().repo, place); return run?.shown() ? run : null; });
   protected readonly top = this.shownAt('top');
   protected readonly block = this.shownAt('diff');
   /** Branch e remoto com'erano quando si è chiesto perché il push non parte: appena cambiano, la spiegazione non vale più. */

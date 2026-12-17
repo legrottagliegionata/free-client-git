@@ -67,7 +67,7 @@ export class Changes {
   protected readonly locked = computed(() => busyReason(this.run()));
   protected readonly going = computed<ReadonlySet<string>>(() => { const operation = this.run()?.operation; return new Set([...(operation && 'paths' in operation ? operation.paths : []), ...this.clicked().flatMap(({ files }) => files.map((f) => f.path))]); });
   /** Ciò che riguarda questo riquadro: un'operazione breve si vede solo se dura, o se non riesce. */
-  protected readonly said = computed(() => (['files', 'commit'] as const).map((place) => this.ops.at(this.view().ws, this.view().repo, place)).filter((run) => run !== null && (run.slow() || run.ended())).map((run) => run!));
+  protected readonly said = computed(() => (['files', 'commit'] as const).map((place) => this.ops.at(this.view().ws, this.view().repo, place)).filter((run) => run !== null && run.shown()).map((run) => run!));
 
   protected readonly groups = computed<Group[]>(() => {
     const { conflicts, unstaged, staged } = this.view().changes();

@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import type { Operation } from '../../../../shared/api';
 import { FakeApi, repo, status, workspace } from '../testing/fake-api';
 import { cleanup } from '../testing/render';
 import { Api, ApiError } from './api';
@@ -48,6 +49,24 @@ describe('operazioni su un repository', () => {
     reading();
     await until(() => expect(ops.current('w1', 'a')).toBeNull());
     expect(TestBed.inject(Store).status().get('a')!.head).toBe('f'.repeat(40));
+  });
+
+  it('uno stage riuscito non ha nulla da mostrare, nemmeno mentre si rilegge lo stato: un avviso di un istante sposterebbe i blocchi sotto il puntatore', async () => {
+    const stage: Operation = { op: 'stage', paths: ['x'] };
+    const reading = api.hold('status:w1:a');
+    const run = ops.start('w1', 'a', stage, 'files')!;
+    await until(() => expect(run.ended()).toBe(true));
+    expect([run.busy(), run.shown()]).toEqual([true, false]);
+    reading();
+    await until(() => expect(run.busy()).toBe(false));
+    api.ends.set('stage', { ok: true, message: 'File messo in stage, 1 no', check: true });
+    const partly = ops.start('w1', 'a', stage, 'files')!;
+    await until(() => expect(partly.shown()).toBe(true));
+    api.ends.set('stage', { ok: false, code: 'locked', message: 'Occupato' });
+    const refused = ops.start('w1', 'a', stage, 'files')!;
+    await until(() => expect(refused.shown()).toBe(true));
+    const push = ops.start('w1', 'b', { op: 'fetch' }, 'top')!;
+    await until(() => expect([push.ended(), push.shown()]).toEqual([true, true]));
   });
 
   it('la bozza si toglie solo se il commit è riuscito, anche se la tab non si vede più', async () => {
